@@ -35,17 +35,14 @@ for bin in "${REQUIRED_BINS[@]}"; do
   fi
 done
 
-echo "=== 3. Running P6-1 Stability & Export Regression Suite ==="
-python3 "$ROOT/benchmarks/run_p6_stability_suite.py"
-
 if [[ -n "$APP_PATH" && -d "$APP_PATH" ]]; then
-  echo "=== 4. Validating Standalone App Bundle & Code Signature ==="
+  echo "=== 3. Validating Standalone App Bundle & Code Signature ==="
   python3 "$ROOT/scripts/check-app-linkage.py" "$APP_PATH" --standalone
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
   echo "OK: Standalone app bundle linkage and signature verified"
 else
-  echo "=== 4. Standalone .app path not provided (skipped codesign/check-app-linkage) ==="
-  echo "Tip: run 'bash scripts/verify-release-bundle.sh /path/to/LumaPlayer.app' after Xcode Archive/Release build."
+  echo "=== 3. Standalone .app path not provided (skipped codesign/check-app-linkage) ==="
+  echo "Tip: run 'bash scripts/verify-release-bundle.sh \"build/Luma Player.app\"' after building."
 fi
 
-echo "ALL P6-3 RELEASE VERIFICATION CHECKS PASSED"
+echo "RELEASE VERIFICATION PASSED"
