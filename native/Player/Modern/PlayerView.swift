@@ -86,7 +86,8 @@ struct MediaLoadingOverlay: View {
         guard let window else { return false }
         let mouseInWindow = window.mouseLocationOutsideOfEventStream
         let distanceFromTop = window.frame.height - mouseInWindow.y
-        return distanceFromTop >= -48 && distanceFromTop <= threshold &&
+        let aboveWindowAllowance: CGFloat = window.styleMask.contains(.fullScreen) ? 48 : 0
+        return distanceFromTop >= -aboveWindowAllowance && distanceFromTop <= threshold &&
                mouseInWindow.x >= 0 && mouseInWindow.x <= window.frame.width
     }
 
@@ -126,7 +127,7 @@ struct MediaLoadingOverlay: View {
 }
 
 struct VideoSurface: NSViewRepresentable {
-    @ObservedObject var model: PlayerModel
+    let model: PlayerModel
     func makeNSView(context: Context) -> NSView {
         let host = NSView(frame: .zero)
         let view = VideoView(frame: host.bounds)
@@ -147,7 +148,7 @@ struct PlayerView: View {
     @State private var scrubbing = false
     @State private var hoveringControls = false
     @State private var controlsVisible = true
-    @State private var fullScreenTopBarVisible = false
+    @State private var topBarVisible = false
     @State private var activity = ActivityTracker()
     private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -161,7 +162,7 @@ struct PlayerView: View {
         // onHover policy reveals the titlebar; hiding the toolbar itself disables it.
         if model.fullScreen { return true }
         if model.windowTransition { return false }
-        return !model.hasActiveMediaSession || controlsVisible || showOverlaySidebar
+        return !model.hasActiveMediaSession || controlsVisible || topBarVisible || showOverlaySidebar
     }
 
     @ViewBuilder private var leadingToolbarButtons: some View {
@@ -174,6 +175,7 @@ struct PlayerView: View {
         } label: { Label("Recent", systemImage: "clock") }.help("Open recent media")
     }
     @ViewBuilder private var trailingToolbarButtons: some View {
+        // Keep automatic toolbar styling so all three items share native glass.
         Button { model.master.toggle() } label: {
             Label("Enhancement", systemImage: model.master ? "sparkles" : "sparkle")
         }.help("Toggle all enhancements (⇧⌘E)")
@@ -197,6 +199,7 @@ struct PlayerView: View {
                 }
                 if model.systemHDRActive && !model.miniPlayer, let player = model.systemHDRPlayback.player {
                     SystemHDRSurface(player: player).ignoresSafeArea()
+                    SystemHDRSubtitleOverlay(model: model, hdr: model.systemHDRPlayback)
                 }
                 if model.miniPlayer {
                     ContentUnavailableView {
@@ -241,9 +244,13 @@ struct PlayerView: View {
                 if model.isSRSplitActive {
                     SRSplitComparisonOverlay(model: model)
                 }
+                if model.abCompareActive && model.hasActiveMediaSession && !model.miniPlayer {
+                    LiveComparisonHUD(model: model)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
                 VStack {
                     HStack(alignment: .top) {
-                        if model.hasAnyHUDCard && model.hasActiveMediaSession && !model.miniPlayer && !model.systemHDRActive {
+                        if model.hasAnyHUDCard && model.hasActiveMediaSession && !model.miniPlayer {
                             VideoInformationHUD(model: model)
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                         }
@@ -272,6 +279,20 @@ struct PlayerView: View {
                             .frame(maxWidth: 640)
                             .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
                     }
+                    if let skipSegment = model.activeSkipSegment, !model.miniPlayer, model.hasActiveMediaSession {
+                        HStack {
+                            Spacer(minLength: 0)
+                            SkipSegmentPill(
+                                segment: skipSegment,
+                                advancesToNext: model.skipSegmentAdvancesToNext(skipSegment),
+                                onSkip: { model.skipActiveSegment() },
+                                onDismiss: { model.dismissActiveSkipSegment() }
+                            )
+                            .padding(.trailing, showOverlaySidebar ? 328 : 0)
+                        }
+                        .padding(.bottom, 6)
+                        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: skipSegment.id)
+                    }
                     if model.hasActiveMediaSession {
                         FloatingTransport(model: model, scrubbing: $scrubbing, settings: $model.quickSettings)
                             .frame(maxWidth: 780)
@@ -293,7 +314,7 @@ struct PlayerView: View {
             // (avoiding NSOpenGLView reshape stutter) and stays alive in the hierarchy.
             PlayerSidebar(model: model, active: showOverlaySidebar)
                 .frame(width: 320)
-                .padding(.top, (model.fullScreen && fullScreenTopBarVisible) ? 58 : 10)
+                .padding(.top, (model.fullScreen && topBarVisible) ? 58 : 10)
                 .padding(.bottom, 10)
                 .padding(.trailing, 10)
                 .offset(x: showOverlaySidebar ? 0 : 336)
@@ -301,7 +322,7 @@ struct PlayerView: View {
                 .allowsHitTesting(showOverlaySidebar)
                 .accessibilityHidden(!showOverlaySidebar)
                 .animation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0), value: showOverlaySidebar)
-                .animation(reduceMotion ? nil : .snappy(duration: 0.2, extraBounce: 0), value: fullScreenTopBarVisible)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2, extraBounce: 0), value: topBarVisible)
         }
         .overlay {
             if !model.miniPlayer, model.frameActions.textSession.capture != nil {
@@ -317,15 +338,15 @@ struct PlayerView: View {
         .onContinuousHover { phase in
             switch phase {
             case .active(let location):
-                if model.fullScreen {
+                if !model.miniPlayer {
                     if location.y <= 56 || activity.isCursorNearTopEdge(of: model.window, threshold: 62) {
                         activity.lastTopHover = Date()
                         NSCursor.setHiddenUntilMouseMoves(false)
-                        if !fullScreenTopBarVisible {
-                            fullScreenTopBarVisible = true
+                        if !topBarVisible {
+                            topBarVisible = true
                         }
-                    } else if fullScreenTopBarVisible && location.y > 92 && !model.isMenuTracking && !activity.isCursorNearTopEdge(of: model.window, threshold: 92) && Date().timeIntervalSince(activity.lastTopHover) > 0.35 {
-                        fullScreenTopBarVisible = false
+                    } else if topBarVisible && location.y > 92 && !model.isMenuTracking && !activity.isCursorNearTopEdge(of: model.window, threshold: 92) && Date().timeIntervalSince(activity.lastTopHover) > 0.35 {
+                        topBarVisible = false
                     }
                 }
                 let height = max(model.videoView?.bounds.height ?? model.mainVideoHost?.bounds.height ?? 600, 1)
@@ -333,51 +354,62 @@ struct PlayerView: View {
                     revealControls()
                 }
             case .ended:
-                if model.fullScreen && activity.isCursorNearTopEdge(of: model.window, threshold: 92) {
+                if !model.miniPlayer && activity.isCursorNearTopEdge(of: model.window, threshold: 92) {
                     activity.lastTopHover = Date()
                     NSCursor.setHiddenUntilMouseMoves(false)
-                    if !fullScreenTopBarVisible {
-                        fullScreenTopBarVisible = true
+                    if !topBarVisible {
+                        topBarVisible = true
                     }
                 } else {
                     activity.resetHover()
-                    if fullScreenTopBarVisible && !model.isMenuTracking && Date().timeIntervalSince(activity.lastTopHover) > 0.35 {
-                        fullScreenTopBarVisible = false
+                    if topBarVisible && !model.isMenuTracking && Date().timeIntervalSince(activity.lastTopHover) > 0.35 {
+                        topBarVisible = false
                     }
                 }
             }
         }
         .onReceive(timer) { now in
-            guard model.fullScreen || (controlsVisible && model.autoHideControls && model.loaded && !model.paused) else { return }
-            if model.fullScreen {
-                let nearTop = activity.isCursorNearTopEdge(of: model.window, threshold: fullScreenTopBarVisible ? 92 : 54)
+            // The native titlebar is outside the canvas hover area. Keep checking
+            // its reveal zone even when both transport and toolbar are hidden.
+            guard !model.miniPlayer, !model.windowTransition else { return }
+            if model.window?.isKeyWindow == true {
+                let nearTop = activity.isCursorNearTopEdge(of: model.window, threshold: topBarVisible ? 92 : 54)
                 if nearTop {
                     activity.lastTopHover = now
-                    if !fullScreenTopBarVisible {
+                    if !topBarVisible {
                         NSCursor.setHiddenUntilMouseMoves(false)
-                        fullScreenTopBarVisible = true
+                        topBarVisible = true
                     }
-                } else if fullScreenTopBarVisible && !model.isMenuTracking && now.timeIntervalSince(activity.lastTopHover) > 0.4 {
-                    fullScreenTopBarVisible = false
+                } else if topBarVisible && !model.isMenuTracking && now.timeIntervalSince(activity.lastTopHover) > 0.4 {
+                    topBarVisible = false
                 }
             }
             if controlsVisible && !model.isMenuTracking && model.autoHideControls && model.transportTitle.isEmpty && model.resumedFrom == nil && model.loaded && !model.playbackActivity.isBusy && !model.paused && model.timeline.pendingSeek == nil && !scrubbing && !model.quickSettings && !model.queuePopover && !hoveringControls && now.timeIntervalSince(activity.last) > model.controlsHideDelay {
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { controlsVisible = false }
-                activity.updateCursorVisibility(controlsVisible: false, canHideCursor: !showOverlaySidebar && !hoveringControls && !fullScreenTopBarVisible)
+                activity.updateCursorVisibility(controlsVisible: false, canHideCursor: !showOverlaySidebar && !hoveringControls && !topBarVisible)
             }
         }
         .sheet(isPresented: $model.showNetworkSheet) { NetworkMediaSheet(model: model) }
+        .sheet(isPresented: $model.showExportSheet) { EnhancedExportSheet(model: model) }
+        .sheet(isPresented: $model.showOnlineSubtitleSheet) { OnlineSubtitleSheet(model: model) }
         .onChange(of: model.miniPlayer) { scrubbing = false; hoveringControls = false; revealControls() }
         .onChange(of: model.autoHideControls) { revealControls() }
         .onChange(of: model.paused) { revealControls() }
-        .onChange(of: model.playbackActivity) { revealControls() }
+        .onChange(of: model.playbackActivity) { _, newValue in
+            switch newValue {
+            case .opening, .reconnecting, .failed, .buffering, .warming, .ended:
+                revealControls()
+            case .idle, .starting, .seeking, .paused, .playing:
+                break
+            }
+        }
         .onChange(of: model.path) { revealControls() }
         .onChange(of: model.resumedFrom) { if model.resumedFrom != nil { revealControls() } }
         .onChange(of: model.transportTitle) { if !model.transportTitle.isEmpty { revealControls() } }
         .onChange(of: model.quickSettings) { revealControls() }
         .onChange(of: model.queuePopover) { revealControls() }
         .onChange(of: model.fullScreen) {
-            fullScreenTopBarVisible = model.fullScreen && activity.isCursorNearTopEdge(of: model.window, threshold: 62)
+            topBarVisible = activity.isCursorNearTopEdge(of: model.window, threshold: 62)
             revealControls()
         }
         .onExitCommand { if model.queuePopover || model.quickSettings { model.queuePopover = false; model.quickSettings = false } else if model.miniPlayer { model.toggleMiniPlayer() } else if model.fullScreen { model.toggleFullScreen() } }
@@ -423,7 +455,7 @@ struct PlayerView: View {
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
             controlsVisible = nextVisible
         }
-        activity.updateCursorVisibility(controlsVisible: nextVisible, canHideCursor: !showOverlaySidebar && !hoveringControls && !fullScreenTopBarVisible)
+        activity.updateCursorVisibility(controlsVisible: nextVisible, canHideCursor: !showOverlaySidebar && !hoveringControls && !topBarVisible)
     }
 }
 
@@ -466,6 +498,9 @@ struct EnhancementInspector: View {
                 row("SR input / model / output", model.stageTimes("iive-sr"))
                 row("SR GPU span / CPU wait", model.modelTiming("iive-sr"))
                 row("FI input", model.meta(model.fi == "rife" ? "iive-rife" : "iive-fi")["input_surface"] ?? "N/A")
+                if model.fi == "apple", let dupHolds = model.meta("iive-fi")["duplicate_holds"] {
+                    row("FI static holds", dupHolds)
+                }
                 row("FI input / model / output", model.stageTimes(model.fi == "rife" ? "iive-rife" : "iive-fi"))
                 row("FI GPU span / CPU wait", model.modelTiming(model.fi == "rife" ? "iive-rife" : "iive-fi"))
                 row("A/V clock offset", model.number("avsync").map { String(format: "%.1f ms", $0 * 1000) } ?? "N/A")
@@ -478,7 +513,7 @@ struct EnhancementInspector: View {
 
             }
             Section("Processing") {
-                Text("Interpolation → Super Resolution → Display").font(.callout).foregroundStyle(.primary)
+                Text(model.activePipelineSummary).font(.callout).foregroundStyle(.primary)
                 Text("Apple effects: VideoToolbox. Native RIFE and FSRCNNX: FP16 Metal / MPSGraph. Compatible native stages share pooled NV12 IOSurfaces directly from VideoToolbox hardware decoding.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -490,11 +525,6 @@ struct EnhancementInspector: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .foregroundStyle(.primary)
-    }
-    private func status(_ value: String) -> some View {
-        Label(value, systemImage: value.hasPrefix("Active") ? "checkmark.circle.fill" : value.hasPrefix("Warming") || value.hasPrefix("Verifying") ? "clock" : "circle")
-            .font(.caption).foregroundStyle(value.hasPrefix("Active") ? Color.green : Color.secondary)
-            .accessibilityLabel(value)
     }
     private func row(_ title: LocalizedStringKey, _ value: String) -> some View {
         LabeledContent(title) {
@@ -508,6 +538,7 @@ struct EnhancementInspector: View {
 /// Maps the normalized split ratio directly to the letterboxed/pillarboxed video canvas rect.
 struct SRSplitComparisonOverlay: View {
     @ObservedObject var model: PlayerModel
+    @State private var snappedToCenter = false
 
     private func videoRect(in canvas: CGSize) -> CGRect {
         let w = (model.source["dw"] as? NSNumber)?.doubleValue ?? (model.source["w"] as? NSNumber)?.doubleValue ?? Double(max(canvas.width, 1))
@@ -543,12 +574,12 @@ struct SRSplitComparisonOverlay: View {
 
                 // Left / Right comparison labels near top of divider
                 HStack(spacing: 12) {
-                    Text("Source · Bilinear")
+                    Text(model.preScaleActiveLabel.isEmpty ? "Source · Bilinear" : "Original")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .glassEffect(.regular, in: Capsule())
-                    Text("FSRCNNX 2×")
+                    Text(model.preScaleActiveLabel.isEmpty ? "FSRCNNX 2×" : "↓\(model.preScaleActiveLabel) · FSRCNNX 2×")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
@@ -559,27 +590,471 @@ struct SRSplitComparisonOverlay: View {
                 .position(x: min(max(splitX, rect.minX + 90), rect.maxX - 90), y: max(rect.minY + 28, 36))
                 .allowsHitTesting(false)
 
-                // Draggable handle on the divider line
+                // Draggable touch-friendly handle on the divider line with 50% center snap & haptic feedback
                 Image(systemName: "arrow.left.and.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(.primary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 36, height: 36)
                     .glassEffect(.regular.interactive(), in: Circle())
                     .shadow(color: .black.opacity(0.35), radius: 5, x: 0, y: 2)
-                .frame(width: 40, height: max(rect.height, 44))
+                .frame(width: 56, height: max(rect.height, 48))
                 .contentShape(Rectangle())
                 .position(x: splitX, y: rect.midY)
+                .onTapGesture(count: 2) {
+                    model.srSplitRatio = 0.5
+                    PlayerHaptics.alignment()
+                }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             guard rect.width > 1 else { return }
-                            let ratio = Double((value.location.x - rect.minX) / rect.width)
-                            model.srSplitRatio = min(0.95, max(0.05, ratio))
+                            let raw = min(0.95, max(0.05, Double((value.location.x - rect.minX) / rect.width)))
+                            let nearCenter = abs(raw - 0.5) < 0.014
+                            if nearCenter {
+                                if !snappedToCenter {
+                                    snappedToCenter = true
+                                    PlayerHaptics.alignment()
+                                }
+                                model.srSplitRatio = 0.5
+                            } else {
+                                if snappedToCenter { snappedToCenter = false }
+                                model.srSplitRatio = raw
+                            }
+                        }
+                        .onEnded { _ in
+                            snappedToCenter = false
                         }
                 )
-                .help("Drag to compare Bilinear source (left) vs FSRCNNX (right)")
+                .help("Drag to compare Bilinear source (left) vs FSRCNNX (right) · Double-click to center")
             }
         }
+    }
+}
+
+// MARK: - Live A/B & Split Comparison HUD
+
+private struct LiveComparisonHUD: View {
+    @ObservedObject var model: PlayerModel
+
+    var body: some View {
+        VStack {
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Button {
+                        if model.master { model.flipABComparison() }
+                    } label: {
+                        Label("A · Original", systemImage: "eye")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(!model.master ? Color.accentColor.opacity(0.85) : Color.clear, in: Capsule())
+                            .foregroundStyle(!model.master ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if !model.master { model.flipABComparison() }
+                    } label: {
+                        Label("B · Enhanced", systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(model.master ? Color.accentColor.opacity(0.85) : Color.clear, in: Capsule())
+                            .foregroundStyle(model.master ? .white : .primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(model.master ? Color.green : Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text("\(model.liveSourceFPSLabel)→\(model.liveComparisonFPSLabel)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                    if model.master && !model.activeFIDisplayTag.isEmpty {
+                        Text("· \(model.activeFIDisplayTag)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    let drops = model.liveDropFrameCount
+                    Text("· Drops \(drops)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(drops > 0 ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    if model.master, let audioTag = model.activeAudioSummary {
+                        Text("· \(audioTag)")
+                            .font(.caption2)
+                            .foregroundStyle(.cyan)
+                    }
+                }
+
+                Divider().frame(height: 16)
+
+                if model.supportsSRComparison {
+                    HStack(spacing: 4) {
+                        Button {
+                            model.srCompare.toggle()
+                        } label: {
+                            Label("Split", systemImage: "rectangle.split.2x1")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(model.srCompare ? Color.accentColor.opacity(0.25) : Color.clear, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle SR Split Comparison (⌥S)")
+                        if model.srCompare {
+                            ForEach([0.25, 0.5, 0.75], id: \.self) { ratio in
+                                Button("\(Int(ratio * 100))%") {
+                                    model.srSplitRatio = ratio
+                                }
+                                .font(.caption2.monospacedDigit())
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    Button(model.abLoopStart.map { "A \(FrameActions.timestamp($0))" } ?? "Set A") {
+                        model.setABLoopStart()
+                    }
+                    .font(.caption.monospacedDigit())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button(model.abLoopEnd.map { "B \(FrameActions.timestamp($0))" } ?? "Set B") {
+                        model.setABLoopEnd()
+                    }
+                    .font(.caption.monospacedDigit())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    if model.abLoopStart != nil && model.abLoopEnd != nil {
+                        Toggle(isOn: $model.abLoopAutoAlternate) {
+                            Text("Alternate")
+                                .font(.caption)
+                        }
+                        .toggleStyle(.button)
+                        .controlSize(.mini)
+                        .help("Automatically alternate Original and Enhanced on each A-B loop")
+
+                        Button {
+                            model.openExportSheet(prefillABLoop: true)
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Export current A-B enhanced clip")
+                    }
+
+                    if model.abLoopStart != nil || model.abLoopEnd != nil {
+                        Button {
+                            model.clearABLoop()
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear A-B loop")
+                    }
+                }
+
+                Button {
+                    model.abCompareActive = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Close A/B Live Compare (⌥B)")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glassEffect(.regular, in: Capsule())
+            .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
+            .padding(.top, 16)
+            Spacer()
+        }
+    }
+}
+
+// MARK: - Enhanced Pipeline Offline Export Sheet
+
+private struct EnhancedExportSheet: View {
+    @ObservedObject var model: PlayerModel
+    @ObservedObject private var exporter: EnhancedOfflineExporter
+
+    init(model: PlayerModel) {
+        self.model = model
+        self._exporter = ObservedObject(wrappedValue: model.offlineExport)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Label("Export Enhanced Video / Clip", systemImage: "film.stack")
+                    .font(.headline)
+                Spacer()
+                Button("Close") {
+                    if !exporter.isExporting { model.showExportSheet = false }
+                }
+                .disabled(exporter.isExporting)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Active Enhancement Pipeline")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(Color.accentColor)
+                    Text(model.activeExportPipelineSummary)
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    if model.isHDRSource {
+                        Text("HDR10 10-bit")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.2), in: Capsule())
+                    }
+                }
+                .padding(10)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Export Range", selection: $exporter.rangeMode) {
+                    ForEach(EnhancedExportRangeMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(exporter.isExporting)
+
+                if exporter.rangeMode == .clip {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Start: \(FrameActions.timestamp(exporter.startTime))")
+                                .font(.caption.monospacedDigit())
+                            HStack(spacing: 6) {
+                                Slider(value: $exporter.startTime, in: 0...max(0.5, model.duration))
+                                    .disabled(exporter.isExporting)
+                                Button("Current") {
+                                    exporter.startTime = min(model.position, max(0, exporter.endTime - 0.5))
+                                }
+                                .controlSize(.small)
+                                .disabled(exporter.isExporting)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("End: \(FrameActions.timestamp(exporter.endTime))")
+                                .font(.caption.monospacedDigit())
+                            HStack(spacing: 6) {
+                                Slider(value: $exporter.endTime, in: 0...max(0.5, model.duration))
+                                    .disabled(exporter.isExporting)
+                                Button("Current") {
+                                    exporter.endTime = max(model.position, min(model.duration, exporter.startTime + 0.5))
+                                }
+                                .controlSize(.small)
+                                .disabled(exporter.isExporting)
+                            }
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button("±5s Around Current") {
+                            let dur = max(0.5, model.duration)
+                            exporter.startTime = max(0, model.position - 5)
+                            exporter.endTime = min(dur, exporter.startTime + 10)
+                        }
+                        .controlSize(.small)
+                        .disabled(exporter.isExporting)
+                        if let a = model.abLoopStart, let b = model.abLoopEnd, b > a + 0.2 {
+                            Button("Use A-B Loop (\(FrameActions.timestamp(a))–\(FrameActions.timestamp(b)))") {
+                                exporter.startTime = a
+                                exporter.endTime = b
+                            }
+                            .controlSize(.small)
+                            .disabled(exporter.isExporting)
+                        }
+                        Spacer()
+                        Text("Duration: \(FrameActions.timestamp(max(0, exporter.endTime - exporter.startTime)))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Form {
+                Picker("Video Codec", selection: $exporter.codec) {
+                    ForEach(EnhancedExportCodec.allCases) { item in
+                        Text(item.label).tag(item)
+                    }
+                }
+                .disabled(exporter.isExporting)
+
+                if exporter.codec != .proresVT {
+                    Picker("Target Bitrate", selection: $exporter.quality) {
+                        ForEach(EnhancedExportQuality.allCases) { q in
+                            Text(q.label).tag(q)
+                        }
+                    }
+                    .disabled(exporter.isExporting)
+                }
+
+                Toggle("Keep Audio Track (AAC 192 kbps)", isOn: $exporter.includeAudio)
+                    .disabled(exporter.isExporting)
+            }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .frame(height: exporter.codec == .proresVT ? 105 : 145)
+
+            HStack(spacing: 6) {
+                Menu("Presets (\(exporter.savedPresets.count))") {
+                    if exporter.savedPresets.isEmpty {
+                        Text("No saved presets")
+                    } else {
+                        ForEach(exporter.savedPresets) { preset in
+                            Button(preset.name) {
+                                exporter.applyPreset(preset)
+                            }
+                        }
+                        Divider()
+                        Menu("Delete Preset") {
+                            ForEach(exporter.savedPresets) { preset in
+                                Button(preset.name, role: .destructive) {
+                                    exporter.deletePreset(preset.id)
+                                }
+                            }
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(exporter.isExporting)
+
+                Button("Save Preset") {
+                    exporter.saveCurrentPreset(name: "")
+                }
+                .controlSize(.small)
+                .disabled(exporter.isExporting)
+
+                Spacer()
+                if !exporter.queueJobs.isEmpty {
+                    let doneCount = exporter.queueJobs.filter {
+                        if case .completed = $0.status { return true }
+                        return false
+                    }.count
+                    Text("Queue: \(doneCount)/\(exporter.queueJobs.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("Clear Finished") {
+                        exporter.clearFinishedJobs()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            if !exporter.queueJobs.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(exporter.queueJobs) { job in
+                            HStack(spacing: 8) {
+                                switch job.status {
+                                case .pending:
+                                    Image(systemName: "clock").foregroundStyle(.secondary)
+                                case .running:
+                                    ProgressView().controlSize(.mini)
+                                case .completed:
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                case .failed:
+                                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                                case .cancelled:
+                                    Image(systemName: "xmark.circle").foregroundStyle(.secondary)
+                                }
+                                Text(job.title)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                Spacer()
+                                if case .completed(let sizeStr) = job.status {
+                                    Text(sizeStr)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Button("Reveal") {
+                                        NSWorkspace.shared.activateFileViewerSelecting([job.destinationURL])
+                                    }
+                                    .controlSize(.mini)
+                                } else if case .failed(let msg) = job.status {
+                                    Text(msg)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+                .frame(maxHeight: 90)
+                .padding(8)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if exporter.isExporting || exporter.progress > 0 || !exporter.statusText.isEmpty || !exporter.errorMessage.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if exporter.isExporting || exporter.progress > 0 {
+                        ProgressView(value: exporter.progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                    }
+                    HStack {
+                        Text(exporter.errorMessage.isEmpty ? exporter.statusText : exporter.errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(exporter.errorMessage.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+                        Spacer()
+                        if !exporter.speedText.isEmpty {
+                            Text("\(exporter.speedText) · Elapsed \(exporter.elapsedText)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                if let url = exporter.outputURL {
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                    Button("Open in Player") {
+                        model.showExportSheet = false
+                        model.open(url)
+                    }
+                }
+                Spacer()
+                Button("Add to Queue…") {
+                    exporter.enqueueCurrentClipAndChooseDestination(model: model)
+                }
+                .disabled(!model.loaded || model.path.isEmpty)
+                if exporter.isExporting {
+                    Button("Cancel Export", role: .destructive) {
+                        exporter.cancel()
+                    }
+                } else {
+                    Button("Choose Destination & Export…") {
+                        exporter.chooseDestinationAndStart(model: model)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.loaded || model.path.isEmpty)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 540)
     }
 }
 

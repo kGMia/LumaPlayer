@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct PlayerSettings: View {
     @ObservedObject var model: PlayerModel
@@ -8,7 +9,15 @@ struct PlayerSettings: View {
     @AppStorage("library.spotlightEnabled") private var spotlightEnabled = false
     @State private var defaultFolderError = ""
     @State private var confirmClearHistory = false
+    @State private var confirmClearAnalysisCache = false
+    @State private var analysisCacheSummary = ""
+    @State private var analysisCacheHasEntries = false
     @State private var selectedDestination: String? = "general"
+    @State private var vlmProbeStatus = ""
+    @State private var vlmProbeReachable: Bool? = nil
+    @State private var vlmProbeBusy = false
+    @State private var vlmAvailableModels: [String] = []
+    @State private var localLMStudioModels: [(name: String, path: String)] = []
     private var selectedPage: PlayerSettingsPage {
         PlayerSettingsDestination.find(selectedDestination)?.page ?? .general
     }
@@ -34,6 +43,7 @@ struct PlayerSettings: View {
                 }
             }
             .navigationTitle("Settings")
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 240)
             .searchable(text: $searchText, prompt: "Find Settings")
             .overlay {
@@ -45,6 +55,7 @@ struct PlayerSettings: View {
         } detail: {
             ScrollViewReader { proxy in
                 settingsContent(selectedPage)
+                    .scrollEdgeEffectStyle(.soft, for: .top)
                     .navigationTitle(selectedPage.title)
                     .frame(minWidth: 460)
                     .task(id: selectedDestination) {
@@ -65,6 +76,18 @@ struct PlayerSettings: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Local playback history and saved positions will be removed. Your media files will not be changed.")
+        }
+        .confirmationDialog("Clear Chapter & Tag Analysis Cache?", isPresented: $confirmClearAnalysisCache,
+                            titleVisibility: .visible) {
+            Button("Clear Analysis Cache", role: .destructive) {
+                Task {
+                    await model.clearAnalysisCaches()
+                    await refreshAnalysisCacheStats()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Saved chapter summaries, recommended tags, and intro/outro detection caches will be deleted. Your video and NFO files will not be changed.")
         }
     }
     @ViewBuilder
@@ -158,21 +181,33 @@ struct PlayerSettings: View {
                         Text(model.frameActions.folder.path).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
                     }
                     Button("Choose Screenshot Folder…", systemImage: "folder") { model.frameActions.chooseFolder() }
-                    Text("Save Image writes a uniquely named PNG immediately. Save Image As lets you choose a location. Captures include displayed video and mpv subtitles, without controls or live-caption overlays. HDR is captured as displayed SDR.").font(.caption).foregroundStyle(.secondary)
+                    Text("Save Image writes a tone-mapped Display P3 PNG immediately (matching SDR/HDR playback). Use Image → Export HDR Image… to save an unclipped 10-bit BT.2100 PQ/HLG HEIC (or 16-bit HDR PNG) frame directly from HDR video.").font(.caption).foregroundStyle(.secondary)
                 }.id("general.Screenshots")
                 Section("History") {
                     LabeledContent("Recent videos", value: "\(model.recent.count)")
                     Button("Clear Recent Videos & Saved Positions", role: .destructive) { confirmClearHistory = true }
                     Text("Only local playback history is cleared. Media files are untouched.").font(.caption).foregroundStyle(.secondary)
                 }.id("general.History")
-                Section("Mini Player") {
+                Section("Picture-in-Picture & Mini Player") {
+                    Picker("Picture-in-Picture Mode", selection: $model.pipMode) {
+                        Text("Floating Mini Player").tag("mini")
+                        Text("macOS System Picture-in-Picture").tag("system")
+                    }
+                    .pickerStyle(.segmented)
                     Toggle("Always on Top", isOn: $model.miniAlwaysOnTop)
+                        .disabled(model.pipMode == "system")
                     Toggle("Show on All Desktops", isOn: $model.miniAllSpaces)
-                    Text("The main window hides while video plays in the floating window. Close the mini window or press Esc to restore it. Switching uses a short fade and respects Reduce Motion.").font(.caption).foregroundStyle(.secondary)
-                    Text("Use ⌥⌘P to enter or restore. Double-click or Esc always restores the normal player. Controls hide according to the viewing preference above.").font(.caption).foregroundStyle(.secondary)
+                        .disabled(model.pipMode == "system")
+                    if model.pipMode == "system" {
+                        Text("Uses native macOS Picture-in-Picture with full AI enhancement support (RIFE, Apple Optical Flow, MetalFX, FSRCNNX, and HDR). Audio-only files still open in the floating mini player.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("The main window hides while video plays in the floating window. Close the mini window or press Esc to restore it. Switching uses a short fade and respects Reduce Motion.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("Use ⌥⌘P to enter or restore. Double-click or Esc restores the normal player.").font(.caption).foregroundStyle(.secondary)
                 }.id("general.Mini Player")
                 }
                 .formStyle(.grouped)
+                .scrollEdgeEffectStyle(.soft, for: .top)
         case .enhancement:
                 Form {
                     Section("Enhancement") { EnhancementControls(model: model) }.id("enhancement.Enhancement")
@@ -185,6 +220,21 @@ struct PlayerSettings: View {
                             LabeledContent("Interpolate sources up to", value: "\(Int(model.fiMaximumFPS)) fps")
                         }
                         heightPicker("Interpolation maximum source height", selection: $model.fiMaximumHeight)
+                        Toggle("Auto-Downsample Low Effective Resolution / FPS", isOn: $model.autoDownsampleLowEffectiveSource)
+                        if model.autoDownsampleLowEffectiveSource {
+                            if model.effectiveSourceAnalyzing {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Analyzing effective resolution & frame rate…")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else if let profile = model.effectiveSourceProfile {
+                                LabeledContent("Detected Source", value: profile.summaryDescription)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text("Detects upscaled video or duplicated frames (e.g. 720p-in-1080p or 30fps-in-60fps) and downsamples before SR or interpolation for cleaner results. Conservative multi-frame checks prevent false triggers.")
+                            .font(.caption).foregroundStyle(.secondary)
                         Text("Limits use the source video's resolution and container frame rate. Super resolution also compares the current viewport scale against the source display size.")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("A limit bypasses the selected effect and explains why in its status. It does not lower inference resolution or change your chosen model.")
@@ -192,15 +242,14 @@ struct PlayerSettings: View {
                         Button("Reset Activation Limits") { model.resetActivationLimits() }
                     }.id("enhancement.Automatic Activation Limits")
                     Section {
-                        Text("Changes apply immediately and are saved. RIFE Fast / 48 fps is the starting point; performance depends on the video and active effects.")
-                        Text("Native effects currently require supported SDR input. Unsupported formats are bypassed and reported in the player inspector.")
+                        Text("Changes apply immediately and are saved. Auto 2× matches exact 2× integer cadence (e.g. 24→48, 25→50, 30→60 fps) with zero fractional judder.")
+                        Text("Native effects require supported SDR input (BT.709, BT.601, sRGB, Display P3, BT.2020 SDR). Unsupported or rotated sources are bypassed cleanly and reported in the status.")
                     }.font(.caption).foregroundStyle(.secondary)
                 }
                 .formStyle(.grouped)
+                .scrollEdgeEffectStyle(.soft, for: .top)
         case .playback:
                 Form {
-                    Section("Decoder") { DecoderSettings(model: model) }.id("playback.Decoder")
-                    Section("Picture & Color") { PictureSettings(model: model) }.id("playback.Picture & Color")
                     Section("Playback") {
                         ABLoopMenu(model: model)
                         Text(model.playbackGeometry.loopDescription).font(.caption).foregroundStyle(.secondary)
@@ -212,6 +261,8 @@ struct PlayerSettings: View {
                         .pickerStyle(.tabs)
                         .buttonBorderShape(.capsule)
                     }.id("playback.Playback")
+                    Section("Decoder") { DecoderSettings(model: model) }.id("playback.Decoder")
+                    Section("Picture & Color") { PictureSettings(model: model) }.id("playback.Picture & Color")
                     Section("Audio · Current Session") {
                         Picker("Audio", selection: Binding(get: { model.audioID }, set: { model.selectTrack("aid", $0) })) {
                             Text("None").tag("no")
@@ -221,9 +272,159 @@ struct PlayerSettings: View {
                             LabeledContent("Audio delay", value: String(format: "%+.1f s", model.number("audio-delay") ?? 0))
                         }
                     }.id("playback.Audio · Current Session")
+                    Section("Audio Enhancement") {
+                        AudioEnhancementSettings(model: model)
+                    }.id("playback.Audio Enhancement")
                     PlaybackPreferencesView(model: model).id("playback.Playback Preferences")
                 }
                 .formStyle(.grouped)
+                .scrollEdgeEffectStyle(.soft, for: .top)
+        case .analysis:
+                Form {
+                    Section("Intro & Outro") {
+                        Toggle("Detect Intro & Outro", isOn: $model.detectIntroOutro)
+                        Toggle("Automatically Skip Intro", isOn: $model.autoSkipIntro)
+                            .disabled(!model.detectIntroOutro)
+                        Toggle("Automatically Skip Outro", isOn: $model.autoSkipOutro)
+                            .disabled(!model.detectIntroOutro)
+                        Text("Detects intro and outro ranges from embedded chapters immediately, and caches cross-episode visual matches or end-credits for local videos without affecting playback smoothness.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.id("analysis.Intro & Outro")
+                    Section("Chapters & Tags") {
+                        Toggle("Automatically Detect Missing Chapters", isOn: $model.autoDetectChapters)
+                        Picker("Analysis Accuracy", selection: $model.analysisAccuracy) {
+                            Text("Fast").tag("fast")
+                            Text("Balanced").tag("balanced")
+                            Text("High").tag("high")
+                        }
+                        .pickerStyle(.tabs)
+                        .buttonBorderShape(.capsule)
+                        Picker("Output Language", selection: $model.analysisOutputLanguage) {
+                            Text("Follow App Language").tag("auto")
+                            Text("简体中文").tag("zh-Hans")
+                            Text("繁體中文").tag("zh-Hant")
+                            Text("English").tag("en")
+                            Text("日本語").tag("ja")
+                        }
+                        Picker("Analysis Engine", selection: $model.chapterAnalysisEngine) {
+                            Text("Native · Apple Vision & Language").tag("native")
+                            Text("Local VLM · OpenAI-Compatible").tag("vlm_experimental")
+                        }
+                        Text("Controls chapter segmentation, chapter theme summarization, and manual content tag recommendation. Higher accuracy samples more keyframes and higher resolution; results are cached locally.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.id("analysis.Chapters & Tags")
+                    if model.chapterAnalysisEngine == "vlm_experimental" {
+                        Section("Local VLM") {
+                            TextField("Local VLM API URL", text: $model.chapterVLMEndpoint)
+                                .textFieldStyle(.roundedBorder)
+                            HStack(spacing: 6) {
+                                Button("LM Studio") { model.chapterVLMEndpoint = "http://localhost:1234/v1/chat/completions" }
+                                Button("Ollama") { model.chapterVLMEndpoint = "http://localhost:11434/v1/chat/completions" }
+                                Button("llama-server") { model.chapterVLMEndpoint = "http://localhost:8080/v1/chat/completions" }
+                                Spacer(minLength: 0)
+                                Button(vlmProbeBusy ? "Testing…" : "Test Connection") {
+                                    vlmProbeBusy = true
+                                    let endpoint = model.chapterVLMEndpoint
+                                    Task {
+                                        let res = await LocalVLMClient.probeEndpoint(endpoint)
+                                        await MainActor.run {
+                                            vlmProbeBusy = false
+                                            vlmProbeReachable = res.reachable
+                                            vlmProbeStatus = res.message
+                                            vlmAvailableModels = res.models
+                                            if res.reachable, let first = res.models.first,
+                                               model.chapterVLMModelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                model.chapterVLMModelName = first
+                                            }
+                                        }
+                                    }
+                                }
+                                .disabled(vlmProbeBusy)
+                            }
+                            .controlSize(.small)
+                            TextField("VLM Model Name", text: $model.chapterVLMModelName)
+                                .textFieldStyle(.roundedBorder)
+                            if !vlmAvailableModels.isEmpty {
+                                Picker("Loaded Server Model", selection: $model.chapterVLMModelName) {
+                                    if !vlmAvailableModels.contains(model.chapterVLMModelName) {
+                                        Text(model.chapterVLMModelName).tag(model.chapterVLMModelName)
+                                    }
+                                    ForEach(vlmAvailableModels, id: \.self) { modelID in
+                                        Text(modelID).tag(modelID)
+                                    }
+                                }
+                            }
+                            if !vlmProbeStatus.isEmpty {
+                                HStack(spacing: 6) {
+                                    Image(systemName: vlmProbeReachable == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(vlmProbeReachable == true ? .green : .orange)
+                                        .font(.caption)
+                                    Text(vlmProbeStatus)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            let vlmInfo = ChapterAnalysisEngine.inspectVLMModel(at: model.chapterVLMModelPath)
+                            LabeledContent("Local Model") {
+                                Text(model.chapterVLMModelPath.isEmpty ? String(localized: "Not Set") : ChapterAnalysisEngine.inferVLMModelName(fromPath: model.chapterVLMModelPath))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(model.chapterVLMModelPath)
+                            }
+                            if !localLMStudioModels.isEmpty {
+                                Picker("LM Studio Models", selection: Binding(
+                                    get: { model.chapterVLMModelPath },
+                                    set: { newPath in
+                                        model.chapterVLMModelPath = newPath
+                                        model.chapterVLMModelName = ChapterAnalysisEngine.inferVLMModelName(fromPath: newPath)
+                                    }
+                                )) {
+                                    if !localLMStudioModels.contains(where: { $0.path == model.chapterVLMModelPath }) {
+                                        Text(ChapterAnalysisEngine.inferVLMModelName(fromPath: model.chapterVLMModelPath))
+                                            .tag(model.chapterVLMModelPath)
+                                    }
+                                    ForEach(localLMStudioModels, id: \.path) { entry in
+                                        Text(entry.name).tag(entry.path)
+                                    }
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                Image(systemName: vlmInfo.exists ? "checkmark.circle.fill" : "info.circle")
+                                    .foregroundStyle(vlmInfo.exists ? .green : .secondary)
+                                    .font(.caption)
+                                Text(vlmInfo.exists ? String(localized: "Model found (\(vlmInfo.sizeText)) · Load in LM Studio / Ollama / llama-server to enable VLM") : String(localized: "Run any local OpenAI-compatible VLM server; falls back to Apple Vision when offline"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                Button("Choose Model Folder / File…", systemImage: "folder.badge.gearshape") {
+                                    chooseLocalVLMModel()
+                                }
+                                .controlSize(.small)
+                                if model.chapterVLMModelPath != ChapterAnalysisEngine.defaultVLMModelPath || model.chapterVLMModelName != LocalVLMClient.defaultModelName {
+                                    Button("Reset Default") {
+                                        model.chapterVLMModelPath = ChapterAnalysisEngine.defaultVLMModelPath
+                                        model.chapterVLMModelName = LocalVLMClient.defaultModelName
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            .onAppear {
+                                localLMStudioModels = ChapterAnalysisEngine.discoverLocalLMStudioModels()
+                            }
+                        }.id("analysis.Local VLM")
+                    }
+                    Section("Analysis Cache") {
+                        LabeledContent("Analysis Cache", value: analysisCacheSummary.isEmpty ? String(localized: "Empty") : analysisCacheSummary)
+                            .task { await refreshAnalysisCacheStats() }
+                        Button("Clear Analysis Cache", role: .destructive) {
+                            confirmClearAnalysisCache = true
+                        }
+                        .disabled(!analysisCacheHasEntries)
+                    }.id("analysis.Analysis Cache")
+                }
+                .formStyle(.grouped)
+                .scrollEdgeEffectStyle(.soft, for: .top)
         case .subtitles:
                 Form {
                 Section("Tracks & Bilingual") {
@@ -247,6 +448,8 @@ struct PlayerSettings: View {
                     HStack(spacing: 10) {
                         Button("Load Subtitles…", systemImage: "doc.badge.plus") { model.openPanel(subtitle: true) }
                         Button("Load Second Subtitles…", systemImage: "captions.bubble") { model.openPanel(subtitle: true, secondary: true) }
+                        Button("Search Online…", systemImage: "magnifyingglass") { model.showOnlineSubtitleSheet = true }
+                            .disabled(!model.loaded && model.path.isEmpty)
                         Spacer()
                         Button("Copy Current Subtitle", systemImage: "doc.on.doc") { model.copyCurrentSubtitle() }
                             .disabled(!model.hasActiveSubtitleText)
@@ -294,6 +497,7 @@ struct PlayerSettings: View {
                     }.id("subtitles.Timing & Live Captions")
                 }
                 .formStyle(.grouped)
+                .scrollEdgeEffectStyle(.soft, for: .top)
         case .controls:
                 Form {
                     Section("Seek & Volume") {
@@ -307,7 +511,36 @@ struct PlayerSettings: View {
                             LabeledContent("↑ / ↓ volume step", value: "\(Int(model.volumeStep))%")
                         }
                     }.id("controls.Seek & Volume")
+                    Section("Custom Quick Shortcuts") {
+                        ForEach(CustomShortcutAction.allCases) { action in
+                            Picker(action.title, selection: Binding(
+                                get: { model.customShortcuts[action.rawValue] ?? action.defaultCombo },
+                                set: { model.setCustomShortcut(action, combo: $0) }
+                            )) {
+                                ForEach(action.choices, id: \.self) { choice in
+                                    Text(choice).tag(choice)
+                                }
+                            }
+                        }
+                        HStack {
+                            Text("Thumbnail Cache: \(ThumbnailImageCache.shared.cacheStatsSummary)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Clear Cache") {
+                                ThumbnailImageCache.shared.clear()
+                                model.osd.show("Thumbnail Cache Cleared", symbol: "trash")
+                            }
+                            .controlSize(.small)
+                            Button("Reset Shortcuts") {
+                                model.resetCustomShortcuts()
+                            }
+                            .controlSize(.small)
+                        }
+                    }.id("controls.Custom Quick Shortcuts")
                     Section("Keyboard Shortcuts") {
+                        LabeledContent("New Window", value: "⌘N")
+                        LabeledContent("Open Network…", value: "⌘L")
                         LabeledContent("Play / Pause", value: "Space")
                         LabeledContent("Previous / Next Frame", value: "⌘← / ⌘→ · , / .")
                         LabeledContent("Previous / Next Video", value: "⌥⌘← / ⌥⌘→")
@@ -331,6 +564,7 @@ struct PlayerSettings: View {
                     }.id("controls.Keyboard Shortcuts")
                 }
                 .formStyle(.grouped)
+                .scrollEdgeEffectStyle(.soft, for: .top)
         case .network:
                 NetworkServerSettings(model: model)
         }
@@ -344,6 +578,37 @@ struct PlayerSettings: View {
             Text("2160p (4K)").tag(2160.0)
         }
     }
+    private func chooseLocalVLMModel() {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Choose Local VLM Model")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        let currentURL = URL(fileURLWithPath: model.chapterVLMModelPath)
+        let lmRoot = ChapterAnalysisEngine.defaultLMStudioModelsDirectory
+        if FileManager.default.fileExists(atPath: currentURL.deletingLastPathComponent().path) {
+            panel.directoryURL = currentURL.deletingLastPathComponent()
+        } else if FileManager.default.fileExists(atPath: lmRoot.path) {
+            panel.directoryURL = lmRoot
+        }
+        if panel.runModal() == .OK, let selected = panel.url {
+            model.chapterVLMModelPath = selected.path
+            model.chapterVLMModelName = ChapterAnalysisEngine.inferVLMModelName(fromPath: selected.path)
+            localLMStudioModels = ChapterAnalysisEngine.discoverLocalLMStudioModels()
+        }
+    }
+    private func refreshAnalysisCacheStats() async {
+        let stats = await AnalysisDiskCache.summaryStats()
+        let totalItems = stats.chapters + stats.tags + stats.introOutro
+        let sizeText = ByteCountFormatter.string(fromByteCount: stats.bytes, countStyle: .file)
+        await MainActor.run {
+            analysisCacheHasEntries = totalItems > 0 || stats.bytes > 0
+            analysisCacheSummary = totalItems > 0
+                ? String(localized: "\(totalItems) cached items · \(sizeText)")
+                : String(localized: "Empty")
+        }
+    }
     private func numberBinding(_ key: String, default value: Double) -> Binding<Double> {
         Binding(get: { model.number(key) ?? value }, set: {
             model.command(["set", key, String($0)])
@@ -355,13 +620,14 @@ struct PlayerSettings: View {
 
 /// Search is category navigation; terms cover localized labels and common aliases.
 enum PlayerSettingsPage: String, CaseIterable, Identifiable {
-    case general, enhancement, playback, subtitles, controls, network
+    case general, enhancement, playback, analysis, subtitles, controls, network
     var id: Self { self }
     var title: String {
         switch self {
         case .general: String(localized: "General")
         case .enhancement: String(localized: "Enhancement")
         case .playback: String(localized: "Playback")
+        case .analysis: String(localized: "Smart Analysis")
         case .subtitles: String(localized: "Subtitles")
         case .controls: String(localized: "Controls")
         case .network: String(localized: "Network")
@@ -372,6 +638,7 @@ enum PlayerSettingsPage: String, CaseIterable, Identifiable {
         case .general: "gearshape"
         case .enhancement: "sparkles"
         case .playback: "play.rectangle"
+        case .analysis: "wand.and.stars"
         case .subtitles: "captions.bubble"
         case .controls: "keyboard"
         case .network: "network"
@@ -393,21 +660,26 @@ struct PlayerSettingsDestination: Identifiable {
         .init(page: .general, section: "File Browser", terms: ["Default Folder", "Choose Default Folder…", "Clear Default Folder", "Folder access is remembered across launches. If macOS revokes access or the folder moves, choose it again.", "Include Default Folder in Spotlight", "Indexes up to 10,000 local media files and NFO titles, actors and tags. Network media is excluded. Refresh after external file changes.", "Refresh Spotlight Index", "folder 目录 目錄 默认 預設 Spotlight"]),
         .init(page: .general, section: "Background Performance", terms: ["Low Power Mode or high temperature reduces background concurrency. Playback and timeline seeking keep their own resources."]),
         .init(page: .general, section: "Play Queue", terms: ["Sort", "Custom / Added Order", "Filename", "Date Created · Oldest First", "Show Covers and File Sizes", "Title and duration are always shown. Drag rows to reorder in Custom mode. Unavailable metadata is shown as N/A.", "playlist 播放列表 播放清單 sort 排序"]),
-        .init(page: .general, section: "Screenshots", terms: ["Save images to", "Choose Screenshot Folder…", "Save Image writes a uniquely named PNG immediately. Save Image As lets you choose a location. Captures include displayed video and mpv subtitles, without controls or live-caption overlays. HDR is captured as displayed SDR.", "screenshot 截图 截圖 image 图片 圖片"]),
+        .init(page: .general, section: "Screenshots", terms: ["Save images to", "Choose Screenshot Folder…", "Export HDR Image", "10-bit HEIC", "16-bit PNG", "BT.2100 PQ HLG", "screenshot 截图 截圖 image 图片 圖片 hdr"]),
         .init(page: .general, section: "History", terms: ["Recent videos", "Clear Recent Videos & Saved Positions", "Only local playback history is cleared. Media files are untouched.", "history 历史 歷史 记录 紀錄"]),
-        .init(page: .general, section: "Mini Player", terms: ["Always on Top", "Show on All Desktops", "The main window hides while video plays in the floating window. Close the mini window or press Esc to restore it. Switching uses a short fade and respects Reduce Motion.", "Use ⌥⌘P to enter or restore. Double-click or Esc always restores the normal player. Controls hide according to the viewing preference above.", "mini 迷你 小窗 floating 悬浮 浮動"]),
-        .init(page: .enhancement, section: "Enhancement", terms: ["Super Resolution", "Interpolation", "Model", "Target FPS", "Performance Fallback", "RIFE FSRCNNX fps Apple 超分 超解析度 插帧 超帧 補幀"]),
+        .init(page: .general, section: "Mini Player", terms: ["Picture-in-Picture & Mini Player", "Picture-in-Picture Mode", "Floating Mini Player", "macOS System Picture-in-Picture", "Always on Top", "Show on All Desktops", "PiP", "mini 迷你 小窗 floating 悬浮 浮動 画中画 畫中畫"]),
+        .init(page: .enhancement, section: "Enhancement", terms: ["Super Resolution", "Interpolation", "Model", "Target FPS", "Auto 2×", "Dynamic Performance Adjustment", "Performance Fallback", "RIFE FSRCNNX fps Apple 超分 超解析度 插帧 超帧 補幀 动态调节 動態調節"]),
         .init(page: .enhancement, section: "Automatic Activation Limits", terms: ["Start SR above display scale", "SR maximum source height", "Interpolate sources up to", "Interpolation maximum source height", "Limits use the source video's resolution and container frame rate. Super resolution also compares the current viewport scale against the source display size.", "A limit bypasses the selected effect and explains why in its status. It does not lower inference resolution or change your chosen model.", "Reset Activation Limits", "threshold 阈值 門檻 分辨率 解析度"]),
+        .init(page: .playback, section: "Playback", terms: ["Set A, move forward, then set B to repeat the interval. Loop points reset when opening media. Seeking beyond B leaves the loop until playback crosses B again.", "Repeat", "Off", "Current Video", "Play Queue", "A-B Loop 循环 循環 播放"]),
         .init(page: .playback, section: "Decoder", terms: ["hardware software 解码 解碼 软解 軟解 硬解"]),
         .init(page: .playback, section: "Picture & Color", terms: ["HDR EDR ICC rotation 旋转 旋轉 色彩 color aspect ratio"]),
-        .init(page: .playback, section: "Playback", terms: ["Set A, move forward, then set B to repeat the interval. Loop points reset when opening media. Seeking beyond B leaves the loop until playback crosses B again.", "Repeat", "Off", "Current Video", "Play Queue"]),
         .init(page: .playback, section: "Audio · Current Session", terms: ["Audio", "None", "Audio delay", "audio sound 音频 音訊 delay 延迟 延遲"]),
+        .init(page: .playback, section: "Audio Enhancement", terms: ["Audio Enhancement", "Native Multi-Channel Spatial Audio", "AVFoundation", "5.1", "7.1", "Atmos", "Cinema", "Dialogue", "Night Mode", "Loudness", "Denoise", "Spatial", "Bass", "Treble", "音频增强 空间音频 空間音訊 多声道 多聲道 人声 响度 夜间 降噪 声场 低音 高音 均衡器"]),
+        .init(page: .playback, section: "Playback Preferences", terms: ["Speed", "Equalizer", "倍速 均衡器 audio 音频 音訊"]),
+        .init(page: .analysis, section: "Intro & Outro", terms: ["Detect Intro & Outro", "Automatically Skip Intro", "Automatically Skip Outro", "intro outro skip 片头 片尾 跳过 片頭 跳過"]),
+        .init(page: .analysis, section: "Chapters & Tags", terms: ["Automatically Detect Missing Chapters", "Analysis Accuracy", "Output Language", "Analysis Engine", "Recommended Tags", "chapter summary tag accuracy language 章节 识别 主题 概括 标签 推荐 精确度 语言 章節 識別 主題 標籤 推薦 精確度 語言"]),
+        .init(page: .analysis, section: "Local VLM", terms: ["Local VLM API URL", "VLM Model Name", "LM Studio", "Ollama", "llama-server", "Choose Model Folder / File…", "vlm model 模型 本地"]),
+        .init(page: .analysis, section: "Analysis Cache", terms: ["Analysis Cache", "Clear Analysis Cache", "cache 缓存 快取 清理 清除"]),
         .init(page: .subtitles, section: "Tracks & Bilingual", terms: ["Primary Subtitles", "Automatically Load Matching External Subtitles", "Automatically discovers matching subtitle files in the video folder (or Subs / Subtitles subfolders) and pairs Chinese + English/foreign tracks for bilingual viewing.", "Load Subtitles…", "Load Second Subtitles…", "Copy Current Subtitle", "字幕 双语 雙語 external 外挂 外掛"]),
         .init(page: .subtitles, section: "Layout & Appearance", terms: ["font 字体 字型 样式 樣式"]),
         .init(page: .subtitles, section: "Timing & Live Captions", terms: ["Subtitle delay", "Second subtitle delay", "Subtitle scale", "Speech Language", "English (US)", "Chinese (Simplified)", "Chinese (Traditional)", "Japanese", "Korean", "French", "German", "Spanish", "Download Apple Speech Model", "Restart Live Captions", "Reset Timing & Subtitle Style", "Positive delay presents subtitles later (use Z / X or ⇧Z / ⇧X during playback). Live captions use the selected audio track on this Mac; no microphone is recorded.", "speech 语音 語音 live 实时 即時 delay 延迟 延遲"]),
         .init(page: .controls, section: "Seek & Volume", terms: ["← / → and transport buttons", "⇧← / ⇧→", "↑ / ↓ volume step", "seek 快进 快退 快進 快轉 音量 volume"]),
         .init(page: .controls, section: "Keyboard Shortcuts", terms: ["Play / Pause", "Previous / Next Frame", "Previous / Next Video", "Full Screen", "Mini Player / Restore", "Float on Top", "Play Queue", "Enhancement Panel", "Toggle Enhancements", "Video Information", "Mute / Normal Speed", "Subtitle Delay", "Copy Current Subtitle", "Screenshot / Subtitles", "Save Image", "Save Image As", "Add Time Marker", "Settings", "Frame stepping pauses playback. Backward stepping seeks and decodes again; speed and precision depend on the media and active interpolation filters.", "快捷键 快捷鍵 keyboard shortcut frame 逐帧 逐格"]),
-        .init(page: .playback, section: "Playback Preferences", terms: ["Speed", "Equalizer", "倍速 均衡器 audio 音频 音訊"]),
         .init(page: .network, section: nil, terms: ["WebDAV", "OneDrive", "Server", "Account", "Cache", "服务器 伺服器 网盘 雲端 账号 帳號 缓存 快取"])
     ]
     static func find(_ id: String?) -> Self? {
@@ -422,6 +694,99 @@ struct PlayerSettingsDestination: Identifiable {
             let labels = destination.terms.flatMap { [$0, String(localized: String.LocalizationValue($0))] }
             let haystack = ([destination.page.rawValue, destination.page.title, destination.section ?? "", destination.title] + labels).joined(separator: " ")
             return tokens.allSatisfy { haystack.localizedStandardContains(String($0)) }
+        }
+    }
+}
+
+struct AudioEnhancementSettings: View {
+    @ObservedObject var model: PlayerModel
+
+    private var presetBinding: Binding<String> {
+        Binding(
+            get: { model.audioPreset },
+            set: { model.applyAudioPreset($0) }
+        )
+    }
+
+    var body: some View {
+        Picker("Native Spatial Audio", selection: $model.nativeSpatialAudioMode) {
+            Text("Multichannel (5.1 / 7.1 / Atmos)").tag("multichannel")
+            Text("All Audio (Stereo + Multichannel)").tag("all")
+            Text("Off (CoreAudio)").tag("off")
+        }
+        .disabled(model.systemHDRActive)
+        Text("Uses macOS AVFoundation Spatial Audio to pass discrete 5.1 / 7.1 / Atmos channels directly to AirPods Head Tracking and MacBook speakers without stereo downmixing.")
+            .font(.caption).foregroundStyle(.secondary)
+
+        Toggle("Enable Audio Enhancement", isOn: $model.audioEnhanceEnabled)
+            .disabled(!model.master || model.systemHDRActive)
+
+        Picker("Audio Preset", selection: presetBinding) {
+            Text("Off").tag("off")
+            Text("Cinema").tag("cinema")
+            Text("Dialogue").tag("dialogue")
+            Text("Night").tag("night")
+            Text("Music").tag("music")
+            Text("Custom").tag("custom")
+        }
+        .pickerStyle(.segmented)
+        .disabled(!model.master || !model.audioEnhanceEnabled || model.systemHDRActive)
+
+        Group {
+            Toggle("Dynamic Loudness Normalization", isOn: Binding(
+                get: { model.audioLoudnessNorm },
+                set: { model.audioLoudnessNorm = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ))
+            Toggle("Night Mode Compression (DRC)", isOn: Binding(
+                get: { model.audioNightMode },
+                set: { model.audioNightMode = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ))
+            Toggle("FFT Background Denoise", isOn: Binding(
+                get: { model.audioDenoise },
+                set: { model.audioDenoise = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ))
+
+            LabeledContent("Voice Clarity", value: String(format: "%.0f%%", model.audioVoiceClarity * 100))
+            Slider(value: Binding(
+                get: { model.audioVoiceClarity },
+                set: { model.audioVoiceClarity = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ), in: 0...1, step: 0.05)
+
+            LabeledContent("Spatial Soundstage Width", value: String(format: "%.0f%%", model.audioSpatialWidth * 100))
+            Slider(value: Binding(
+                get: { model.audioSpatialWidth },
+                set: { model.audioSpatialWidth = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ), in: 0...1, step: 0.05)
+
+            Picker("Spatial Output Adaptation", selection: $model.audioSpatialMode) {
+                Text("Auto (\(model.resolvedSpatialTarget == "headphone" ? "Headphones" : "Speakers"))").tag("auto")
+                Text("Headphones (Crossfeed)").tag("headphone")
+                Text("Speakers").tag("speaker")
+            }
+
+            LabeledContent("Bass Boost", value: String(format: "%+.1f dB", model.audioBassBoost))
+            Slider(value: Binding(
+                get: { model.audioBassBoost },
+                set: { model.audioBassBoost = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ), in: -6...6, step: 0.5)
+
+            LabeledContent("Treble Clarity", value: String(format: "%+.1f dB", model.audioTrebleBoost))
+            Slider(value: Binding(
+                get: { model.audioTrebleBoost },
+                set: { model.audioTrebleBoost = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+            ), in: -6...6, step: 0.5)
+        }
+        .disabled(!model.master || !model.audioEnhanceEnabled || model.systemHDRActive)
+
+        HStack {
+            Text("Status: \(model.audioEnhanceStatus)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("Reset Audio Enhancement") {
+                model.resetAudioEnhancement()
+            }
+            .controlSize(.small)
         }
     }
 }

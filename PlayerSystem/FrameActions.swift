@@ -45,6 +45,9 @@ struct PlaybackMarker: Codable, Identifiable, Equatable {
         model.markers.sort { $0.time < $1.time }; persistMarkers()
         model.osd.show("Marker Added · \(Self.timestamp(model.position))", symbol: "bookmark.fill")
     }
+    @objc func splitChapterHere() {
+        model?.splitChapterAtCurrentPosition()
+    }
     @objc private func jump(_ item: NSMenuItem) {
         guard let id = item.representedObject as? UUID, let marker = model?.markers.first(where: { $0.id == id }) else { return }
         model?.seek(marker.time)
@@ -136,6 +139,17 @@ struct PlaybackMarker: Codable, Identifiable, Equatable {
         model?.sidebarTab = "enhance"; model?.inspector = true
     }
     @objc private func revealInFinderAction() { model?.showInFinder() }
+    @objc private func analyzeChaptersAction() { model?.analyzeChapters(force: true) }
+    @objc private func cancelChapterAnalysisAction() { model?.cancelChapterAnalysis() }
+    @objc private func toggleShowDetectedChaptersAction() { model?.showDetectedChapters.toggle() }
+    @objc private func recommendTagsAction() {
+        model?.showSidebar("info")
+        model?.recommendContentTags(force: true)
+    }
+    @objc private func jumpToChapter(_ item: NSMenuItem) {
+        guard let seconds = item.representedObject as? NSNumber else { return }
+        model?.seek(seconds.doubleValue)
+    }
 
     func menu() -> NSMenu {
         let menu = NSMenu(); menu.autoenablesItems = false
@@ -252,7 +266,7 @@ struct PlaybackMarker: Codable, Identifiable, Equatable {
         // 3. Speed, Loop & Picture Submenus
         let speedItem = item(String(localized: "Playback Speed"), "speedometer", nil, enabled: isLoaded)
         let speedMenu = NSMenu(); speedMenu.autoenablesItems = false
-        for spd in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+        for spd in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0] {
             let active = abs((model?.speed ?? 1.0) - spd) < 0.01
             speedMenu.addItem(item("\(spd.formatted())×", nil, #selector(selectSpeed(_:)),
                                    enabled: isLoaded, checked: active, object: NSNumber(value: spd)))
@@ -302,18 +316,57 @@ struct PlaybackMarker: Codable, Identifiable, Equatable {
         }
 
         menu.addItem(.separator())
+        menu.addItem(item(String(localized: "A/B Live Compare"), "rectangle.2.swap", #selector(toggleABCompareAction),
+                          enabled: isLoaded && hasVideo, checked: model?.abCompareActive == true))
+        menu.addItem(item(String(localized: "Export Enhanced Video / Clip…"), "film.stack", #selector(openExportAction),
+                          enabled: isLoaded && model?.path.isEmpty == false))
+        menu.addItem(.separator())
 
         let imageMenu = submenu(String(localized: "Image"), "photo")
         // 4. Frame Capture, Live Text & Markers
         imageMenu.addItem(item(String(localized: "Copy Frame"), "doc.on.clipboard", #selector(copyFrame), enabled: isLoaded && model?.audioOnly != true))
         imageMenu.addItem(item(String(localized: "Save Image"), "camera", #selector(save), enabled: isLoaded && model?.audioOnly != true))
         imageMenu.addItem(item(String(localized: "Save Image As…"), "square.and.arrow.down", #selector(saveAs), enabled: isLoaded && model?.audioOnly != true))
-        imageMenu.addItem(item(String(localized: "Export HDR Image…"), "sun.max", #selector(saveHDRAs), enabled: isLoaded && model?.systemHDRActive == true))
+        if model?.systemHDRActive == true || model?.isHDRSource == true {
+            imageMenu.addItem(item(String(localized: "Export HDR Image…"), "sun.max", #selector(saveHDRAs), enabled: isLoaded && model?.audioOnly != true))
+        }
         imageMenu.addItem(item(String(localized: "Set Current Frame as Cover"), "photo.badge.checkmark", #selector(setCurrentFrameAsCover),
                           enabled: isLoaded && model?.audioOnly != true && model?.path.hasPrefix("/") == true))
         menu.addItem(item(String(localized: "Live Text"), "text.viewfinder", #selector(liveText),
                           enabled: isLoaded && model?.audioOnly != true && ImageAnalyzer.isSupported))
         menu.addItem(.separator())
+        let chaptersMenu = submenu(String(localized: "Chapters & Themes"), "text.book.closed")
+        let statusTitle = model?.chapterAnalysisStateLabel ?? String(localized: "Not Analyzed")
+        let statusItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        chaptersMenu.addItem(statusItem)
+        if model?.chapterAnalysisBusy == true {
+            chaptersMenu.addItem(item(String(localized: "Cancel Analysis"), "xmark.circle", #selector(cancelChapterAnalysisAction), enabled: true))
+        } else {
+            let canAnalyze = isLoaded && hasVideo && model?.path.hasPrefix("/") == true
+            let actionTitle = (model?.chapterSummaries.isEmpty == true && model?.generatedChapters.isEmpty == true)
+                ? String(localized: "Detect Chapters & Summarize")
+                : String(localized: "Re-analyze Chapters & Themes")
+            chaptersMenu.addItem(item(actionTitle, "sparkles", #selector(analyzeChaptersAction), enabled: canAnalyze))
+        }
+        chaptersMenu.addItem(item(String(localized: "Recommend Content Tags"), "tag", #selector(recommendTagsAction),
+                                  enabled: isLoaded && hasVideo && model?.path.hasPrefix("/") == true && model?.tagRecommendationBusy != true))
+        chaptersMenu.addItem(item(String(localized: "Split Chapter Here"), "scissors", #selector(splitChapterHere), enabled: isLoaded && hasVideo))
+        if model?.chapters.isEmpty == true {
+            chaptersMenu.addItem(item(String(localized: "Show Detected Chapters"), nil, #selector(toggleShowDetectedChaptersAction),
+                                      enabled: true, checked: model?.showDetectedChapters == true))
+        }
+        if let chapterList = model?.effectiveChapters, !chapterList.isEmpty {
+            chaptersMenu.addItem(.separator())
+            for chapter in chapterList {
+                let summary = model?.chapterSummary(for: chapter.id)
+                let display = (summary != nil && !summary!.isEmpty && !chapter.title.contains(summary!))
+                    ? "\(chapter.title) · \(summary!)"
+                    : chapter.title
+                chaptersMenu.addItem(item(Self.timestamp(chapter.time) + " · " + display, nil, #selector(jumpToChapter(_:)),
+                                          enabled: isLoaded, object: NSNumber(value: chapter.time)))
+            }
+        }
         menu.addItem(item(String(localized: "Add Time Marker"), "bookmark", #selector(addMarker), enabled: isLoaded))
         if let markers = model?.markers, !markers.isEmpty {
             let list = item(String(localized: "Time Markers"), "bookmark.fill", #selector(addMarker), enabled: isLoaded)
@@ -348,6 +401,8 @@ struct PlaybackMarker: Codable, Identifiable, Equatable {
         }
         return menu
     }
+    @objc private func toggleABCompareAction() { model?.toggleABCompare() }
+    @objc private func openExportAction() { model?.openExportSheet() }
     private var filename: String {
         let base = model.map { $0.path.hasPrefix("/") ? URL(fileURLWithPath: $0.path).deletingPathExtension().lastPathComponent : "Network-Frame" } ?? "Frame"
         return "\(base.prefix(48))-\(Int(max(0, model?.position ?? 0)))s-\(UUID().uuidString.prefix(8)).png"
@@ -422,19 +477,35 @@ struct PlaybackMarker: Codable, Identifiable, Equatable {
         }
     }
     @objc func saveHDRAs() {
-        guard let model, model.loaded, model.systemHDRActive else { return }
+        guard let model, model.loaded, (model.systemHDRActive || model.isHDRSource) else { return }
         let name = (filename as NSString).deletingPathExtension + ".heic"
+        let expectedPath = model.path
+        let useSystemHDR = model.systemHDRActive
         model.fileDialogs.export(title: "Export HDR Image…", filename: name, type: .heic,
                                  directory: folder, load: { [weak model] in
-            guard let model, model.systemHDRActive else { throw CancellationError() }
+            guard let model else { throw CancellationError() }
             let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("luma-hdr-\(UUID()).heic")
             defer { try? FileManager.default.removeItem(at: temporary) }
-            try await model.systemHDRPlayback.capture(to: temporary, preservingHDR: true)
+            if useSystemHDR {
+                try await model.systemHDRPlayback.capture(to: temporary, preservingHDR: true)
+            } else if let session = model.session {
+                let error: String? = await withCheckedContinuation { continuation in
+                    session.saveHDRFrame(to: temporary.path, expectedPath: expectedPath) { err in
+                        continuation.resume(returning: err)
+                    }
+                }
+                if let error {
+                    throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: error])
+                }
+            } else {
+                throw CancellationError()
+            }
             try Task.checkCancellation()
             return try await Task.detached(priority: .utility) { try Data(contentsOf: temporary) }.value
         }) { [weak self] result in
             switch result {
-            case .success: self?.report(nil)
+            case .success:
+                self?.model?.osd.show("HDR Image Saved", symbol: "sun.max.fill")
             case .failure(let error): self?.report(error.localizedDescription)
             }
         }

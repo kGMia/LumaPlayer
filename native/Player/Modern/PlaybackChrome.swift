@@ -1,5 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+import AVKit
+
+/// Subtle macOS haptic feedback for timeline chapter/marker snapping and split-wipe alignment.
+enum PlayerHaptics {
+    @MainActor static func alignment() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+    }
+    @MainActor static func generic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+    }
+}
+
+/// Native macOS AirPlay & system audio output route picker.
+struct AirPlayRoutePicker: NSViewRepresentable {
+    var player: AVPlayer?
+    @Environment(\.colorScheme) private var colorScheme
+    private func applyAppearance(to view: AVRoutePickerView) {
+        let isLight = (colorScheme == .light)
+        view.appearance = NSAppearance(named: isLight ? .aqua : .darkAqua)
+        let normalColor: NSColor = isLight ? NSColor.black.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.92)
+        let activeColor: NSColor = NSColor.controlAccentColor
+        view.setRoutePickerButtonColor(normalColor, for: .normal)
+        view.setRoutePickerButtonColor(normalColor, for: .normalHighlighted)
+        view.setRoutePickerButtonColor(activeColor, for: .active)
+        view.setRoutePickerButtonColor(activeColor, for: .activeHighlighted)
+    }
+    func makeNSView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.isRoutePickerButtonBordered = false
+        view.player = player
+        applyAppearance(to: view)
+        return view
+    }
+    func updateNSView(_ nsView: AVRoutePickerView, context: Context) {
+        if nsView.player !== player { nsView.player = player }
+        applyAppearance(to: nsView)
+    }
+}
 
 /// Local transitions only: video geometry and telemetry polling must never animate.
 struct PlayerSymbol: View {
@@ -66,12 +104,63 @@ struct OSDToastView: View {
     }
 }
 
-/// Adaptive semantic icon/label button style that never shifts tint when panel responder state changes.
+/// Floating Liquid Glass action pill shown when playback enters a detected intro or outro segment.
+struct SkipSegmentPill: View {
+    let segment: MediaSkipSegment
+    let advancesToNext: Bool
+    let onSkip: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var actionTitle: LocalizedStringKey {
+        if segment.kind == .intro { return "Skip Intro" }
+        return advancesToNext ? "Next Episode" : "Skip Outro"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onSkip) {
+                HStack(spacing: 7) {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(actionTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                .padding(.vertical, 9)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+                .frame(height: 14)
+                .opacity(0.3)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 4)
+            .accessibilityLabel("Dismiss")
+        }
+        .modifier(PlaybackGlass(cornerRadius: 18))
+        .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .trailing)))
+    }
+}
+
+/// Adaptive semantic icon/label button style with touch-friendly hit target.
 private struct TransportButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .frame(minWidth: 28, minHeight: 30)
+            .frame(minWidth: 32, minHeight: 34)
             .foregroundStyle(.primary)
             .opacity(configuration.isPressed ? 0.65 : 1.0)
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.92 : 1)
@@ -143,7 +232,7 @@ struct CleanWhiteVolumeBar: View {
                 value = min(range.upperBound, max(range.lowerBound, value + step))
             }
         }
-        .frame(width: 72, height: 18)
+        .frame(width: 76, height: 28)
     }
 }
 
@@ -151,7 +240,7 @@ private struct PlaybackSpeedMenu: View {
     @ObservedObject var model: PlayerModel
     var body: some View {
         Menu {
-            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
+            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { value in
                 Button {
                     model.setSpeed(value)
                 } label: {
@@ -180,12 +269,37 @@ struct TimelineNavigationMenu: View {
     @ObservedObject var model: PlayerModel
     var body: some View {
         Menu {
-            if !model.chapters.isEmpty {
-                Section("Chapters") {
-                    ForEach(model.chapters) { chapter in
-                        Button { model.seek(chapter.time) } label: {
-                            Label("\(FrameActions.timestamp(chapter.time)) · \(chapter.title)", systemImage: "text.book.closed")
+            let chapterList = model.effectiveChapters
+            if !model.skipSegments.isEmpty {
+                Section("Intro & Outro") {
+                    ForEach(model.skipSegments) { seg in
+                        Button {
+                            model.seek(seg.end)
+                        } label: {
+                            let label = seg.kind == .intro ? String(localized: "Skip Intro") : String(localized: "Skip Outro")
+                            Label("\(label) (\(FrameActions.timestamp(seg.start))–\(FrameActions.timestamp(seg.end)))", systemImage: "forward.end.fill")
                         }
+                    }
+                }
+            }
+            Section(model.chapters.isEmpty && !model.generatedChapters.isEmpty ? "Detected Chapters" : "Chapters") {
+                Button(model.chapterAnalysisBusy ? "Analyzing Chapters…" : (model.chapterSummaries.isEmpty ? "Detect Chapters & Summarize" : "Re-analyze Chapters & Themes"),
+                       systemImage: "sparkles") {
+                    model.analyzeChapters(force: true, preserveCurrentBoundaries: !chapterList.isEmpty)
+                }
+                .disabled(!model.loaded || !model.hasMotionVideo || model.chapterAnalysisBusy || !model.path.hasPrefix("/"))
+                Button("Split Chapter Here", systemImage: "scissors") { model.splitChapterAtCurrentPosition() }
+                    .disabled(!model.loaded || !model.hasMotionVideo || model.chapterAnalysisBusy)
+                if !model.chapterAnalysisStatus.isEmpty {
+                    Text(model.chapterAnalysisStatus)
+                }
+                ForEach(chapterList) { chapter in
+                    Button { model.seek(chapter.time) } label: {
+                        let summary = model.chapterSummary(for: chapter.id)
+                        let displayTitle = (summary != nil && !summary!.isEmpty && !chapter.title.contains(summary!))
+                            ? "\(chapter.title) · \(summary!)"
+                            : chapter.title
+                        Label("\(FrameActions.timestamp(chapter.time)) · \(displayTitle)", systemImage: "text.book.closed")
                     }
                 }
             }
@@ -198,7 +312,7 @@ struct TimelineNavigationMenu: View {
                     }
                 }
             }
-            if model.chapters.isEmpty && model.markers.isEmpty { Text("No chapters or markers") }
+            if chapterList.isEmpty && model.markers.isEmpty && model.skipSegments.isEmpty { Text("No chapters or markers") }
         } label: { Label("Chapters & Markers", systemImage: "bookmark") }
     }
 }
@@ -227,7 +341,7 @@ private struct PlaybackOptionsMenu: View {
             ABLoopMenu(model: model)
             if compact {
                 Menu {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { speed in
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { speed in
                         Button("\(speed.formatted())×", systemImage: abs(model.speed - speed) < 0.01 ? "checkmark" : "speedometer") {
                             model.setSpeed(speed)
                         }
@@ -256,52 +370,32 @@ private struct PlaybackOptionsMenu: View {
 
             Divider()
 
-            Picker(selection: $model.decoder) {
-                Label("Software", systemImage: "cpu").tag("no")
-                Label("Auto · Hardware Enabled", systemImage: "bolt.circle").tag("auto")
-                Label("Hardware · Copy", systemImage: "square.on.square").tag("videotoolbox-copy")
-            } label: {
-                Label("Decoder", systemImage: "cpu")
+            Toggle(isOn: Binding(get: { model.abCompareActive }, set: { _ in model.toggleABCompare() })) {
+                Label("A/B Live Compare", systemImage: "rectangle.2.swap")
             }
-
-            Picker(selection: $model.rotation) {
-                Text("0°").tag(0)
-                Text("90°").tag(90)
-                Text("180°").tag(180)
-                Text("270°").tag(270)
-            } label: {
-                Label("Rotation", systemImage: "rotate.right")
-            }
-            VideoGeometryControls(model: model)
+            .disabled(!model.loaded || !model.hasMotionVideo)
 
             Menu {
-                Button("Neutral") { model.applyLook("neutral") }
-                Button("Vivid") { model.applyLook("vivid") }
-                Button("Soft") { model.applyLook("soft") }
-                Button("Monochrome") { model.applyLook("mono") }
-            } label: {
-                Label("Video Looks", systemImage: "camera.filters")
-            }
-
-            Menu {
-                Picker("Output Color Profile", selection: $model.colorProfile) {
-                    Text("Automatic · Source Metadata").tag("auto")
-                    Text("Current Display ICC").tag("display")
-                    Text("sRGB ICC").tag("srgb")
-                    Text("Display P3 ICC").tag("p3")
-                    if UserDefaults.standard.data(forKey: "customICCData") != nil {
-                        Text("Custom ICC").tag("custom")
-                    }
-                }
-                .labelsHidden()
-                Divider()
-                Button {
-                    model.chooseColorProfile()
+                Picker(selection: $model.rotation) {
+                    Text("0°").tag(0)
+                    Text("90°").tag(90)
+                    Text("180°").tag(180)
+                    Text("270°").tag(270)
                 } label: {
-                    Label("Load RGB ICC Profile…", systemImage: "doc.badge.plus")
+                    Label("Rotation", systemImage: "rotate.right")
+                }
+                VideoGeometryControls(model: model)
+                Divider()
+                Menu {
+                    Button("Neutral") { model.applyLook("neutral") }
+                    Button("Vivid") { model.applyLook("vivid") }
+                    Button("Soft") { model.applyLook("soft") }
+                    Button("Monochrome") { model.applyLook("mono") }
+                } label: {
+                    Label("Video Looks", systemImage: "camera.filters")
                 }
             } label: {
-                Label("Output Color Profile", systemImage: "paintpalette")
+                Label("Picture", systemImage: "aspectratio")
             }
 
             Divider()
@@ -366,11 +460,11 @@ private struct PlaybackOptionsMenu: View {
                 Divider()
                 Button("Load Subtitles…", systemImage: "doc.badge.plus") { model.openPanel(subtitle: true) }
                 Button("Load Second Subtitles…", systemImage: "captions.bubble") { model.openPanel(subtitle: true, secondary: true) }
+                Button("Search Online Subtitles…", systemImage: "magnifyingglass") { model.showOnlineSubtitleSheet = true }
+                    .disabled(!model.loaded && model.path.isEmpty)
             } label: { Label("Subtitles", systemImage: "captions.bubble") }
 
-            Toggle(isOn: $model.showTimelinePreview) {
-                Label("Timeline Hover Preview", systemImage: "photo.on.rectangle.angled")
-            }
+            Divider()
 
             Button {
                 model.stepFrame()
@@ -385,6 +479,15 @@ private struct PlaybackOptionsMenu: View {
                 Label("Save Screenshot", systemImage: "camera")
             }
             .disabled(!model.loaded)
+
+            Button {
+                model.openExportSheet()
+            } label: {
+                Label("Export Enhanced Video / Clip…", systemImage: "film.stack")
+            }
+            .disabled(!model.loaded || model.path.isEmpty)
+
+            Divider()
 
             Button {
                 openSettings()
@@ -539,6 +642,10 @@ struct FloatingTransport: View {
                 range: 0...100
             )
             .accessibilityLabel("Volume")
+            AirPlayRoutePicker(player: model.systemHDRActive ? model.systemHDRPlayback.player : nil)
+                .frame(width: 28, height: 28)
+                .help("AirPlay & Audio Output")
+                .accessibilityLabel("AirPlay and audio output")
             }
             Button { model.quickSettings = false; model.queuePopover.toggle() } label: {
                 Image(systemName: "list.bullet")
@@ -547,7 +654,6 @@ struct FloatingTransport: View {
             .accessibilityLabel("Play Queue").help("Play Queue (⇧⌘P)")
             .popover(isPresented: $model.queuePopover, arrowEdge: .top) {
                 QueueView(model: model, metadataActive: model.queuePopover)
-                    .presentationBackground(.ultraThinMaterial)
                     .preferredColorScheme(model.effectiveChromeColorScheme)
             }
             if !compact {
@@ -574,12 +680,12 @@ struct FloatingTransport: View {
             .accessibilityLabel("Quick settings").help("Enhancement settings")
             .popover(isPresented: $settings, arrowEdge: .top) {
                 QuickEnhancementSettings(model: model)
-                    .presentationBackground(.ultraThinMaterial)
                     .preferredColorScheme(model.effectiveChromeColorScheme)
             }
             if !compact {
             Button { model.toggleMiniPlayer() } label: { Image(systemName: model.miniPlayer ? "pip.exit" : "pip.enter") }
-                .accessibilityLabel("Mini Player").help("Mini Player (⌥⌘P)")
+                .accessibilityLabel(model.pipMode == "system" ? "Picture-in-Picture" : "Mini Player")
+                .help(model.pipMode == "system" ? "Picture-in-Picture (⌥⌘P)" : "Mini Player (⌥⌘P)")
                 .disabled(model.windowTransition)
             }
             Button { model.toggleFullScreen() } label: { Image(systemName: model.fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }
@@ -614,6 +720,7 @@ struct PlaybackTimeline: View {
     @State private var stalePreviewSince: Double?
     @State private var lastShownPreviewTime: Double = 0
     @State private var lastShownPreviewRatio: CGFloat = 0
+    @State private var lastSnappedAnchorKey: String? = nil
     private var limit: Double { timeline.duration.isFinite ? max(0.001, timeline.duration) : 1 }
     private func bounded(_ value: Double) -> Double { value.isFinite ? min(limit, max(0, value)) : 0 }
     private var activeValue: Double { bounded(preview ?? timeline.presentationPosition) }
@@ -621,7 +728,7 @@ struct PlaybackTimeline: View {
     private var showSeeking: Bool { delayedSeekID != nil && delayedSeekID == timeline.pendingSeek?.id && !scrubbing && model.playbackActivity == .seeking }
     private var progressRatio: CGFloat { CGFloat(min(1, max(0, activeValue / limit))) }
     private var activePreviewTime: Double? {
-        guard model.path.hasPrefix("/"), model.showTimelinePreview, model.hasMotionVideo, model.loaded, timeline.duration > 0 else { return nil }
+        guard !model.mediaSwitch.active, model.path.hasPrefix("/"), model.showTimelinePreview, model.hasMotionVideo, model.loaded, timeline.duration > 0 else { return nil }
         return preview ?? hoverTime
     }
     private var requestedPreviewTime: Double? {
@@ -647,11 +754,12 @@ struct PlaybackTimeline: View {
 
             GeometryReader { geometry in
                 let trackWidth = max(0, geometry.size.width)
-                let bubbleW: CGFloat = compact ? 132 : 172
+                let bubbleW: CGFloat = compact ? 136 : 184
                 let rawX = displayRatio * trackWidth - bubbleW * 0.5
                 let clampedX = min(max(0, rawX), max(0, trackWidth - bubbleW))
                 ZStack(alignment: .leading) {
-                    ChapterTrack(chapters: model.chapters, markers: model.markers,
+                    ChapterTrack(chapters: model.effectiveChapters, markers: model.markers,
+                                 skipSegments: model.skipSegments,
                                  duration: limit, position: activeValue,
                                  hover: scrubbing ? activeValue : (isHoveringTrack ? Double(hoverRatio) * limit : nil),
                                  width: trackWidth, compact: compact)
@@ -665,7 +773,7 @@ struct PlaybackTimeline: View {
                             .offset(x: min(max(0, trackWidth * progressRatio - knobSize * 0.5), max(0, trackWidth - knobSize)))
                     }
                 }
-                .frame(width: trackWidth, height: compact ? 16 : 20, alignment: .leading)
+                .frame(width: trackWidth, height: compact ? 26 : 32, alignment: .leading)
                 .contentShape(Rectangle())
                 .accessibilityElement()
                 .accessibilityLabel("Playback position")
@@ -709,21 +817,29 @@ struct PlaybackTimeline: View {
                             guard dragPath == model.path else { return }
                             if !scrubbing { scrubbing = true }
                             let ratio = min(1, max(0, gesture.location.x / max(1, trackWidth)))
-                            hoverRatio = ratio
-                            lastShownPreviewRatio = ratio
-                            let target = bounded(Double(ratio) * limit)
-                            preview = target
-                            lastShownPreviewTime = target
-                            model.previewScrub(to: target, expectedPath: model.path)
+                            let rawTarget = bounded(Double(ratio) * limit)
+                            let snapped = snappedTime(for: rawTarget, trackWidth: trackWidth)
+                            let effectiveTarget = snapped.time
+                            let effectiveRatio = CGFloat(min(1, max(0, effectiveTarget / limit)))
+                            if snapped.anchorKey != lastSnappedAnchorKey {
+                                lastSnappedAnchorKey = snapped.anchorKey
+                                if snapped.anchorKey != nil { PlayerHaptics.alignment() }
+                            }
+                            hoverRatio = effectiveRatio
+                            lastShownPreviewRatio = effectiveRatio
+                            preview = effectiveTarget
+                            lastShownPreviewTime = effectiveTarget
+                            model.previewScrub(to: effectiveTarget, expectedPath: model.path)
                         }
                         .onEnded { gesture in
-                            defer { dragPath = nil }
+                            defer { dragPath = nil; lastSnappedAnchorKey = nil }
                             guard interactive, dragPath == model.path else {
                                 if let dragPath { model.cancelScrubbing(for: dragPath) }
                                 scrubbing = false; preview = nil; return
                             }
                             let ratio = min(1, max(0, gesture.location.x / max(1, trackWidth)))
-                            let finalTime = bounded(Double(ratio) * limit)
+                            let rawFinal = bounded(Double(ratio) * limit)
+                            let finalTime = snappedTime(for: rawFinal, trackWidth: trackWidth).time
                             // Establish the pending target before dropping the local
                             // drag preview, so no old decoder clock can flash through.
                             model.seek(bounded(finalTime))
@@ -733,14 +849,17 @@ struct PlaybackTimeline: View {
                 )
                 .overlay(alignment: .topLeading) {
                     if trackWidth > 16 && (isShowingPreview || lastShownPreviewTime > 0) {
+                        let chapterInfo = model.chapterPreview(at: displayTime)
                         TimelinePreviewAboveTrack(x: clampedX) {
                             TimelinePreviewBubble(
                                 image: previewImage,
                                 timestamp: time(displayTime),
                                 imageTimestamp: previewImageTime.map(time),
-                                chapter: model.chapterTitle(at: displayTime),
+                                chapter: chapterInfo?.title,
+                                chapterSummary: chapterInfo?.summary,
                                 status: previewStatus,
-                                compact: compact
+                                compact: compact,
+                                active: isShowingPreview
                             )
                             .frame(width: bubbleW)
                             .fixedSize(horizontal: false, vertical: true)
@@ -756,7 +875,7 @@ struct PlaybackTimeline: View {
                     }
                 }
             }
-            .frame(height: compact ? 16 : 20)
+            .frame(height: compact ? 26 : 32)
 
             if !compact {
                 Button { showsRemaining.toggle() } label: {
@@ -875,6 +994,26 @@ struct PlaybackTimeline: View {
         .contextMenu { TimelineNavigationMenu(model: model) }
         .help("\(time(timeline.position)) / \(time(timeline.duration)) · Click or drag to seek")
     }
+    private func snappedTime(for rawTime: Double, trackWidth: CGFloat) -> (time: Double, anchorKey: String?) {
+        guard trackWidth > 16, limit > 0 else { return (rawTime, nil) }
+        let snapWindow = max(0.35, limit * Double(6.0 / trackWidth))
+        var bestTime = rawTime
+        var bestDelta = snapWindow
+        var bestKey: String? = nil
+        for chapter in model.effectiveChapters where chapter.time > 0 {
+            let delta = abs(chapter.time - rawTime)
+            if delta <= bestDelta {
+                bestDelta = delta; bestTime = chapter.time; bestKey = "c:\(chapter.id)"
+            }
+        }
+        for marker in model.markers {
+            let delta = abs(marker.time - rawTime)
+            if delta <= bestDelta {
+                bestDelta = delta; bestTime = marker.time; bestKey = "m:\(marker.id.uuidString)"
+            }
+        }
+        return (bestTime, bestKey)
+    }
     private func time(_ value: Double) -> String {
         guard value.isFinite, value >= 0 else { return "--:--" }
         let seconds = Int(min(value, Double(Int32.max)))
@@ -893,13 +1032,15 @@ struct EnhancementControls: View {
                 Text("FSRCNNX Metal · Fast").tag("fsrcnnx_metal8")
                 Text("FSRCNNX Metal · Quality").tag("fsrcnnx_metal16")
                 Text("Apple · Low Latency").tag("apple")
-                Text("FSRCNNX GLSL · 8").tag("fsrcnnx8")
-                Text("FSRCNNX GLSL · 16").tag("fsrcnnx16")
+                Text("Apple MetalFX · 2× (SDR/HDR)").tag("metalfx")
+                Text("Anime Line-Art · 2× (SDR/HDR)").tag("anime_lineart")
+                Text("FSRCNNX GLSL · 8 (SDR/HDR)").tag("fsrcnnx8")
+                Text("FSRCNNX GLSL · 16 (SDR/HDR)").tag("fsrcnnx16")
             }
             if model.sr != "off" {
                 Toggle("Split-Screen SR Compare", isOn: $model.srCompare)
                     .disabled(!model.supportsSRComparison)
-                Text("Compare bilinear source scaling with FSRCNNX Metal output. Both sides retain the current interpolation.")
+                Text("Compare bilinear source scaling with FSRCNNX Metal or Apple MetalFX output. Both sides retain the current interpolation.")
                     .font(.caption).foregroundStyle(.secondary)
                 if model.srCompare {
                     HStack(spacing: 8) {
@@ -913,33 +1054,161 @@ struct EnhancementControls: View {
                 }
             }
             Picker("Interpolation", selection: $model.fi) {
-                Text("Off").tag("off"); Text("RIFE Metal").tag("rife"); Text("Apple · 2×").tag("apple")
+                Text("Off").tag("off")
+                Text("RIFE Metal").tag("rife")
+                Text("Apple Optical Flow").tag("apple")
             }
             if model.fi == "rife" {
                 Picker("Model", selection: $model.tier) {
-                    Text("Fast").tag("fast"); Text("Balanced · Heavy").tag("balanced"); Text("HQ · Experimental").tag("hq")
+                    Text("Fast").tag("fast")
+                    Text("Balanced · Heavy").tag("balanced")
+                    Text("HQ · Experimental").tag("hq")
                 }
                 Picker("Target FPS", selection: $model.targetFPS) {
-                    Text("48").tag(48); Text("60").tag(60)
+                    Text("Auto 2×").tag(0)
+                    Text("Auto 4×").tag(4)
+                    Text("48").tag(48)
+                    Text("60").tag(60)
+                }.pickerStyle(.segmented)
+            } else if model.fi == "apple" {
+                Picker("Quality", selection: $model.appleFIQuality) {
+                    Text("Low Latency").tag("low_latency")
+                    Text("Normal · FRC").tag("normal")
+                    Text("Quality · FRC").tag("quality")
+                }
+                Picker("Target Cadence", selection: $model.appleFIFactor) {
+                    Text("2×").tag(2)
+                    Text("4×").tag(4)
                 }.pickerStyle(.segmented)
             }
             LabeledContent("Super Resolution") {
-                Text(model.srStatus).multilineTextAlignment(.trailing).textSelection(.enabled)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusDotColor(active: model.srEffectActive, status: model.srStatus, dynamic: false))
+                        .frame(width: 6, height: 6)
+                    Text(model.srStatus).multilineTextAlignment(.trailing).textSelection(.enabled)
+                }
             }.font(.caption).foregroundStyle(.secondary)
             LabeledContent("Interpolation") {
-                Text(model.fiStatus).multilineTextAlignment(.trailing).textSelection(.enabled)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(statusDotColor(active: model.fiEffectActive, status: model.fiStatus, dynamic: model.fiDynamicStage == .x2 || model.fiDynamicStage == .balanced || model.fiDynamicStage == .fast))
+                        .frame(width: 6, height: 6)
+                    Text(model.fiStatus).multilineTextAlignment(.trailing).textSelection(.enabled)
+                }
             }.font(.caption).foregroundStyle(.secondary)
-            Toggle("Performance Fallback", isOn: $model.automatic)
-            Text("For a first try, choose RIFE Fast at 48 fps with Performance Fallback enabled. Unsupported sources are bypassed; check the status above.")
+            if model.autoDownsampleLowEffectiveSource {
+                LabeledContent("Effective Source") {
+                    if model.effectiveSourceAnalyzing {
+                        Text("Analyzing…")
+                    } else if let profile = model.effectiveSourceProfile {
+                        Text(profile.summaryDescription)
+                    } else {
+                        Text("Waiting for video")
+                    }
+                }.font(.caption).foregroundStyle(.secondary)
+            }
+            Toggle("Dynamic Performance Adjustment", isOn: $model.automatic)
+            Text("Steps down RIFE quality (HQ → Balanced → Fast → Off) or pauses interpolation under sustained GPU load, and recovers automatically when headroom returns.")
                 .font(.caption).foregroundStyle(.secondary)
+            if model.fiNeedsRetry {
+                Button("Restore Enhancement", systemImage: "arrow.clockwise") {
+                    model.retry()
+                }
+                .controlSize(.small)
+            }
+            let headroom = AppleSiliconHeadroom.current
+            Text(headroom.recommendationSummary)
+                .font(.caption).foregroundStyle(.secondary)
+            if model.fi == "rife",
+               (model.tier != headroom.recommendedRIFETier || model.targetFPS != headroom.recommendedTargetFPS || !model.automatic) {
+                Button("Apply Recommended Preset", systemImage: "wand.and.stars") {
+                    model.tier = headroom.recommendedRIFETier
+                    model.targetFPS = headroom.recommendedTargetFPS
+                    model.automatic = true
+                }
+                .controlSize(.small)
+            }
         }.disabled(model.systemHDRActive)
+    }
+    private func statusDotColor(active: Bool, status: String, dynamic: Bool) -> Color {
+        if status.hasPrefix("Error") || status.hasPrefix("Degraded") { return .red }
+        if dynamic || status.hasPrefix("Warming") || status.hasPrefix("Switching") || status.hasPrefix("Dynamic") { return .orange }
+        if active && (status.hasPrefix("Active") || status.hasPrefix("Paused") || status.hasPrefix("Scene cut")) { return .green }
+        return .secondary.opacity(0.45)
     }
 }
 struct QuickEnhancementSettings: View {
     @ObservedObject var model: PlayerModel
+    private var preferredPopoverHeight: CGFloat {
+        let windowHeight = model.window?.contentLayoutRect.height
+            ?? model.window?.frame.height
+            ?? (NSScreen.main?.visibleFrame.height ?? 820)
+        return max(360, min(680, windowHeight - 110))
+    }
+    private var audioChannelSummary: String {
+        if model.systemHDRActive { return String(localized: "System Audio · Spatial / AirPlay Ready") }
+        let outParams = model.snapshot["audio-out-params"] as? [String: Any] ?? [:]
+        let inParams = model.snapshot["audio-params"] as? [String: Any] ?? [:]
+        let channels = (outParams["channels"] as? String) ?? (inParams["channels"] as? String) ?? ""
+        let rate = (outParams["samplerate"] as? NSNumber)?.intValue ?? (inParams["samplerate"] as? NSNumber)?.intValue ?? 0
+        let currentAO = (model.snapshot["current-ao"] as? String) ?? ""
+        let spatialBadge = (currentAO == "avfoundation" && model.nativeSpatialAudioMode != "off") ? " · Spatial" : ""
+        let chLabel = channels.isEmpty ? String(localized: "System Default") : channels
+        return rate > 0 ? "\(chLabel) · \(rate / 1000) kHz\(spatialBadge)" : "\(chLabel)\(spatialBadge)"
+    }
     var body: some View {
         Form {
             Section("Enhancement") { EnhancementControls(model: model) }
+            Section("Audio & AirPlay") {
+                LabeledContent("Output Route") {
+                    HStack(spacing: 8) {
+                        Text(audioChannelSummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        AirPlayRoutePicker(player: model.systemHDRActive ? model.systemHDRPlayback.player : nil)
+                            .frame(width: 24, height: 24)
+                            .help("AirPlay & Audio Output")
+                    }
+                }
+                if !model.systemHDRActive {
+                    Picker("Native Spatial Audio", selection: $model.nativeSpatialAudioMode) {
+                        Text("Multichannel").tag("multichannel")
+                        Text("All Audio").tag("all")
+                        Text("Off").tag("off")
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Audio Preset", selection: Binding(
+                        get: { model.audioPreset },
+                        set: { model.applyAudioPreset($0) }
+                    )) {
+                        Text("Off").tag("off")
+                        Text("Cinema").tag("cinema")
+                        Text("Dialogue").tag("dialogue")
+                        Text("Night").tag("night")
+                        Text("Music").tag("music")
+                        Text("Custom").tag("custom")
+                    }
+                    Picker("Spatial Output", selection: $model.audioSpatialMode) {
+                        Text("Auto (\(model.resolvedSpatialTarget == "headphone" ? "Headphones" : "Speakers"))").tag("auto")
+                        Text("Headphones").tag("headphone")
+                        Text("Speakers").tag("speaker")
+                    }
+                    .pickerStyle(.segmented)
+                    HStack(spacing: 12) {
+                        Toggle("Loudness Norm", isOn: Binding(
+                            get: { model.audioLoudnessNorm },
+                            set: { model.audioLoudnessNorm = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+                        ))
+                        Toggle("Night DRC", isOn: Binding(
+                            get: { model.audioNightMode },
+                            set: { model.audioNightMode = $0; if model.audioPreset != "custom" { model.audioPreset = "custom" } }
+                        ))
+                    }
+                    .font(.caption)
+                }
+            }
             Section("Decoder") { DecoderSettings(model: model) }
             Section("Appearance") {
                 Picker("Controls Theme", selection: $model.chromeTheme) {
@@ -954,8 +1223,8 @@ struct QuickEnhancementSettings: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
-        .frame(width: 360)
-        .fixedSize(horizontal: false, vertical: true)
+        .scrollEdgeEffectStyle(.soft, for: .top)
+        .frame(width: 370, height: preferredPopoverHeight)
     }
 }
 
@@ -974,13 +1243,24 @@ struct PlayerWindowBridge: NSViewRepresentable {
                 guard let self, let window, self.window === window,
                       let model = self.model, model.window !== window else { return }
                 if !window.styleMask.contains(.fullScreen) {
-                    // Retain existing saved positions and AppKit's screen-aware restore.
-                    window.setFrameUsingName("IIVE.MainWindow")
-                    window.setFrameAutosaveName("IIVE.MainWindow")
+                    if PlayerWindowRegistry.shared.models.count <= 1 {
+                        // Retain existing saved positions and AppKit's screen-aware restore for the primary window.
+                        window.setFrameUsingName("IIVE.MainWindow")
+                        window.setFrameAutosaveName("IIVE.MainWindow")
+                    } else if let anchor = PlayerWindowRegistry.shared.activeModel?.window, anchor !== window,
+                              let screen = anchor.screen?.visibleFrame ?? window.screen?.visibleFrame {
+                        var cascaded = anchor.frame
+                        cascaded.origin.x = min(screen.maxX - cascaded.width, anchor.frame.origin.x + 28)
+                        cascaded.origin.y = max(screen.minY, anchor.frame.origin.y - 28)
+                        window.setFrame(cascaded, display: true)
+                    }
                 }
                 model.window = window
                 model.windowLifecycle.bind(to: window)
                 model.fullScreen = window.styleMask.contains(.fullScreen)
+                if window.isKeyWindow || PlayerWindowRegistry.shared.activeModel == nil {
+                    PlayerWindowRegistry.shared.setActive(model)
+                }
             }
         }
     }

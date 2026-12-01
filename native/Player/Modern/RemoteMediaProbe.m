@@ -18,9 +18,12 @@ static int blockNested(AVFormatContext *s, AVIOContext **p, const char *u, int f
 @implementation RemoteMediaProbe { struct ProbeBudget _budget; }
 - (void)cancel { atomic_store(&_budget.canceled,true); }
 - (NSDictionary *)readFile:(NSString *)path cover:(BOOL)cover {
+    return [self readFile:path cover:cover minSeconds:0];
+}
+- (NSDictionary *)readFile:(NSString *)path cover:(BOOL)cover minSeconds:(double)minSeconds {
     struct stat info;
     if(!path.isAbsolutePath || stat(path.fileSystemRepresentation,&info)!=0 || !S_ISREG(info.st_mode))return @{};
-    return [self readMedia:path options:@{} cover:cover local:YES];
+    return [self readMedia:path options:@{} cover:cover local:YES minSeconds:minSeconds];
 }
 - (nullable NSData *)readAttachedCover:(NSString *)path {
     struct stat info;
@@ -54,9 +57,9 @@ cleanup:
     return atomic_load(&_budget.canceled)?nil:coverData;
 }
 - (NSDictionary *)readURL:(NSString *)url options:(NSDictionary<NSString *,NSString *> *)options cover:(BOOL)cover {
-    return [self readMedia:url options:options cover:cover local:NO];
+    return [self readMedia:url options:options cover:cover local:NO minSeconds:0];
 }
-- (NSDictionary *)readMedia:(NSString *)url options:(NSDictionary<NSString *,NSString *> *)options cover:(BOOL)cover local:(BOOL)local {
+- (NSDictionary *)readMedia:(NSString *)url options:(NSDictionary<NSString *,NSString *> *)options cover:(BOOL)cover local:(BOOL)local minSeconds:(double)minSeconds {
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     if(atomic_load(&_budget.canceled))return result;
     // Only requests already resolved and constrained as a direct media file.
@@ -66,6 +69,7 @@ cleanup:
     AVIOInterruptCB interrupt={interrupted,&_budget};
     AVDictionary *opts=NULL;AVIOContext *io=NULL;AVFormatContext *fmt=NULL;
     AVCodecContext *decoder=NULL;AVPacket *pkt=NULL;AVFrame *frame=NULL;struct SwsContext *sws=NULL;
+    NSMutableData *bestPixels=nil;
     av_dict_set(&opts,"protocol_whitelist",local?"file":"http,https,tcp,tls",0);
     av_dict_set(&opts,"tls_verify","1",0);av_dict_set(&opts,"max_redirects","0",0);
     if([NSBundle.mainBundle URLForResource:@"RuntimeDependencies" withExtension:@"json"])
@@ -117,16 +121,27 @@ cleanup:
     // Local files can seek cheaply; remote probes retain their strict transfer budget.
     BOOL attached=(fmt->streams[index]->disposition&AV_DISPOSITION_ATTACHED_PIC)!=0;
     double duration=[result[@"duration"] doubleValue];
-    const double fractions[3]={0.10,0.35,0.65};
-    const double caps[3]={30.0,120.0,300.0};
+    double targets[5];
+    int targetCount=5;
+    if(minSeconds>0 && duration>2) {
+        double maxSec=MAX(0.5,duration-1.0);
+        double offsets[5]={0.0,30.0,75.0,130.0,200.0};
+        for(int i=0;i<5;i++)targets[i]=MIN(maxSec,minSeconds+offsets[i]);
+    } else {
+        const double fractions[5]={0.04,0.08,0.14,0.22,0.35};
+        const double caps[5]={5.0,12.0,25.0,45.0,75.0};
+        for(int i=0;i<5;i++)targets[i]=MIN(caps[i],duration*fractions[i]);
+    }
     int seekAttempt=0;
     if(local && !attached && duration>1 && (io->seekable&AVIO_SEEKABLE_NORMAL)) {
-        double seconds=MIN(caps[0],duration*fractions[0]);
+        double seconds=targets[0];
         int64_t start=fmt->streams[index]->start_time==AV_NOPTS_VALUE?0:fmt->streams[index]->start_time;
         int64_t timestamp=start+av_rescale_q((int64_t)(seconds*AV_TIME_BASE),AV_TIME_BASE_Q,fmt->streams[index]->time_base);
         if(av_seek_frame(fmt,index,timestamp,AVSEEK_FLAG_BACKWARD)>=0)avcodec_flush_buffers(decoder);
         seekAttempt=1;
     }
+    int bestW=0,bestH=0;
+    double bestScore=-1.0;
     for(int count=0;count<1024 && !interrupted(&_budget);count++) {
         int read=av_read_frame(fmt,pkt);
         if(read<0)avcodec_send_packet(decoder,NULL);
@@ -143,39 +158,48 @@ cleanup:
             const int *coef=sws_getCoefficients(frame->colorspace==AVCOL_SPC_BT709?SWS_CS_ITU709:SWS_CS_DEFAULT);
             sws_setColorspaceDetails(sws,coef,frame->color_range==AVCOL_RANGE_JPEG,coef,1,0,1<<16,1<<16);
             if(sws_scale(sws,(const uint8_t *const *)frame->data,frame->linesize,0,frame->height,dst,strides)<=0)break;
-            unsigned samples=0, visible=0;
-            double luminance=0;
+            unsigned samples=0;
+            double lumaSum=0, lumaSqSum=0;
             const uint8_t *rgba=pixels.bytes;
-            // Sample the center as well as edges; letterboxing must not classify a normal frame as black.
             for(int y=0;y<h;y+=4)for(int x=0;x<w;x+=4) {
                 const uint8_t *p=rgba+(y*w+x)*4;
                 double luma=0.2126*p[0]+0.7152*p[1]+0.0722*p[2];
-                luminance+=luma;samples++;if(luma>20)visible++;
+                lumaSum+=luma;lumaSqSum+=luma*luma;samples++;
             }
-            BOOL black=!attached && samples && luminance/samples<8 && visible*100<samples*2;
-            if(black) {
+            double meanLuma=samples?(lumaSum/samples):0;
+            double variance=samples?fmax(0.0,(lumaSqSum/samples)-(meanLuma*meanLuma)):0;
+            double stdLuma=sqrt(variance);
+            // Penalize pure-black, near-white, or flat/low-contrast frames.
+            BOOL uninformative=!attached && samples && ((meanLuma<18.0 && stdLuma<16.0) || (meanLuma>240.0 && stdLuma<14.0) || stdLuma<10.0);
+            double brightnessFactor=1.0-fmin(1.0,fabs(meanLuma-115.0)/140.0);
+            double score=stdLuma*(0.45+0.55*brightnessFactor);
+            if(score>bestScore) {
+                bestScore=score;bestPixels=pixels;bestW=w;bestH=h;
+            }
+            if(uninformative && local && seekAttempt<targetCount && duration>1 && (io->seekable&AVIO_SEEKABLE_NORMAL)) {
                 av_frame_unref(frame);
-                if(local && seekAttempt<3 && duration>1 && (io->seekable&AVIO_SEEKABLE_NORMAL)) {
-                    double seconds=MIN(caps[seekAttempt],duration*fractions[seekAttempt]);seekAttempt++;
-                    int64_t start=fmt->streams[index]->start_time==AV_NOPTS_VALUE?0:fmt->streams[index]->start_time;
-                    int64_t timestamp=start+av_rescale_q((int64_t)(seconds*AV_TIME_BASE),AV_TIME_BASE_Q,fmt->streams[index]->time_base);
-                    if(av_seek_frame(fmt,index,timestamp,AVSEEK_FLAG_BACKWARD)>=0)avcodec_flush_buffers(decoder);
-                }
+                double seconds=targets[seekAttempt];seekAttempt++;
+                int64_t start=fmt->streams[index]->start_time==AV_NOPTS_VALUE?0:fmt->streams[index]->start_time;
+                int64_t timestamp=start+av_rescale_q((int64_t)(seconds*AV_TIME_BASE),AV_TIME_BASE_Q,fmt->streams[index]->time_base);
+                if(av_seek_frame(fmt,index,timestamp,AVSEEK_FLAG_BACKWARD)>=0)avcodec_flush_buffers(decoder);
                 if(read<0)break;
                 continue;
             }
-            CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,w,h,8,w*4,space,(CGBitmapInfo)kCGImageAlphaNoneSkipLast);
-            CGImageRef image=context?CGBitmapContextCreateImage(context):NULL;
-            if(image) {
-                NSMutableData *data=[NSMutableData data];
-                CGImageDestinationRef out=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,CFSTR("public.jpeg"),1,NULL);
-                if(out){CGImageDestinationAddImage(out,image,(__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@0.72});if(CGImageDestinationFinalize(out))result[@"cover"]=data;CFRelease(out);}
-                CGImageRelease(image);
-            }
-            if(context)CGContextRelease(context);CGColorSpaceRelease(space);break;
+            break;
         }
         if(read<0)break;
+    }
+    if(bestPixels && bestW>0 && bestH>0) {
+        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context=CGBitmapContextCreate(bestPixels.mutableBytes,bestW,bestH,8,bestW*4,space,(CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+        CGImageRef image=context?CGBitmapContextCreateImage(context):NULL;
+        if(image) {
+            NSMutableData *data=[NSMutableData data];
+            CGImageDestinationRef out=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,CFSTR("public.jpeg"),1,NULL);
+            if(out){CGImageDestinationAddImage(out,image,(__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@0.72});if(CGImageDestinationFinalize(out))result[@"cover"]=data;CFRelease(out);}
+            CGImageRelease(image);
+        }
+        if(context)CGContextRelease(context);CGColorSpaceRelease(space);
     }
 done:
     sws_freeContext(sws);av_frame_free(&frame);av_packet_free(&pkt);avcodec_free_context(&decoder);

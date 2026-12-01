@@ -53,6 +53,10 @@ struct PlaybackMemoryRecord: Codable, Sendable {
         guard record.stamp == stamp else { remove(path); return nil }
         return record
     }
+    func savedPosition(for path: String) -> Double? {
+        guard path.hasPrefix("/"), let pos = records[path]?.position, pos.isFinite, pos > 5 else { return nil }
+        return pos
+    }
     func save(_ record: PlaybackMemoryRecord, for path: String) {
         guard path.hasPrefix("/"), record.position.isFinite, record.position >= 0, record.speed.isFinite else { return }
         if let old = records[path], old.stamp == record.stamp,

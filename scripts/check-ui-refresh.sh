@@ -7,7 +7,7 @@ mkdir -p build/checks
 python3 - <<'PY'
 from pathlib import Path
 source = Path('native/Player/Modern/PlayerModel.swift').read_text()
-start = source.index('@MainActor final class PlayerTelemetryState')
+start = source.index('@MainActor @Observable final class PlayerTelemetryState')
 end = source.index('/// Dedicated low-frequency state', start)
 Path('build/checks/TelemetryStates.swift').write_text('import Foundation\nimport Observation\n' + source[start:end])
 PY

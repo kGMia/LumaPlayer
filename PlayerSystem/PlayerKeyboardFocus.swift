@@ -37,6 +37,7 @@ import AppKit
         guard let action = PlaybackShortcut.match(keyCode: event.keyCode,
             characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags) else { return false }
         let context = model.playbackInputContext
+        guard context.ownsKeyWindow else { return false }
         guard let keyWindow = NSApp?.keyWindow, event.window == nil || event.window === keyWindow else { return false }
         guard context.allowsTransportKeys else {
             // A focus change and key equivalent can arrive in the same run-loop

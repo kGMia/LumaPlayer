@@ -62,6 +62,30 @@ static void check_vt(OSType format, int sw_format)
     img.planes[3] = NULL;
     assert(!iive_surface_supported_input(&img));
     assert(iive_surface_scale_input(sws, dst, &img) < 0);
+    // Verify FSRCNNX zero-copy accepts Display P3 / sRGB with BT.709 matrix,
+    // while strictly rejecting HDR (PQ/HLG) and non-BT.709 matrices (BT.601).
+    img.planes[3] = (uint8_t *)pixels;
+    img.params.color.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+    img.params.color.transfer = PL_COLOR_TRC_SRGB;
+    img.params.repr.sys = PL_COLOR_SYSTEM_BT_709;
+    img.params.repr.levels = PL_COLOR_LEVELS_LIMITED;
+    img.params.chroma_location = PL_CHROMA_LEFT;
+    bool left = false;
+    CVPixelBufferRef acquired = (sw_format == IMGFMT_NV12)
+        ? iive_surface_acquire_fsr_nv12(&img, &left)
+        : iive_surface_acquire_fsr_p010(&img, &left);
+    assert(acquired == pixels && left == true);
+    CVPixelBufferRelease(acquired);
+    // Strict Apple VT acquire must still reject non-BT.709/BT.1886 inputs.
+    assert(iive_surface_acquire(&img) == NULL);
+    // HDR PQ must be rejected by FSRCNNX zero-copy.
+    img.params.color.transfer = PL_COLOR_TRC_PQ;
+    assert((sw_format == IMGFMT_NV12 ? iive_surface_acquire_fsr_nv12(&img, &left) : iive_surface_acquire_fsr_p010(&img, &left)) == NULL);
+    // Non-BT.709 matrix (BT.601) must be rejected to avoid mislabeling YCbCr matrix.
+    img.params.color.transfer = PL_COLOR_TRC_BT_1886;
+    img.params.repr.sys = PL_COLOR_SYSTEM_BT_601;
+    assert((sw_format == IMGFMT_NV12 ? iive_surface_acquire_fsr_nv12(&img, &left) : iive_surface_acquire_fsr_p010(&img, &left)) == NULL);
+
     talloc_free(sws); talloc_free(dst); CVPixelBufferRelease(pixels);
 }
 
@@ -76,5 +100,5 @@ int main(void)
     mp_image_sethwfmt(&other, IMGFMT_VAAPI, IMGFMT_NV12);
     assert(!iive_surface_supported_input(&other));
     assert(!iive_surface_supported_input(NULL));
-    puts("PASS: VT NV12/P010 input acceptance and pixel conversion; missing/other hardware rejected; software accepted");
+    puts("PASS: VT NV12/P010 input acceptance, P3/sRGB FSRCNNX zero-copy, HDR/BT.601 rejection, and pixel conversion");
 }

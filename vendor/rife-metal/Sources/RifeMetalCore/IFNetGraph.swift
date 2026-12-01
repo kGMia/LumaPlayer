@@ -1413,7 +1413,8 @@ public final class IFNetGraph {
 
             // 6. Full-res warp + blend + BGRA writeout.
             let output = outputs[outIdx]
-            let planar = CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let outFmt = CVPixelBufferGetPixelFormatType(output)
+            let planar = (outFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || outFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
             let nv12 = planar ? try NV12Output(output, cache: textureCache) : nil
             let packedTexture = planar ? nil : try PixelBufferConvert.makeTexture(from: output, textureCache: textureCache)
             if let nv12 { outputPlanes.append(nv12) }
@@ -1451,7 +1452,7 @@ public final class IFNetGraph {
                                  width: width, height: height)
 
             if let nv12 {
-                nv12.encode(finalEnc, pipeline: conv.blendToNV12,
+                nv12.encode(finalEnc, pipeline: nv12.is10Bit ? conv.blendToP010 : conv.blendToNV12,
                     previous: p.finalWarped0Buf, current: p.finalWarped1Buf, mask: resolvedMaskBuf,
                     width: width, height: height, maskWidth: intW, maskHeight: intH)
             } else if let outTex = packedTexture {

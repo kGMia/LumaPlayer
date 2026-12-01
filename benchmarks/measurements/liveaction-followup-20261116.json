@@ -1,0 +1,360 @@
+{
+  "hardware": "M5 Pro / 20 GPU cores / 48 GB",
+  "scope": "Headless decode/filter and independent SR tests; no GUI or full playback verification",
+  "pipeline": {
+    "scope": "decode + native RIFE + null output; unpaced, no presentation/audio synchronization test",
+    "source_sha256": "30f7b81c3d18493f6b09e9fb8ca0119dfe946c52244e02e341a86b25708a36b7",
+    "tier": "balanced",
+    "target_fps": 48,
+    "passed": true,
+    "error": null,
+    "exit_code": 0,
+    "output_frames": 144,
+    "monotonic_pts": true,
+    "target_cadence": true,
+    "fallback_observed": false,
+    "warm_emission_fps": 117.21087470138909,
+    "display_fps": null,
+    "player_realtime": null,
+    "final": {
+      "eof-reached": true,
+      "hwdec-current": "videotoolbox-copy",
+      "video-out-params": {
+        "pixelformat": "nv12",
+        "average-bpp": 12,
+        "w": 1920,
+        "h": 1080,
+        "dw": 1920,
+        "dh": 1080,
+        "crop-x": 0,
+        "crop-y": 0,
+        "crop-w": 1920,
+        "crop-h": 1080,
+        "aspect": 1.777778,
+        "aspect-name": "16:9",
+        "par": 1.0,
+        "sar": 1.777778,
+        "sar-name": "16:9",
+        "colormatrix": "bt.709",
+        "colorlevels": "limited",
+        "primaries": "bt.709",
+        "gamma": "bt.1886",
+        "sig-peak": 0.0,
+        "light": "display",
+        "chroma-location": "mpeg1/jpeg",
+        "stereo-in": "mono",
+        "rotate": 0,
+        "alpha": "none"
+      },
+      "vf-metadata/iive-rife": {
+        "state": "finished",
+        "error_events": "0",
+        "canceled_preparations": "0",
+        "preroll_bypassed": "0",
+        "initializations": "1",
+        "preparation_generation": "0",
+        "initialization_ms": "526.772",
+        "compilation_cache_hit": "no",
+        "prepare_weights_ms": "12.900",
+        "prepare_context_ms": "263.551",
+        "prepare_pool_ms": "0.329",
+        "prepare_compile_ms": "244.474",
+        "prepare_probe_ms": "4.670",
+        "requested_tier": "balanced",
+        "tier_switch_pending": "no",
+        "tier_switches": "0",
+        "tier_switch_ms": "0.000",
+        "input_path": "nv12-metal",
+        "output_path": "bgra-convert",
+        "input_surface": "swscale-copy",
+        "shared_inputs": "0",
+        "copied_inputs": "72",
+        "generated": "71",
+        "emitted": "144",
+        "generation": "0",
+        "stale_jobs_discarded": "0",
+        "queued": "0",
+        "time_prefetch_blocked": "0",
+        "time_prefetch_deferrals": "0",
+        "prefetch_limit": "4",
+        "pair_budget_ms": "41.667",
+        "queue_surface_target_bytes": "134217728",
+        "queue_frame_estimate_bytes": "8294400",
+        "memory_prefetch_limit": "4",
+        "queue_reserved_frames": "9",
+        "inflight": "0",
+        "normalized_inputs": "0",
+        "input_ms": "0.078",
+        "model_call_ms": "15.064",
+        "output_ms": "0.005",
+        "processing_ms": "15.148",
+        "mean_processing_ms": "23.452",
+        "peak_processing_ms": "533.390",
+        "latency_samples": "71",
+        "ready_peak": "3",
+        "prefetch_mode": "default",
+        "p95_dispatch_ms": "0.009",
+        "p95_ready_ms": "2.478",
+        "p95_backpressure_ms": "0.001",
+        "p50_processing_ms": "15.867",
+        "p95_processing_ms": "17.636",
+        "fallback": "no"
+      }
+    },
+    "mpv_sha256": "95f4f63f07e532f9d45a0f267e0f37111f4b86be767974d4d19bd1b33e018858"
+  },
+  "small_parity": {
+    "liveaction-x2-128-fp16": {
+      "torch": "2.7.0",
+      "coremltools": "9.0",
+      "precision": "fp16",
+      "width": 128,
+      "height": 128,
+      "checkpoint_sha256": "8b166c75831ea7f694d9058ee9c8df8148af8cc1d2b57e69e6581b15cab572f7",
+      "fusion_max_error": 0.0,
+      "coreml_parity": {
+        "backend": "Core ML CPU_ONLY; image quantization included",
+        "gate": "Every case: MAE <= 1, RMSE <= 1, maximum <= 8 code values",
+        "cases": {
+          "constant": {
+            "finite": true,
+            "mae_code_values": 0.34553492069244385,
+            "max_code_values": 1.129058837890625,
+            "rmse_code_values": 0.4057866632938385,
+            "input_rgb_sha256": "2af5ead05032faafc0818cc27fe86c562e70fe7bea63d38366ef7355051b8fe9",
+            "passed": true
+          },
+          "ramp": {
+            "finite": true,
+            "mae_code_values": 0.3279232978820801,
+            "max_code_values": 1.964935302734375,
+            "rmse_code_values": 0.4066959321498871,
+            "input_rgb_sha256": "c347790d8be33cc666c57e86f36b9a2b12e4c247fdbccdad46d69b330b10824e",
+            "passed": true
+          },
+          "noise": {
+            "finite": true,
+            "mae_code_values": 0.6318265795707703,
+            "max_code_values": 5.7823486328125,
+            "rmse_code_values": 0.8178185224533081,
+            "input_rgb_sha256": "60d8dc70efa0d9ae2b786d2299b0cafa98fcfd79aef9c2ae5e44cba4c7a044af",
+            "passed": true
+          },
+          "real_image": {
+            "finite": true,
+            "mae_code_values": 0.4170914590358734,
+            "max_code_values": 2.4868316650390625,
+            "rmse_code_values": 0.5235913395881653,
+            "input_rgb_sha256": "be4b2603ef449d9dcca6c73a8e050e839c5aff2fe5fe81c7b8aeb58ffe4fdedd",
+            "passed": true
+          }
+        },
+        "passed": true
+      },
+      "diagnostic_override": false
+    },
+    "liveaction-x2-128-ne": {
+      "torch": "2.7.0",
+      "coremltools": "9.0",
+      "precision": "fp16",
+      "width": 128,
+      "height": 128,
+      "checkpoint_sha256": "8b166c75831ea7f694d9058ee9c8df8148af8cc1d2b57e69e6581b15cab572f7",
+      "fusion_max_error": 0.0,
+      "coreml_parity": {
+        "backend": "Core ML cpu-ne; image quantization included",
+        "gate": "Every case: MAE <= 1, RMSE <= 1, maximum <= 8 code values",
+        "cases": {
+          "constant": {
+            "finite": true,
+            "mae_code_values": 0.2903200089931488,
+            "max_code_values": 1.004119873046875,
+            "rmse_code_values": 0.3308168947696686,
+            "input_rgb_sha256": "2af5ead05032faafc0818cc27fe86c562e70fe7bea63d38366ef7355051b8fe9",
+            "passed": true
+          },
+          "ramp": {
+            "finite": true,
+            "mae_code_values": 0.27477192878723145,
+            "max_code_values": 1.223419189453125,
+            "rmse_code_values": 0.314988374710083,
+            "input_rgb_sha256": "c347790d8be33cc666c57e86f36b9a2b12e4c247fdbccdad46d69b330b10824e",
+            "passed": true
+          },
+          "noise": {
+            "finite": true,
+            "mae_code_values": 0.578562319278717,
+            "max_code_values": 5.28948974609375,
+            "rmse_code_values": 0.7491786479949951,
+            "input_rgb_sha256": "60d8dc70efa0d9ae2b786d2299b0cafa98fcfd79aef9c2ae5e44cba4c7a044af",
+            "passed": true
+          },
+          "real_image": {
+            "finite": true,
+            "mae_code_values": 0.28865179419517517,
+            "max_code_values": 2.3143386840820312,
+            "rmse_code_values": 0.35092610120773315,
+            "input_rgb_sha256": "be4b2603ef449d9dcca6c73a8e050e839c5aff2fe5fe81c7b8aeb58ffe4fdedd",
+            "passed": true
+          }
+        },
+        "passed": true
+      },
+      "diagnostic_override": false
+    }
+  },
+  "sr_720p": {
+    "cpu-ne": {
+      "ane_utilization": null,
+      "compute_units_requested": "cpu-ne",
+      "device": "Apple M5 Pro",
+      "fsrcnnx8": {
+        "model_call": {
+          "mean_ms": 3.209190972180901,
+          "p50_ms": 2.477291665854864,
+          "p95_ms": 10.054833335743751,
+          "samples": 12
+        }
+      },
+      "height": 720,
+      "input_sha256": "b40cb2b5b132394cfcbebcdb0c43041610019a0820b73b590dfb86e1b0ff5fa3",
+      "iterations": 12,
+      "kind": "single_image_sr_prototype",
+      "model_metadata": {
+        "com.github.apple.coremltools.conversion_date": "2026-11-16",
+        "com.github.apple.coremltools.source": "torch==2.7.0",
+        "com.github.apple.coremltools.source_dialect": "TorchScript",
+        "com.github.apple.coremltools.version": "9.0",
+        "iive.contract": "span-x2-rgb8-sdr-v1",
+        "iive.precision": "fp16",
+        "iive.source_sha256": "8b166c75831ea7f694d9058ee9c8df8148af8cc1d2b57e69e6581b15cab572f7",
+        "iive.validation": "unvalidated_numeric_risk",
+        "luma.variant": "liveaction"
+      },
+      "note": "Single repeated SDR image; SPAN RGB8 Core ML vs FSRCNNX8 luma NV12 MPSGraph. Setup/warmup, input decode, conversion, quality scoring and PNG writes excluded from model-call timing. Quality includes NV12 chroma subsampling. Compute plan is planned placement, not measured utilization. No audio/display/video timing or temporal quality claim.",
+      "output_height": 1440,
+      "output_width": 2560,
+      "peak_rss_bytes": 189317120,
+      "plan_error": null,
+      "planned_nonconstant_operations": {
+        "neural_engine": 63,
+        "unknown": 2
+      },
+      "player_realtime": null,
+      "reference_sha256": "b1d80e76ea5ea3d21411d87b43303edf8a40302f97e5ee3da49361d3d1878426",
+      "span": {
+        "model_call": {
+          "mean_ms": 62.82910416697026,
+          "p50_ms": 62.705291667953134,
+          "p95_ms": 63.83504166660714,
+          "samples": 12
+        }
+      },
+      "span_compile_and_load_ms": 1412.6944999989064,
+      "width": 1280,
+      "quality_assessed": false,
+      "fixture_note": "1920x800 SDR film test copy padded to 1920x1080 then resized to 1280x720. Reference is bicubic enlargement, not ground truth; quality scores deliberately omitted."
+    },
+    "cpu-gpu": {
+      "ane_utilization": null,
+      "compute_units_requested": "cpu-gpu",
+      "device": "Apple M5 Pro",
+      "fsrcnnx8": {
+        "model_call": {
+          "mean_ms": 2.756881944454411,
+          "p50_ms": 2.4689999991096556,
+          "p95_ms": 3.815083335211966,
+          "samples": 12
+        }
+      },
+      "height": 720,
+      "input_sha256": "b40cb2b5b132394cfcbebcdb0c43041610019a0820b73b590dfb86e1b0ff5fa3",
+      "iterations": 12,
+      "kind": "single_image_sr_prototype",
+      "model_metadata": {
+        "com.github.apple.coremltools.conversion_date": "2026-11-16",
+        "com.github.apple.coremltools.source": "torch==2.7.0",
+        "com.github.apple.coremltools.source_dialect": "TorchScript",
+        "com.github.apple.coremltools.version": "9.0",
+        "iive.contract": "span-x2-rgb8-sdr-v1",
+        "iive.precision": "fp16",
+        "iive.source_sha256": "8b166c75831ea7f694d9058ee9c8df8148af8cc1d2b57e69e6581b15cab572f7",
+        "iive.validation": "unvalidated_numeric_risk",
+        "luma.variant": "liveaction"
+      },
+      "note": "Single repeated SDR image; SPAN RGB8 Core ML vs FSRCNNX8 luma NV12 MPSGraph. Setup/warmup, input decode, conversion, quality scoring and PNG writes excluded from model-call timing. Quality includes NV12 chroma subsampling. Compute plan is planned placement, not measured utilization. No audio/display/video timing or temporal quality claim.",
+      "output_height": 1440,
+      "output_width": 2560,
+      "peak_rss_bytes": 185466880,
+      "plan_error": null,
+      "planned_nonconstant_operations": {
+        "gpu": 65
+      },
+      "player_realtime": null,
+      "reference_sha256": "b1d80e76ea5ea3d21411d87b43303edf8a40302f97e5ee3da49361d3d1878426",
+      "span": {
+        "model_call": {
+          "mean_ms": 45.97701041620894,
+          "p50_ms": 45.238624999910826,
+          "p95_ms": 53.225458330416586,
+          "samples": 12
+        }
+      },
+      "span_compile_and_load_ms": 60.13054166760412,
+      "width": 1280,
+      "quality_assessed": false,
+      "fixture_note": "1920x800 SDR film test copy padded to 1920x1080 then resized to 1280x720. Reference is bicubic enlargement, not ground truth; quality scores deliberately omitted."
+    },
+    "all": {
+      "ane_utilization": null,
+      "compute_units_requested": "all",
+      "device": "Apple M5 Pro",
+      "fsrcnnx8": {
+        "model_call": {
+          "mean_ms": 2.9030000002118563,
+          "p50_ms": 2.7158333359693643,
+          "p95_ms": 3.6700416676467285,
+          "samples": 12
+        }
+      },
+      "height": 720,
+      "input_sha256": "b40cb2b5b132394cfcbebcdb0c43041610019a0820b73b590dfb86e1b0ff5fa3",
+      "iterations": 12,
+      "kind": "single_image_sr_prototype",
+      "model_metadata": {
+        "com.github.apple.coremltools.conversion_date": "2026-11-16",
+        "com.github.apple.coremltools.source": "torch==2.7.0",
+        "com.github.apple.coremltools.source_dialect": "TorchScript",
+        "com.github.apple.coremltools.version": "9.0",
+        "iive.contract": "span-x2-rgb8-sdr-v1",
+        "iive.precision": "fp16",
+        "iive.source_sha256": "8b166c75831ea7f694d9058ee9c8df8148af8cc1d2b57e69e6581b15cab572f7",
+        "iive.validation": "unvalidated_numeric_risk",
+        "luma.variant": "liveaction"
+      },
+      "note": "Single repeated SDR image; SPAN RGB8 Core ML vs FSRCNNX8 luma NV12 MPSGraph. Setup/warmup, input decode, conversion, quality scoring and PNG writes excluded from model-call timing. Quality includes NV12 chroma subsampling. Compute plan is planned placement, not measured utilization. No audio/display/video timing or temporal quality claim.",
+      "output_height": 1440,
+      "output_width": 2560,
+      "peak_rss_bytes": 201965568,
+      "plan_error": null,
+      "planned_nonconstant_operations": {
+        "gpu": 63,
+        "unknown": 2
+      },
+      "player_realtime": null,
+      "reference_sha256": "b1d80e76ea5ea3d21411d87b43303edf8a40302f97e5ee3da49361d3d1878426",
+      "span": {
+        "model_call": {
+          "mean_ms": 47.409590277614676,
+          "p50_ms": 47.307291664765216,
+          "p95_ms": 48.66079166822601,
+          "samples": 12
+        }
+      },
+      "span_compile_and_load_ms": 85.10062499772175,
+      "width": 1280,
+      "quality_assessed": false,
+      "fixture_note": "1920x800 SDR film test copy padded to 1920x1080 then resized to 1280x720. Reference is bicubic enlargement, not ground truth; quality scores deliberately omitted."
+    }
+  }
+}

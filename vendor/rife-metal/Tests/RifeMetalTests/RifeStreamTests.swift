@@ -88,6 +88,14 @@ final class RifeStreamTests: XCTestCase {
     }
 
     func testReset_isIndistinguishableFromFreshStream() throws {
+        try checkReset(keepingInputStaging: false)
+    }
+
+    func testSeekReset_isIndistinguishableFromFreshStream() throws {
+        try checkReset(keepingInputStaging: true)
+    }
+
+    private func checkReset(keepingInputStaging: Bool) throws {
         let interp = try makeInterpolator()
         let fixturesDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -101,7 +109,7 @@ final class RifeStreamTests: XCTestCase {
         let streamA = try interp.makeStream(width: w, height: h)
         _ = try streamA.push(frameA, timesteps: [])
         _ = try streamA.push(frameB, timesteps: [0.5])
-        streamA.reset()
+        streamA.reset(releasingUnusedResources: true, keepingInputStaging: keepingInputStaging)
         let afterResetEmpty = try streamA.push(frameA, timesteps: [0.5])
         XCTAssertEqual(afterResetEmpty.count, 0,
                        "first push after reset must return empty")

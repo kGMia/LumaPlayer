@@ -1,0 +1,1344 @@
+{
+  "date": "2026-11-16",
+  "hardware": {
+    "chip": "Apple M5 Pro",
+    "cpu_cores": 18,
+    "gpu_cores": 20,
+    "memory_gb": 48
+  },
+  "os": "macOS 27.3 (26C5035r)",
+  "swift": "Apple Swift 6.4.2",
+  "source_commit": "4fbe7834fe1d6c39a785e57b57fe7e3ca5cd48fc",
+  "scope": "Short isolated model tests; no GUI, sustained playback, combined SR/FI or accelerator utilization measurement. Existing Release executables; not rebuilt this session.",
+  "binaries": {
+    "rife": {
+      "path": "native/RIFEBackend/.build/release/iive-rife",
+      "sha256": "19265ac422d1b850e339c32076383555b322e26a7a8c7850b588efaa3a0ab1f6"
+    },
+    "span": {
+      "path": "native/SPANCoreML/.build/release/iive-span",
+      "sha256": "158ffe53f1dc06a2254971a6250f916b29d21b8924d3c0f61e5440603335f99f"
+    }
+  },
+  "synthetic_rife": {
+    "m5pro-720p-hq48": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 33.08390972279085,
+              "p50_ms": 32.941583333013114,
+              "p95_ms": 35.643416667880956,
+              "samples": 24
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 28.834540896505494,
+            "generated_frames": 24,
+            "gpu_span": {
+              "mean_ms": 34.032241319133995,
+              "p50_ms": 33.889750000525964,
+              "p95_ms": 36.63112499998533,
+              "samples": 24
+            },
+            "gpu_utilization": null,
+            "height": 720,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 34.631135416323865,
+              "p50_ms": 34.53145833191229,
+              "p95_ms": 37.27074999915203,
+              "samples": 24
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 64,
+            "peak_rss_bytes": 97648640,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 725.0014166675101,
+            "source_fps": 24,
+            "source_pair_fps": 28.834540896505494,
+            "source_pairs": 24,
+            "target_fps": 48,
+            "tier": "hq",
+            "wall_seconds": 0.8323350833343284,
+            "warmup_pairs": 3,
+            "width": 1280
+          }
+        },
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 31.54019791600149,
+              "p50_ms": 31.678583334723953,
+              "p95_ms": 32.867833331692964,
+              "samples": 24
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 30.229127338620092,
+            "generated_frames": 24,
+            "gpu_span": {
+              "mean_ms": 32.435135416714424,
+              "p50_ms": 32.62133333191741,
+              "p95_ms": 33.72120833591907,
+              "samples": 24
+            },
+            "gpu_utilization": null,
+            "height": 720,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 33.03117361125866,
+              "p50_ms": 33.24179166884278,
+              "p95_ms": 34.25329166566371,
+              "samples": 24
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 128,
+            "peak_rss_bytes": 96223232,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 410.1948749994335,
+            "source_fps": 24,
+            "source_pair_fps": 30.229127338620092,
+            "source_pairs": 24,
+            "target_fps": 48,
+            "tier": "hq",
+            "wall_seconds": 0.7939362500001153,
+            "warmup_pairs": 3,
+            "width": 1280
+          }
+        }
+      ]
+    },
+    "m5pro-balanced48": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 16.429901041343935,
+              "p50_ms": 16.111083335999865,
+              "p95_ms": 18.307958333025454,
+              "samples": 24
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 54.32866465212194,
+            "generated_frames": 24,
+            "gpu_span": {
+              "mean_ms": 17.588166666579735,
+              "p50_ms": 17.133500001364155,
+              "p95_ms": 19.624291664513294,
+              "samples": 24
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 18.3472586801751,
+              "p50_ms": 17.810666668083286,
+              "p95_ms": 20.275083334126975,
+              "samples": 24
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 128,
+            "peak_rss_bytes": 113819648,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 2923.855041666684,
+            "source_fps": 24,
+            "source_pair_fps": 54.32866465212194,
+            "source_pairs": 24,
+            "target_fps": 48,
+            "tier": "balanced",
+            "wall_seconds": 0.4417557500019029,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        },
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 18.15608159752931,
+              "p50_ms": 18.164375000196742,
+              "p95_ms": 19.247666667070007,
+              "samples": 24
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 51.138265885261355,
+            "generated_frames": 24,
+            "gpu_span": {
+              "mean_ms": 18.978305555416835,
+              "p50_ms": 19.01620833450579,
+              "p95_ms": 20.142875000601634,
+              "samples": 24
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 19.511835070109857,
+              "p50_ms": 19.480958333588205,
+              "p95_ms": 20.72145833153627,
+              "samples": 24
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 256,
+            "peak_rss_bytes": 117981184,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 2394.879875002516,
+            "source_fps": 24,
+            "source_pair_fps": 51.138265885261355,
+            "source_pairs": 24,
+            "target_fps": 48,
+            "tier": "balanced",
+            "wall_seconds": 0.46931587500148453,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        }
+      ]
+    },
+    "m5pro-balanced60-reverse": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 35.45592968756258,
+              "p50_ms": 35.68624999752501,
+              "p95_ms": 36.73916666957666,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 52.39544992817991,
+            "generated_frames": 96,
+            "gpu_span": {
+              "mean_ms": 37.48724826391481,
+              "p50_ms": 37.66950000135694,
+              "p95_ms": 38.77937499783002,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 38.09253558999141,
+              "p50_ms": 38.26179166571819,
+              "p95_ms": 39.387083332258044,
+              "samples": 48
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 256,
+            "peak_rss_bytes": 123895808,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 440.85220833221683,
+            "source_fps": 24,
+            "source_pair_fps": 26.197724964089954,
+            "source_pairs": 48,
+            "target_fps": 60,
+            "tier": "balanced",
+            "wall_seconds": 1.832220166666957,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        },
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 29.286354166591384,
+              "p50_ms": 29.30329166701995,
+              "p95_ms": 30.95720833152882,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 62.60559599476105,
+            "generated_frames": 96,
+            "gpu_span": {
+              "mean_ms": 31.28101649334288,
+              "p50_ms": 31.2219166662544,
+              "p95_ms": 33.267125003476394,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 31.867201388725636,
+              "p50_ms": 31.82866666611517,
+              "p95_ms": 33.78866666753311,
+              "samples": 48
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 128,
+            "peak_rss_bytes": 118538240,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 410.0364583355258,
+            "source_fps": 24,
+            "source_pair_fps": 31.302797997380527,
+            "source_pairs": 48,
+            "target_fps": 60,
+            "tier": "balanced",
+            "wall_seconds": 1.5334092499979306,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        }
+      ]
+    },
+    "m5pro-balanced60": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 27.99351649264281,
+              "p50_ms": 27.992458333756076,
+              "p95_ms": 29.111541665770346,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 65.968524595907,
+            "generated_frames": 96,
+            "gpu_span": {
+              "mean_ms": 29.726551215238334,
+              "p50_ms": 29.78366666502552,
+              "p95_ms": 30.894125000486383,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 30.24919270819737,
+              "p50_ms": 30.256791666033678,
+              "p95_ms": 31.475583335122792,
+              "samples": 48
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 128,
+            "peak_rss_bytes": 118505472,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 392.72408333272324,
+            "source_fps": 24,
+            "source_pair_fps": 32.9842622979535,
+            "source_pairs": 48,
+            "target_fps": 60,
+            "tier": "balanced",
+            "wall_seconds": 1.4552394583333808,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        },
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 34.3923967017569,
+              "p50_ms": 34.44087499883608,
+              "p95_ms": 36.48679166508373,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 54.31708361386344,
+            "generated_frames": 96,
+            "gpu_span": {
+              "mean_ms": 36.21671614587285,
+              "p50_ms": 36.187166668241844,
+              "p95_ms": 38.19737500089104,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 36.75149131906134,
+              "p50_ms": 36.71929166739574,
+              "p95_ms": 38.77604166700621,
+              "samples": 48
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 256,
+            "peak_rss_bytes": 123846656,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 421.0211249992426,
+            "source_fps": 24,
+            "source_pair_fps": 27.15854180693172,
+            "source_pairs": 48,
+            "target_fps": 60,
+            "tier": "balanced",
+            "wall_seconds": 1.7673997500023688,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        }
+      ]
+    },
+    "m5pro-fast48": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 2.9621067707618445,
+              "p50_ms": 2.9201249999459833,
+              "p95_ms": 3.2647916668793187,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 251.19387959094345,
+            "generated_frames": 48,
+            "gpu_span": {
+              "mean_ms": 3.512877604255967,
+              "p50_ms": 3.4188333338533994,
+              "p95_ms": 3.81737499992596,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 3.9480755204598004,
+              "p50_ms": 3.8945416672504507,
+              "p95_ms": 4.306291666580364,
+              "samples": 48
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 256,
+            "peak_rss_bytes": 104955904,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 762.898208333354,
+            "source_fps": 24,
+            "source_pair_fps": 251.19387959094345,
+            "source_pairs": 48,
+            "target_fps": 48,
+            "tier": "fast",
+            "wall_seconds": 0.19108745833364083,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        },
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 4.136835069478669,
+              "p50_ms": 4.178625000349712,
+              "p95_ms": 4.373958334326744,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 193.4863622338755,
+            "generated_frames": 48,
+            "gpu_span": {
+              "mean_ms": 4.705835937329539,
+              "p50_ms": 4.741249998915009,
+              "p95_ms": 4.889499999990221,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 5.137080728748818,
+              "p50_ms": 5.174624999199295,
+              "p95_ms": 5.339875002391636,
+              "samples": 48
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 512,
+            "peak_rss_bytes": 104726528,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 950.1904166681925,
+            "source_fps": 24,
+            "source_pair_fps": 193.4863622338755,
+            "source_pairs": 48,
+            "target_fps": 48,
+            "tier": "fast",
+            "wall_seconds": 0.2480795000010403,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        }
+      ]
+    },
+    "m5pro-hq48": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 74.79620138913863,
+              "p50_ms": 73.89474999945378,
+              "p95_ms": 86.32704166666372,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 13.076583990334777,
+            "generated_frames": 48,
+            "gpu_span": {
+              "mean_ms": 75.96781770818477,
+              "p50_ms": 75.04283333400963,
+              "p95_ms": 87.43891666745185,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 76.42717968731934,
+              "p50_ms": 75.49987500169664,
+              "p95_ms": 87.83733333621058,
+              "samples": 48
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 64,
+            "peak_rss_bytes": 105594880,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 1256.7731250019278,
+            "source_fps": 24,
+            "source_pair_fps": 13.076583990334777,
+            "source_pairs": 48,
+            "target_fps": 48,
+            "tier": "hq",
+            "wall_seconds": 3.6706834166689077,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        },
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 86.19106163193162,
+              "p50_ms": 79.9230416669161,
+              "p95_ms": 106.35345833361498,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 11.380906431111335,
+            "generated_frames": 48,
+            "gpu_span": {
+              "mean_ms": 87.3556310763585,
+              "p50_ms": 81.02949999738485,
+              "p95_ms": 107.47300000002724,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 87.8213671874164,
+              "p50_ms": 81.4996249973774,
+              "p95_ms": 107.96870833291905,
+              "samples": 48
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 128,
+            "peak_rss_bytes": 105644032,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 1094.3371249995835,
+            "source_fps": 24,
+            "source_pair_fps": 11.380906431111335,
+            "source_pairs": 48,
+            "target_fps": 48,
+            "tier": "hq",
+            "wall_seconds": 4.217590249998466,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        }
+      ]
+    },
+    "m5pro-hq60": {
+      "scope": "synthetic model stream; excludes decode, audio and presentation",
+      "quality_assessed": false,
+      "player_realtime": null,
+      "note": "Repeat with --reverse. Compare equal tier/format/FPS; model padding differs. Do not infer player FPS from inference throughput.",
+      "runs": [
+        {
+          "candidate": "bundled-v4.26",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 149.32592447894422,
+              "p50_ms": 147.33787500153994,
+              "p95_ms": 170.50362499867333,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 13.11217465416691,
+            "generated_frames": 96,
+            "gpu_span": {
+              "mean_ms": 151.92740885405934,
+              "p50_ms": 149.8527916664898,
+              "p95_ms": 172.97537500053295,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 152.4467309028902,
+              "p50_ms": 150.3400416659133,
+              "p95_ms": 173.42854166417965,
+              "samples": 48
+            },
+            "model": "rife-v4.26",
+            "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 64,
+            "peak_rss_bytes": 125009920,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 755.978375000268,
+            "source_fps": 24,
+            "source_pair_fps": 6.556087327083455,
+            "source_pairs": 48,
+            "target_fps": 60,
+            "tier": "hq",
+            "wall_seconds": 7.321439999999711,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        },
+        {
+          "candidate": "v4.25-lite",
+          "status": "completed",
+          "measurement": {
+            "cpu_utilization": null,
+            "cpu_wait": {
+              "mean_ms": 145.2057543403195,
+              "p50_ms": 145.22179166669957,
+              "p95_ms": 151.78529166587396,
+              "samples": 48
+            },
+            "device": "Apple M5 Pro",
+            "dropped_frames": null,
+            "generated_fps": 13.43506076785156,
+            "generated_frames": 96,
+            "gpu_span": {
+              "mean_ms": 148.20456076396718,
+              "p50_ms": 148.0527500025346,
+              "p95_ms": 154.3977500004985,
+              "samples": 48
+            },
+            "gpu_utilization": null,
+            "height": 1080,
+            "kind": "model_stream_intervals",
+            "latency": {
+              "mean_ms": 148.76926041711158,
+              "p50_ms": 148.61441666653263,
+              "p95_ms": 154.9363333324436,
+              "samples": 48
+            },
+            "model": "rife-v4.25-lite",
+            "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+            "note": "Synthetic gradients; exact interval timesteps including alternating 24-to-60 batches. Excludes decode, encode, display and audio; not player FPS or a quality assessment. GPU span includes submission gaps and overlaps CPU wait.",
+            "padding_multiple": 128,
+            "peak_rss_bytes": 126746624,
+            "pixel_format": "nv12",
+            "player_realtime": null,
+            "setup_and_warmup_ms": 782.792583333503,
+            "source_fps": 24,
+            "source_pair_fps": 6.71753038392578,
+            "source_pairs": 48,
+            "target_fps": 60,
+            "tier": "hq",
+            "wall_seconds": 7.145483124997554,
+            "warmup_pairs": 3,
+            "width": 1920
+          }
+        }
+      ]
+    }
+  },
+  "film_rife": {
+    "m5pro-film-vui-balanced/v4.25-lite": {
+      "device": "Apple M5 Pro",
+      "dropped_frames": null,
+      "height": 800,
+      "kind": "real_video_holdout_and_intervals",
+      "model": "rife-v4.25-lite",
+      "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+      "note": "AVFoundation BGRA decoding, no scene-cut/duplicate bypass, no display/audio/FSRCNNX. CPU scoring excluded from performance pass. BGRA padding/cropping differs from native player NV12 path. PSNR/MAE do not measure ghosting or perceptual quality; cuts are included. GPU span overlaps CPU wait. Short samples are not a realtime guarantee.",
+      "padding_multiple": 256,
+      "peak_rss_bytes": 430161920,
+      "performance": {
+        "cpu_wait": {
+          "mean_ms": 15.068656249544196,
+          "p50_ms": 15.04341666441178,
+          "p95_ms": 16.352583334082738,
+          "samples": 12
+        },
+        "decode_call": {
+          "mean_ms": 0.16289583284863815,
+          "p50_ms": 0.07420833571814,
+          "p95_ms": 1.1239166633458808,
+          "samples": 12
+        },
+        "generated_frames": 12,
+        "gpu_span": {
+          "mean_ms": 15.85010763877411,
+          "p50_ms": 16.03650000106427,
+          "p95_ms": 16.87037499868893,
+          "samples": 12
+        },
+        "model_call": {
+          "mean_ms": 17.901434027711122,
+          "p50_ms": 18.05137499832199,
+          "p95_ms": 19.032374999369495,
+          "samples": 12
+        },
+        "source_pairs": 12
+      },
+      "pixel_format": "bgra",
+      "player_realtime": null,
+      "quality": {
+        "aggregate": {
+          "model": {
+            "exact_match": false,
+            "mae_code_values": 1.184800925925926,
+            "mse_code_values": 5.426440610532407,
+            "psnr_db": 40.78565306614841,
+            "samples": 55296000
+          },
+          "nearest_frame": {
+            "exact_match": false,
+            "mae_code_values": 4.76269117115162,
+            "mse_code_values": 111.77617239945023,
+            "psnr_db": 27.647311270700325,
+            "samples": 55296000
+          },
+          "temporal_blend": {
+            "exact_match": false,
+            "mae_code_values": 2.3688419053819443,
+            "mse_code_values": 32.15837128363715,
+            "psnr_db": 33.05786315830084,
+            "samples": 55296000
+          }
+        },
+        "pairs": 12,
+        "peak_code_value": 255,
+        "scope": "leave out every other decoded frame; reconstruct source-rate ground truth from half-rate endpoints, NOT target-FPS quality"
+      },
+      "requested_pairs": 12,
+      "requested_start_s": 0,
+      "setup_and_warmup_ms": 323.0462916690158,
+      "source_fps": 24,
+      "target_fps": 48,
+      "tier": "balanced",
+      "width": 1920
+    },
+    "m5pro-film-vui-balanced/v4.26": {
+      "device": "Apple M5 Pro",
+      "dropped_frames": null,
+      "height": 800,
+      "kind": "real_video_holdout_and_intervals",
+      "model": "rife-v4.26",
+      "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+      "note": "AVFoundation BGRA decoding, no scene-cut/duplicate bypass, no display/audio/FSRCNNX. CPU scoring excluded from performance pass. BGRA padding/cropping differs from native player NV12 path. PSNR/MAE do not measure ghosting or perceptual quality; cuts are included. GPU span overlaps CPU wait. Short samples are not a realtime guarantee.",
+      "padding_multiple": 128,
+      "peak_rss_bytes": 414302208,
+      "performance": {
+        "cpu_wait": {
+          "mean_ms": 11.636156250157606,
+          "p50_ms": 11.447583332483191,
+          "p95_ms": 13.010250000661472,
+          "samples": 12
+        },
+        "decode_call": {
+          "mean_ms": 0.08107986104732845,
+          "p50_ms": 0.07804166671121493,
+          "p95_ms": 0.11408333375584334,
+          "samples": 12
+        },
+        "generated_frames": 12,
+        "gpu_span": {
+          "mean_ms": 12.502350694982548,
+          "p50_ms": 12.299125002755318,
+          "p95_ms": 13.49754166949424,
+          "samples": 12
+        },
+        "model_call": {
+          "mean_ms": 14.47851736126419,
+          "p50_ms": 14.50075000320794,
+          "p95_ms": 15.545875001407694,
+          "samples": 12
+        },
+        "source_pairs": 12
+      },
+      "pixel_format": "bgra",
+      "player_realtime": null,
+      "quality": {
+        "aggregate": {
+          "model": {
+            "exact_match": false,
+            "mae_code_values": 1.209319480613426,
+            "mse_code_values": 5.406276837384259,
+            "psnr_db": 40.80182080165571,
+            "samples": 55296000
+          },
+          "nearest_frame": {
+            "exact_match": false,
+            "mae_code_values": 4.76269117115162,
+            "mse_code_values": 111.77617239945023,
+            "psnr_db": 27.647311270700325,
+            "samples": 55296000
+          },
+          "temporal_blend": {
+            "exact_match": false,
+            "mae_code_values": 2.3688419053819443,
+            "mse_code_values": 32.15837128363715,
+            "psnr_db": 33.05786315830084,
+            "samples": 55296000
+          }
+        },
+        "pairs": 12,
+        "peak_code_value": 255,
+        "scope": "leave out every other decoded frame; reconstruct source-rate ground truth from half-rate endpoints, NOT target-FPS quality"
+      },
+      "requested_pairs": 12,
+      "requested_start_s": 0,
+      "setup_and_warmup_ms": 467.5149583345046,
+      "source_fps": 24,
+      "target_fps": 48,
+      "tier": "balanced",
+      "width": 1920
+    },
+    "m5pro-film-vui-fast/v4.25-lite": {
+      "device": "Apple M5 Pro",
+      "dropped_frames": null,
+      "height": 800,
+      "kind": "real_video_holdout_and_intervals",
+      "model": "rife-v4.25-lite",
+      "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+      "note": "AVFoundation BGRA decoding, no scene-cut/duplicate bypass, no display/audio/FSRCNNX. CPU scoring excluded from performance pass. BGRA padding/cropping differs from native player NV12 path. PSNR/MAE do not measure ghosting or perceptual quality; cuts are included. GPU span overlaps CPU wait. Short samples are not a realtime guarantee.",
+      "padding_multiple": 512,
+      "peak_rss_bytes": 430227456,
+      "performance": {
+        "cpu_wait": {
+          "mean_ms": 5.19754166665128,
+          "p50_ms": 4.0508333331672475,
+          "p95_ms": 11.85566666390514,
+          "samples": 12
+        },
+        "decode_call": {
+          "mean_ms": 0.15418055560682356,
+          "p50_ms": 0.07970833394210786,
+          "p95_ms": 0.9509166666248348,
+          "samples": 12
+        },
+        "generated_frames": 12,
+        "gpu_span": {
+          "mean_ms": 5.8956909724656725,
+          "p50_ms": 4.996125000616303,
+          "p95_ms": 12.340291665168479,
+          "samples": 12
+        },
+        "model_call": {
+          "mean_ms": 7.935048611822519,
+          "p50_ms": 7.0500000001629815,
+          "p95_ms": 14.598416666558478,
+          "samples": 12
+        },
+        "source_pairs": 12
+      },
+      "pixel_format": "bgra",
+      "player_realtime": null,
+      "quality": {
+        "aggregate": {
+          "model": {
+            "exact_match": false,
+            "mae_code_values": 1.3941499565972222,
+            "mse_code_values": 10.052274233217593,
+            "psnr_db": 38.10816032922242,
+            "samples": 55296000
+          },
+          "nearest_frame": {
+            "exact_match": false,
+            "mae_code_values": 4.76269117115162,
+            "mse_code_values": 111.77617239945023,
+            "psnr_db": 27.647311270700325,
+            "samples": 55296000
+          },
+          "temporal_blend": {
+            "exact_match": false,
+            "mae_code_values": 2.3688419053819443,
+            "mse_code_values": 32.15837128363715,
+            "psnr_db": 33.05786315830084,
+            "samples": 55296000
+          }
+        },
+        "pairs": 12,
+        "peak_code_value": 255,
+        "scope": "leave out every other decoded frame; reconstruct source-rate ground truth from half-rate endpoints, NOT target-FPS quality"
+      },
+      "requested_pairs": 12,
+      "requested_start_s": 0,
+      "setup_and_warmup_ms": 579.6815833309665,
+      "source_fps": 24,
+      "target_fps": 48,
+      "tier": "fast",
+      "width": 1920
+    },
+    "m5pro-film-vui-fast/v4.26": {
+      "device": "Apple M5 Pro",
+      "dropped_frames": null,
+      "height": 800,
+      "kind": "real_video_holdout_and_intervals",
+      "model": "rife-v4.26",
+      "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+      "note": "AVFoundation BGRA decoding, no scene-cut/duplicate bypass, no display/audio/FSRCNNX. CPU scoring excluded from performance pass. BGRA padding/cropping differs from native player NV12 path. PSNR/MAE do not measure ghosting or perceptual quality; cuts are included. GPU span overlaps CPU wait. Short samples are not a realtime guarantee.",
+      "padding_multiple": 256,
+      "peak_rss_bytes": 431915008,
+      "performance": {
+        "cpu_wait": {
+          "mean_ms": 4.761354165566445,
+          "p50_ms": 4.3679583322955295,
+          "p95_ms": 7.817999998223968,
+          "samples": 12
+        },
+        "decode_call": {
+          "mean_ms": 0.14117708360572578,
+          "p50_ms": 0.0740416653570719,
+          "p95_ms": 0.8705416694283485,
+          "samples": 12
+        },
+        "generated_frames": 12,
+        "gpu_span": {
+          "mean_ms": 5.466607638785111,
+          "p50_ms": 5.138791664649034,
+          "p95_ms": 8.390250000957167,
+          "samples": 12
+        },
+        "model_call": {
+          "mean_ms": 7.443104166365326,
+          "p50_ms": 7.146833333536051,
+          "p95_ms": 10.494499998458195,
+          "samples": 12
+        },
+        "source_pairs": 12
+      },
+      "pixel_format": "bgra",
+      "player_realtime": null,
+      "quality": {
+        "aggregate": {
+          "model": {
+            "exact_match": false,
+            "mae_code_values": 1.3662930230034722,
+            "mse_code_values": 8.782585991753471,
+            "psnr_db": 38.694579501338566,
+            "samples": 55296000
+          },
+          "nearest_frame": {
+            "exact_match": false,
+            "mae_code_values": 4.76269117115162,
+            "mse_code_values": 111.77617239945023,
+            "psnr_db": 27.647311270700325,
+            "samples": 55296000
+          },
+          "temporal_blend": {
+            "exact_match": false,
+            "mae_code_values": 2.3688419053819443,
+            "mse_code_values": 32.15837128363715,
+            "psnr_db": 33.05786315830084,
+            "samples": 55296000
+          }
+        },
+        "pairs": 12,
+        "peak_code_value": 255,
+        "scope": "leave out every other decoded frame; reconstruct source-rate ground truth from half-rate endpoints, NOT target-FPS quality"
+      },
+      "requested_pairs": 12,
+      "requested_start_s": 0,
+      "setup_and_warmup_ms": 707.356124999933,
+      "source_fps": 24,
+      "target_fps": 48,
+      "tier": "fast",
+      "width": 1920
+    },
+    "m5pro-film-vui-hq/v4.25-lite": {
+      "device": "Apple M5 Pro",
+      "dropped_frames": null,
+      "height": 800,
+      "kind": "real_video_holdout_and_intervals",
+      "model": "rife-v4.25-lite",
+      "model_sha256": "2aa85498b23d06317a0e49db4bef1fc5d7824de8b2e10031806bbe77a07b5c77",
+      "note": "AVFoundation BGRA decoding, no scene-cut/duplicate bypass, no display/audio/FSRCNNX. CPU scoring excluded from performance pass. BGRA padding/cropping differs from native player NV12 path. PSNR/MAE do not measure ghosting or perceptual quality; cuts are included. GPU span overlaps CPU wait. Short samples are not a realtime guarantee.",
+      "padding_multiple": 128,
+      "peak_rss_bytes": 350142464,
+      "performance": {
+        "cpu_wait": {
+          "mean_ms": 58.54356944352427,
+          "p50_ms": 57.7807916670281,
+          "p95_ms": 63.49216666785651,
+          "samples": 12
+        },
+        "decode_call": {
+          "mean_ms": 0.1570312500310441,
+          "p50_ms": 0.08583333328715526,
+          "p95_ms": 0.9172916652460117,
+          "samples": 12
+        },
+        "generated_frames": 12,
+        "gpu_span": {
+          "mean_ms": 59.546239583445036,
+          "p50_ms": 59.043999997811625,
+          "p95_ms": 64.23750000249129,
+          "samples": 12
+        },
+        "model_call": {
+          "mean_ms": 61.56406597316769,
+          "p50_ms": 60.651250001683366,
+          "p95_ms": 66.51758333464386,
+          "samples": 12
+        },
+        "source_pairs": 12
+      },
+      "pixel_format": "bgra",
+      "player_realtime": null,
+      "quality": {
+        "aggregate": {
+          "model": {
+            "exact_match": false,
+            "mae_code_values": 1.1553180157696759,
+            "mse_code_values": 4.434340187355324,
+            "psnr_db": 41.66251353229726,
+            "samples": 55296000
+          },
+          "nearest_frame": {
+            "exact_match": false,
+            "mae_code_values": 4.76269117115162,
+            "mse_code_values": 111.77617239945023,
+            "psnr_db": 27.647311270700325,
+            "samples": 55296000
+          },
+          "temporal_blend": {
+            "exact_match": false,
+            "mae_code_values": 2.3688419053819443,
+            "mse_code_values": 32.15837128363715,
+            "psnr_db": 33.05786315830084,
+            "samples": 55296000
+          }
+        },
+        "pairs": 12,
+        "peak_code_value": 255,
+        "scope": "leave out every other decoded frame; reconstruct source-rate ground truth from half-rate endpoints, NOT target-FPS quality"
+      },
+      "requested_pairs": 12,
+      "requested_start_s": 0,
+      "setup_and_warmup_ms": 369.29262500052573,
+      "source_fps": 24,
+      "target_fps": 48,
+      "tier": "hq",
+      "width": 1920
+    },
+    "m5pro-film-vui-hq/v4.26": {
+      "device": "Apple M5 Pro",
+      "dropped_frames": null,
+      "height": 800,
+      "kind": "real_video_holdout_and_intervals",
+      "model": "rife-v4.26",
+      "model_sha256": "01c6ce74e26a3b2eb3430eb2c0bdb490e2725cb2f2bf6136c2b0e98148bc0ee1",
+      "note": "AVFoundation BGRA decoding, no scene-cut/duplicate bypass, no display/audio/FSRCNNX. CPU scoring excluded from performance pass. BGRA padding/cropping differs from native player NV12 path. PSNR/MAE do not measure ghosting or perceptual quality; cuts are included. GPU span overlaps CPU wait. Short samples are not a realtime guarantee.",
+      "padding_multiple": 64,
+      "peak_rss_bytes": 355696640,
+      "performance": {
+        "cpu_wait": {
+          "mean_ms": 54.77502430524813,
+          "p50_ms": 54.7557499994582,
+          "p95_ms": 56.48387499968521,
+          "samples": 12
+        },
+        "decode_call": {
+          "mean_ms": 0.11487847162546434,
+          "p50_ms": 0.07958333299029619,
+          "p95_ms": 0.500083333463408,
+          "samples": 12
+        },
+        "generated_frames": 12,
+        "gpu_span": {
+          "mean_ms": 55.806583332923765,
+          "p50_ms": 55.976625000766944,
+          "p95_ms": 57.27699999988545,
+          "samples": 12
+        },
+        "model_call": {
+          "mean_ms": 57.784767360317346,
+          "p50_ms": 57.704124999872874,
+          "p95_ms": 59.3867916650197,
+          "samples": 12
+        },
+        "source_pairs": 12
+      },
+      "pixel_format": "bgra",
+      "player_realtime": null,
+      "quality": {
+        "aggregate": {
+          "model": {
+            "exact_match": false,
+            "mae_code_values": 1.1617064525462963,
+            "mse_code_values": 4.527187355324074,
+            "psnr_db": 41.57251892946613,
+            "samples": 55296000
+          },
+          "nearest_frame": {
+            "exact_match": false,
+            "mae_code_values": 4.76269117115162,
+            "mse_code_values": 111.77617239945023,
+            "psnr_db": 27.647311270700325,
+            "samples": 55296000
+          },
+          "temporal_blend": {
+            "exact_match": false,
+            "mae_code_values": 2.3688419053819443,
+            "mse_code_values": 32.15837128363715,
+            "psnr_db": 33.05786315830084,
+            "samples": 55296000
+          }
+        },
+        "pairs": 12,
+        "peak_code_value": 255,
+        "scope": "leave out every other decoded frame; reconstruct source-rate ground truth from half-rate endpoints, NOT target-FPS quality"
+      },
+      "requested_pairs": 12,
+      "requested_start_s": 0,
+      "setup_and_warmup_ms": 477.02824999942095,
+      "source_fps": 24,
+      "target_fps": 48,
+      "tier": "hq",
+      "width": 1920
+    }
+  },
+  "span": {
+    "m5pro-span-cpu-gpu": {
+      "ane_utilization": null,
+      "compute_units_requested": "cpu-gpu",
+      "device": "Apple M5 Pro",
+      "fsrcnnx8": {
+        "model_call": {
+          "mean_ms": 0.923579861895026,
+          "p50_ms": 0.9095833338506054,
+          "p95_ms": 2.157500002795132,
+          "samples": 12
+        },
+        "quality": {
+          "exact_match": false,
+          "mae_code_values": 1.8346659342447917,
+          "mse_code_values": 5.271036783854167,
+          "psnr_db": 40.911843139246,
+          "samples": 196608
+        }
+      },
+      "height": 128,
+      "input_sha256": "9eef04c8ff206b9d0e8332685265910558987bf8ba34c2db240829d0505e3469",
+      "iterations": 12,
+      "kind": "single_image_sr_prototype",
+      "model_metadata": {
+        "com.github.apple.coremltools.conversion_date": "2026-10-25",
+        "com.github.apple.coremltools.source": "torch==2.7.0",
+        "com.github.apple.coremltools.source_dialect": "TorchScript",
+        "com.github.apple.coremltools.version": "9.0",
+        "iive.contract": "span-x2-rgb8-sdr-v1",
+        "iive.precision": "fp32",
+        "iive.source_sha256": "561fd5cf419a23d4de1231ce258180f61aee4aa8caa1aaaa783769c7301847bc",
+        "iive.validation": "unvalidated_numeric_risk"
+      },
+      "note": "Single repeated SDR image; SPAN RGB8 Core ML vs FSRCNNX8 luma NV12 MPSGraph. Setup/warmup, input decode, conversion, quality scoring and PNG writes excluded from model-call timing. Quality includes NV12 chroma subsampling. Compute plan is planned placement, not measured utilization. No audio/display/video timing or temporal quality claim.",
+      "output_height": 256,
+      "output_width": 256,
+      "peak_rss_bytes": 48513024,
+      "plan_error": null,
+      "planned_nonconstant_operations": {
+        "gpu": 65
+      },
+      "player_realtime": null,
+      "reference_sha256": "bbd17e3568f348744b14c47c6aa162b9e0076a3f126c08699a4088a377766cb8",
+      "span": {
+        "model_call": {
+          "mean_ms": 3.176875000159877,
+          "p50_ms": 2.387791668297723,
+          "p95_ms": 8.374083332455484,
+          "samples": 12
+        },
+        "quality": {
+          "exact_match": false,
+          "mae_code_values": 0.7189178466796875,
+          "mse_code_values": 1.2143910725911458,
+          "psnr_db": 47.287217949537364,
+          "samples": 196608
+        }
+      },
+      "span_compile_and_load_ms": 87.80566666609957,
+      "width": 128
+    },
+    "m5pro-span-cpu-ne": {
+      "ane_utilization": null,
+      "compute_units_requested": "cpu-ne",
+      "device": "Apple M5 Pro",
+      "fsrcnnx8": {
+        "model_call": {
+          "mean_ms": 1.1051111120347439,
+          "p50_ms": 0.9368749997520354,
+          "p95_ms": 3.510666669171769,
+          "samples": 12
+        },
+        "quality": {
+          "exact_match": false,
+          "mae_code_values": 1.8346659342447917,
+          "mse_code_values": 5.271036783854167,
+          "psnr_db": 40.911843139246,
+          "samples": 196608
+        }
+      },
+      "height": 128,
+      "input_sha256": "9eef04c8ff206b9d0e8332685265910558987bf8ba34c2db240829d0505e3469",
+      "iterations": 12,
+      "kind": "single_image_sr_prototype",
+      "model_metadata": {
+        "com.github.apple.coremltools.conversion_date": "2026-10-25",
+        "com.github.apple.coremltools.source": "torch==2.12.1",
+        "com.github.apple.coremltools.source_dialect": "TorchScript",
+        "com.github.apple.coremltools.version": "9.0",
+        "iive.contract": "span-x2-rgb8-sdr-v1",
+        "iive.precision": "fp16",
+        "iive.source_sha256": "561fd5cf419a23d4de1231ce258180f61aee4aa8caa1aaaa783769c7301847bc",
+        "iive.validation": "unvalidated_numeric_risk"
+      },
+      "note": "Single repeated SDR image; SPAN RGB8 Core ML vs FSRCNNX8 luma NV12 MPSGraph. Setup/warmup, input decode, conversion, quality scoring and PNG writes excluded from model-call timing. Quality includes NV12 chroma subsampling. Compute plan is planned placement, not measured utilization. No audio/display/video timing or temporal quality claim.",
+      "output_height": 256,
+      "output_width": 256,
+      "peak_rss_bytes": 37224448,
+      "plan_error": null,
+      "planned_nonconstant_operations": {
+        "neural_engine": 65,
+        "unknown": 2
+      },
+      "player_realtime": null,
+      "reference_sha256": "bbd17e3568f348744b14c47c6aa162b9e0076a3f126c08699a4088a377766cb8",
+      "span": {
+        "model_call": {
+          "mean_ms": 1.2230902778658976,
+          "p50_ms": 1.212874998600455,
+          "p95_ms": 1.3210416691435967,
+          "samples": 12
+        },
+        "quality": {
+          "exact_match": false,
+          "mae_code_values": 0.7293904622395834,
+          "mse_code_values": 1.2387186686197917,
+          "psnr_db": 47.201076780103946,
+          "samples": 196608
+        }
+      },
+      "span_compile_and_load_ms": 258.13316666608443,
+      "width": 128
+    }
+  },
+  "film_fixture": {
+    "source": "tears_of_steel_1080p.mov",
+    "actual_dimensions": "1920x800",
+    "source_start_s": 60,
+    "duration_s": 3,
+    "note": "Original untagged input rejected. New x264 CRF18 test copy with explicitly assumed SDR BT709, H264 VUI 1/1/1 and write_colr; original untouched. This is not source color validation.",
+    "sha256": "bb03c8577e094d1c619fec24df082b20d6a7f0262a2bd330bc17dedef81fb783"
+  }
+}

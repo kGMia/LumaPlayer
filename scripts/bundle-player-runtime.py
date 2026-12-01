@@ -19,6 +19,10 @@ helper = app / 'Contents/MacOS/ffmpeg'
 ffmpeg = Path(shutil.which('ffmpeg') or '/opt/homebrew/bin/ffmpeg').resolve()
 if not ffmpeg.is_file(): raise SystemExit('Install FFmpeg before packaging.')
 shutil.copy2(ffmpeg, helper)
+mpv_cli = root / 'build/mpv/mpv'
+if mpv_cli.is_file():
+    resources.mkdir(exist_ok=True)
+    shutil.copy2(mpv_cli, resources / 'mpv')
 nodes = graph(app)
 targets, used = {}, {}
 for source in nodes:

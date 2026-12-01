@@ -16,7 +16,7 @@ public struct Timeline {
  private var origin: CMTime?
  private var tick: Int64 = 0
  public init(fps: Int32) throws {
-  guard fps == 48 || fps == 60 else { throw BackendError.invalid("Target FPS must be 48 or 60") }
+  guard fps >= 16 && fps <= 120 else { throw BackendError.invalid("Target FPS must be between 16 and 120") }
   self.fps=fps
  }
  public mutating func reset(){ origin=nil;tick=0 }
@@ -24,7 +24,7 @@ public struct Timeline {
   guard a.isNumeric,b.isNumeric,CMTimeCompare(b,a)>0 else { throw BackendError.invalid("Non-monotonic PTS") }
   if origin == nil { origin=a }
   let span=CMTimeGetSeconds(CMTimeSubtract(b,a))
-  guard span<=1 else { throw BackendError.invalid("PTS gap > 1 second; reset stream") }
+  guard span<=1.5 else { throw BackendError.invalid("PTS gap > 1.5 seconds; reset stream") }
   var result:[OutputTime]=[]
   while true {
    let time=CMTimeAdd(origin!,CMTime(value:tick,timescale:fps))

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import "VideoView.h"
 #import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
+#import <IOSurface/IOSurface.h>
+#import <CoreVideo/CoreVideo.h>
+#import <OpenGL/CGLIOSurface.h>
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <mpv/render_gl.h>
 #include <OpenGL/gl3.h>
@@ -9,6 +13,40 @@
 #include <math.h>
 #include "../mpv-filter/iive_profile.h"
 #include "RenderDiagnostics.h"
+
+#define IIVE_EDR_SLOT_COUNT 2
+
+typedef struct {
+    float maxHeadroom;
+    float kneeStart;
+    float exposureScale;
+    uint32_t flipY;
+} IIVEVideoViewEDRUniforms;
+
+static NSString *const kIIVEVideoViewEDRShaderSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct EDRUniforms { float maxHeadroom; float kneeStart; float exposureScale; uint flipY; };\n"
+"inline float3 softKneeEDR(float3 v, float knee, float peak) {\n"
+"    float3 pos = max(v, float3(0.0));\n"
+"    if (peak <= 1.0001f) return clamp(pos, float3(0.0), float3(1.0));\n"
+"    float3 over = max(pos - knee, float3(0.0));\n"
+"    float span = max(peak - knee, 1e-4f);\n"
+"    float3 compressed = knee + span * (over / (over + span));\n"
+"    return select(pos, compressed, pos > knee);\n"
+"}\n"
+"kernel void iivePresentEDR(texture2d<half, access::read> src [[texture(0)]],\n"
+"                           texture2d<half, access::write> dst [[texture(1)]],\n"
+"                           constant EDRUniforms &u [[buffer(0)]],\n"
+"                           uint2 gid [[thread_position_in_grid]]) {\n"
+"    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+"    uint srcX = min(gid.x, src.get_width() - 1);\n"
+"    uint rawY = min(gid.y, src.get_height() - 1);\n"
+"    uint srcY = u.flipY ? (src.get_height() - 1 - rawY) : rawY;\n"
+"    float4 px = float4(src.read(uint2(srcX, srcY)));\n"
+"    float3 mapped = softKneeEDR(px.rgb * u.exposureScale, u.kneeStart, u.maxHeadroom);\n"
+"    dst.write(half4(half3(mapped), half(px.a)), gid);\n"
+"}\n";
 @interface VideoView () {
     mpv_render_context *_render;
     dispatch_queue_t _queue;
@@ -20,6 +58,7 @@
     atomic_bool _renderingFrame;
     atomic_bool _swapIntervalUpdateNeeded;
     atomic_uint_fast64_t _renders;
+    atomic_uint_fast64_t _armedMediaEpoch;
     CFTimeInterval _lastLiveReshapeTime;
     NSPoint _mouseDownPoint;
     BOOL _mouseDragged;
@@ -40,26 +79,105 @@
     struct iive_latency_window _drawLatency, _swapLatency, _contextWaitLatency;
     double _drawMaxMS, _swapMaxMS, _contextWaitMaxMS, _submitGapMaxMS, _lastSubmitTime, _lastSubmitGapMS;
     struct iive_submit_probe _mediaSubmitProbe;
+    BOOL _edrSurfaceAvailable;
+    atomic_bool _edrSurfaceEnabled;
+    _Atomic(double) _edrHeadroom;
+    _Atomic(double) _edrPeakNits;
+    id<MTLDevice> _mtlDevice;
+    id<MTLCommandQueue> _mtlQueue;
+    id<MTLComputePipelineState> _edrPipeline;
+    CAMetalLayer *_edrLayer;
+    CVPixelBufferRef _edrBuffers[IIVE_EDR_SLOT_COUNT];
+    GLuint _edrGLTextures[IIVE_EDR_SLOT_COUNT];
+    GLuint _edrGLFBOs[IIVE_EDR_SLOT_COUNT];
+    id<MTLTexture> _edrMTLTextures[IIVE_EDR_SLOT_COUNT];
+    int _edrSlotWidth;
+    int _edrSlotHeight;
+    int _edrSlotIndex;
 
 }
 @end
 static void *resolveGL(void *ctx,const char *name){return dlsym(RTLD_DEFAULT,name);}
 static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_source_t)ctx,1);}
 @implementation VideoView
+- (BOOL)setupMetalEDRPresenter {
+    _mtlDevice = MTLCreateSystemDefaultDevice();
+    if (!_mtlDevice) return NO;
+    _mtlQueue = [_mtlDevice newCommandQueue];
+    if (!_mtlQueue) return NO;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [_mtlDevice newLibraryWithSource:kIIVEVideoViewEDRShaderSource options:nil error:&err];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"iivePresentEDR"] : nil;
+    if (!fn) {
+        NSLog(@"IIVE Metal EDR shader compile failed: %@", err);
+        return NO;
+    }
+    _edrPipeline = [_mtlDevice newComputePipelineStateWithFunction:fn error:&err];
+    if (!_edrPipeline) {
+        NSLog(@"IIVE Metal EDR pipeline creation failed: %@", err);
+        return NO;
+    }
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = _mtlDevice;
+    layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    layer.framebufferOnly = NO;
+    layer.maximumDrawableCount = 2;
+    layer.wantsExtendedDynamicRangeContent = YES;
+    layer.opaque = YES;
+    layer.hidden = YES;
+    layer.zPosition = 1;
+    layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+    if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    if (cs) {
+        layer.colorspace = cs;
+        CGColorSpaceRelease(cs);
+    }
+    _edrLayer = layer;
+    return YES;
+}
+- (void)syncEDRLayerGeometry {
+    if (!_edrLayer) return;
+    if (self.layer && _edrLayer.superlayer != self.layer) {
+        [self.layer addSublayer:_edrLayer];
+    }
+    CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : (NSScreen.mainScreen.backingScaleFactor > 0 ? NSScreen.mainScreen.backingScaleFactor : 2.0);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _edrLayer.frame = self.bounds;
+    _edrLayer.contentsScale = scale;
+    [CATransaction commit];
+}
 - (instancetype)initWithFrame:(NSRect)frame {
-    NSOpenGLPixelFormatAttribute attrs[]={NSOpenGLPFAOpenGLProfile,NSOpenGLProfileVersion3_2Core,NSOpenGLPFAAccelerated,NSOpenGLPFADoubleBuffer,0};
-    self=[super initWithFrame:frame pixelFormat:[[NSOpenGLPixelFormat alloc] initWithAttributes:attrs]];
+    // Standard nonlinear RGBA8 OpenGL drawable for SDR; native CAMetalLayer
+    // (Extended Linear Display P3 RGBA16F via zero-copy IOSurface) handles HDR/EDR.
+    NSOpenGLPixelFormatAttribute attrs[]={
+        NSOpenGLPFAOpenGLProfile,NSOpenGLProfileVersion3_2Core,
+        NSOpenGLPFAAccelerated,NSOpenGLPFADoubleBuffer,0
+    };
+    NSOpenGLPixelFormat *fmt=[[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+    self=[super initWithFrame:frame pixelFormat:fmt];
     if(self){
+        atomic_store(&_edrSurfaceEnabled,false);
+        atomic_store(&_edrHeadroom,1.0);
+        atomic_store(&_edrPeakNits,203.0);
+
         self.wantsBestResolutionOpenGLSurface=YES;
+        self.wantsExtendedDynamicRangeOpenGLSurface=NO;
         self.wantsLayer=YES;
         self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawDuringViewResize;
         self.layerContentsPlacement=NSViewLayerContentsPlacementScaleAxesIndependently;
+        _edrSurfaceAvailable=[self setupMetalEDRPresenter];
+        [self syncEDRLayerGeometry];
         _queue=dispatch_queue_create("org.iive.render",DISPATCH_QUEUE_SERIAL);
         _timingLock=[NSLock new];
         atomic_store(&_presentationLuminance,NAN);
-
     }
     return self;
+}
+- (void)layout {
+    [super layout];
+    [self syncEDRLayerGeometry];
 }
 - (BOOL)preservesContentDuringLiveResize {
     return YES;
@@ -227,6 +345,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     [self updatePixelSize];
 }
 - (void)updatePixelSize {
+    [self syncEDRLayerGeometry];
     NSRect size=[self convertRectToBacking:self.bounds];
     atomic_store(&_pixelWidth,MAX(1,(int)size.size.width));atomic_store(&_pixelHeight,MAX(1,(int)size.size.height));
     atomic_store(&_redraw,true);if(_updates)dispatch_source_merge_data(_updates,1);
@@ -234,12 +353,9 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
 - (void)drawRect:(NSRect)rect {atomic_store(&_redraw,true);if(_updates)dispatch_source_merge_data(_updates,1);}
 - (void)renderFrame {
     if(!_render || atomic_load(&_windowTransition))return;
-    // Capture before rendering. An already-running old-file draw must never
-    // complete an observation armed concurrently by FILE_LOADED.
-    double renderBegan=NSProcessInfo.processInfo.systemUptime;
-    [_timingLock lock];
-    uint64_t observedEpoch=_mediaSubmitProbe.first==0?_mediaSubmitProbe.epoch:0;
-    [_timingLock unlock];
+    // Lock-free epoch capture before rendering: avoids acquiring _timingLock twice per frame.
+    uint64_t observedEpoch=atomic_load_explicit(&_armedMediaEpoch,memory_order_acquire);
+    double renderBegan=observedEpoch?NSProcessInfo.processInfo.systemUptime:0;
     atomic_store(&_renderingFrame,true);
     struct iive_render_event event={0};
     double phaseStart=iive_profile_seconds();
@@ -256,9 +372,11 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         [self.openGLContext setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
     }
     event.ms[IIVE_CONTEXT_WAIT]=contextWaitMS;
-    phaseStart=iive_profile_seconds();
-    [self collectPresentationLuminance];
-    event.ms[IIVE_LUMA_COLLECT]=(iive_profile_seconds()-phaseStart)*1000;
+    if(atomic_load_explicit(&_sampleLuminance,memory_order_relaxed)) {
+        phaseStart=iive_profile_seconds();
+        [self collectPresentationLuminance];
+        event.ms[IIVE_LUMA_COLLECT]=(iive_profile_seconds()-phaseStart)*1000;
+    }
     double drawMS=NAN,swapMS=NAN;
     phaseStart=iive_profile_seconds();
     uint64_t flags=mpv_render_context_update(_render);
@@ -276,27 +394,66 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     BOOL redraw=atomic_exchange(&_redraw,false);
     event.redraw=redraw;event.mpv_frame=(flags&MPV_RENDER_UPDATE_FRAME)!=0;
     if((flags&MPV_RENDER_UPDATE_FRAME)||redraw) {
-        mpv_opengl_fbo fbo={.fbo=0,.w=w,.h=h};
-        int flip=1,blockForTargetTime=0;
-        mpv_render_param params[]={
-            {MPV_RENDER_PARAM_OPENGL_FBO,&fbo},
-            {MPV_RENDER_PARAM_FLIP_Y,&flip},
-            {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,&blockForTargetTime},
-            {0}
-        };
-        double drawStart=iive_profile_seconds();
-        if(mpv_render_context_render(_render,params)>=0){
-            drawMS=(iive_profile_seconds()-drawStart)*1000;
-            phaseStart=iive_profile_seconds();
-            [self samplePresentationLuminance];
-            event.ms[IIVE_LUMA_ENQUEUE]=(iive_profile_seconds()-phaseStart)*1000;
-            double swapStart=iive_profile_seconds();
-            [self.openGLContext flushBuffer];
-            swapMS=(iive_profile_seconds()-swapStart)*1000;
-            phaseStart=iive_profile_seconds();
-            mpv_render_context_report_swap(_render);
-            event.ms[IIVE_REPORT_SWAP]=(iive_profile_seconds()-phaseStart)*1000;
-            event.serial=atomic_fetch_add(&_renders,1)+1;
+        BOOL useEDR = atomic_load_explicit(&_edrSurfaceEnabled, memory_order_acquire) && _edrSurfaceAvailable && _edrLayer != nil;
+        if (useEDR && [self ensureEDRSlotsForWidth:w height:h context:context]) {
+            int slot = _edrSlotIndex;
+            _edrSlotIndex = (_edrSlotIndex + 1) % IIVE_EDR_SLOT_COUNT;
+            mpv_opengl_fbo fbo={.fbo=(int)_edrGLFBOs[slot],.w=w,.h=h,.internal_format=GL_RGBA16F};
+            // FLIP_Y=0 writes top-of-video to IOSurface row 0, matching Metal's top-left origin.
+            int flip=0,blockForTargetTime=0;
+            mpv_render_param params[]={
+                {MPV_RENDER_PARAM_OPENGL_FBO,&fbo},
+                {MPV_RENDER_PARAM_FLIP_Y,&flip},
+                {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,&blockForTargetTime},
+                {0}
+            };
+            double drawStart=iive_profile_seconds();
+            if(mpv_render_context_render(_render,params)>=0){
+                drawMS=(iive_profile_seconds()-drawStart)*1000;
+                if(atomic_load_explicit(&_sampleLuminance,memory_order_relaxed)) {
+                    phaseStart=iive_profile_seconds();
+                    [self samplePresentationLuminanceFromFBO:_edrGLFBOs[slot]];
+                    event.ms[IIVE_LUMA_ENQUEUE]=(iive_profile_seconds()-phaseStart)*1000;
+                }
+                double swapStart=iive_profile_seconds();
+                GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                glFlush();
+                if (fence) {
+                    glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 8000000ULL);
+                    glDeleteSync(fence);
+                }
+                [self presentMetalEDRSlot:slot width:w height:h];
+                swapMS=(iive_profile_seconds()-swapStart)*1000;
+                phaseStart=iive_profile_seconds();
+                mpv_render_context_report_swap(_render);
+                event.ms[IIVE_REPORT_SWAP]=(iive_profile_seconds()-phaseStart)*1000;
+                event.serial=atomic_fetch_add(&_renders,1)+1;
+            }
+        } else {
+            mpv_opengl_fbo fbo={.fbo=0,.w=w,.h=h};
+            int flip=1,blockForTargetTime=0;
+            mpv_render_param params[]={
+                {MPV_RENDER_PARAM_OPENGL_FBO,&fbo},
+                {MPV_RENDER_PARAM_FLIP_Y,&flip},
+                {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,&blockForTargetTime},
+                {0}
+            };
+            double drawStart=iive_profile_seconds();
+            if(mpv_render_context_render(_render,params)>=0){
+                drawMS=(iive_profile_seconds()-drawStart)*1000;
+                if(atomic_load_explicit(&_sampleLuminance,memory_order_relaxed)) {
+                    phaseStart=iive_profile_seconds();
+                    [self samplePresentationLuminanceFromFBO:0];
+                    event.ms[IIVE_LUMA_ENQUEUE]=(iive_profile_seconds()-phaseStart)*1000;
+                }
+                double swapStart=iive_profile_seconds();
+                [self.openGLContext flushBuffer];
+                swapMS=(iive_profile_seconds()-swapStart)*1000;
+                phaseStart=iive_profile_seconds();
+                mpv_render_context_report_swap(_render);
+                event.ms[IIVE_REPORT_SWAP]=(iive_profile_seconds()-phaseStart)*1000;
+                event.serial=atomic_fetch_add(&_renders,1)+1;
+            }
         }
     }
     CGLUnlockContext(context);[NSOpenGLContext clearCurrentContext];
@@ -306,7 +463,10 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         // Match the player snapshot clock, independently of duration timing.
         event.time_s=NSProcessInfo.processInfo.systemUptime;
         [_timingLock lock];
-        iive_submit_probe_finish(&_mediaSubmitProbe,observedEpoch,renderBegan,event.time_s,freshMediaFrame);
+        if(observedEpoch) {
+            iive_submit_probe_finish(&_mediaSubmitProbe,observedEpoch,renderBegan,event.time_s,freshMediaFrame);
+            if(_mediaSubmitProbe.first!=0)atomic_store_explicit(&_armedMediaEpoch,0,memory_order_release);
+        }
         iive_latency_add(&_drawLatency,drawMS);iive_latency_add(&_swapLatency,swapMS);
         iive_latency_add(&_contextWaitLatency,contextWaitMS);
         _drawMaxMS=fmax(_drawMaxMS,drawMS);_swapMaxMS=fmax(_swapMaxMS,swapMS);
@@ -324,6 +484,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
 - (void)beginMediaRenderObservation:(uint64_t)epoch {
     [_timingLock lock];
     _mediaSubmitProbe=(struct iive_submit_probe){.epoch=epoch,.armed=NSProcessInfo.processInfo.systemUptime};
+    atomic_store_explicit(&_armedMediaEpoch,epoch,memory_order_release);
     [_timingLock unlock];
 }
 - (NSDictionary *)mediaRenderObservation {
@@ -443,7 +604,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     iive_latency_add(&_lumaPollLatency,ms);_lumaPollMaxMS=fmax(_lumaPollMaxMS,ms);
     [_timingLock unlock];
 }
-- (void)samplePresentationLuminance {
+- (void)samplePresentationLuminanceFromFBO:(GLuint)sourceFBO {
     if(!atomic_load(&_sampleLuminance) || _lumaUnavailable || atomic_load(&_inLiveResize) || _lumaFence)return;
     double now=CACurrentMediaTime();
     if(now-_lastLumaRead<2)return;
@@ -463,7 +624,8 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     if(!_lumaUnavailable) {
         GLboolean scissor=glIsEnabled(GL_SCISSOR_TEST),srgb=glIsEnabled(GL_FRAMEBUFFER_SRGB);
         glDisable(GL_SCISSOR_TEST);glDisable(GL_FRAMEBUFFER_SRGB);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER,0);glReadBuffer(GL_BACK);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER,sourceFBO);
+        glReadBuffer(sourceFBO ? GL_COLOR_ATTACHMENT0 : GL_BACK);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER,_lumaFBO);
         glBlitFramebuffer(0,0,atomic_load(&_pixelWidth),atomic_load(&_pixelHeight),0,0,16,9,GL_COLOR_BUFFER_BIT,GL_LINEAR);
         glBindFramebuffer(GL_READ_FRAMEBUFFER,_lumaFBO);glReadBuffer(GL_COLOR_ATTACHMENT0);
@@ -516,6 +678,169 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     atomic_store(&_redraw,true);
     if(_updates)dispatch_source_merge_data(_updates,1);
 }
+- (void)destroyEDRSlotsGL {
+    for (int i = 0; i < IIVE_EDR_SLOT_COUNT; i++) {
+        if (_edrGLFBOs[i]) { glDeleteFramebuffers(1, &_edrGLFBOs[i]); _edrGLFBOs[i] = 0; }
+        if (_edrGLTextures[i]) { glDeleteTextures(1, &_edrGLTextures[i]); _edrGLTextures[i] = 0; }
+        _edrMTLTextures[i] = nil;
+        if (_edrBuffers[i]) { CVPixelBufferRelease(_edrBuffers[i]); _edrBuffers[i] = NULL; }
+    }
+    _edrSlotWidth = 0;
+    _edrSlotHeight = 0;
+    _edrSlotIndex = 0;
+}
+- (BOOL)ensureEDRSlotsForWidth:(int)w height:(int)h context:(CGLContextObj)context {
+    if (w <= 0 || h <= 0 || !_mtlDevice || !context) return NO;
+    if (_edrSlotWidth == w && _edrSlotHeight == h && _edrGLFBOs[0] && _edrMTLTextures[0]) return YES;
+    [self destroyEDRSlotsGL];
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+        (id)kCVPixelBufferOpenGLCompatibilityKey: @YES,
+    };
+    GLint prevDrawFBO = 0, prevTex = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFBO);
+    glGetIntegerv(GL_TEXTURE_BINDING_RECTANGLE, &prevTex);
+    for (int i = 0; i < IIVE_EDR_SLOT_COUNT; i++) {
+        CVPixelBufferRef pb = NULL;
+        if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)w, (size_t)h, kCVPixelFormatType_64RGBAHalf, (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess || !pb) {
+            glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prevTex);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            [self destroyEDRSlotsGL];
+            return NO;
+        }
+        IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
+        if (!surface) {
+            CVPixelBufferRelease(pb);
+            glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prevTex);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            [self destroyEDRSlotsGL];
+            return NO;
+        }
+        GLuint tex = 0, fbo = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_RECTANGLE, tex);
+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        CGLError cglErr = CGLTexImageIOSurface2D(context, GL_TEXTURE_RECTANGLE, GL_RGBA16F, w, h, GL_RGBA, GL_HALF_FLOAT, surface, 0);
+        if (cglErr != kCGLNoError) {
+            glDeleteTextures(1, &tex);
+            CVPixelBufferRelease(pb);
+            glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prevTex);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            [self destroyEDRSlotsGL];
+            return NO;
+        }
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_RECTANGLE, tex, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &tex);
+            CVPixelBufferRelease(pb);
+            glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prevTex);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            [self destroyEDRSlotsGL];
+            return NO;
+        }
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModeShared;
+        id<MTLTexture> mtlTex = [_mtlDevice newTextureWithDescriptor:desc iosurface:surface plane:0];
+        if (!mtlTex) {
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &tex);
+            CVPixelBufferRelease(pb);
+            glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prevTex);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+            [self destroyEDRSlotsGL];
+            return NO;
+        }
+        CGColorSpaceRef edrCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+        if (!edrCS) edrCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+        if (edrCS) {
+            CVBufferSetAttachment(pb, kCVImageBufferCGColorSpaceKey, edrCS, kCVAttachmentMode_ShouldPropagate);
+            CGColorSpaceRelease(edrCS);
+        }
+        _edrBuffers[i] = pb;
+        _edrGLTextures[i] = tex;
+        _edrGLFBOs[i] = fbo;
+        _edrMTLTextures[i] = mtlTex;
+    }
+    glBindTexture(GL_TEXTURE_RECTANGLE, (GLuint)prevTex);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDrawFBO);
+    _edrSlotWidth = w;
+    _edrSlotHeight = h;
+    return YES;
+}
+
+- (void)requestImmediateRedraw {
+    atomic_store(&_redraw, true);
+    if (_updates) dispatch_source_merge_data(_updates, 1);
+}
+- (void)presentMetalEDRSlot:(int)slot width:(int)w height:(int)h { @autoreleasepool {
+    id<MTLTexture> src = _edrMTLTextures[slot];
+    if (!src || !_edrLayer || !_mtlQueue || !_edrPipeline) return;
+    CGSize targetSize = CGSizeMake((CGFloat)w, (CGFloat)h);
+    if (!CGSizeEqualToSize(_edrLayer.drawableSize, targetSize)) {
+        _edrLayer.drawableSize = targetSize;
+    }
+    id<CAMetalDrawable> drawable = [_edrLayer nextDrawable];
+    if (!drawable) return;
+    id<MTLCommandBuffer> cmd = [_mtlQueue commandBuffer];
+    if (!cmd) return;
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    if (!enc) return;
+    double headroom = fmax(1.0, atomic_load_explicit(&_edrHeadroom, memory_order_relaxed));
+    // mpv vo_gpu with target-trc=linear & target-peak > 203 satisfies pl_color_space_is_hdr(dst),
+    // so dst_range = pl_color_transfer_nominal_peak(PL_COLOR_TRC_LINEAR) = 1.0:
+    // the RGBA16F FBO already carries exact Extended Linear light (1.0 = 203 nits SDR white,
+    // headroom = peakNits HDR specular). Keep exposureScale = 1.0f so we never double-scale.
+    float exposureScale = 1.0f;
+    float maxHeadroom = (float)headroom;
+    float kneeStart = maxHeadroom > 1.05f ? fmaxf(1.0f, maxHeadroom * 0.90f) : 1.0f;
+    IIVEVideoViewEDRUniforms u = { .maxHeadroom = maxHeadroom, .kneeStart = kneeStart, .exposureScale = exposureScale, .flipY = 0 };
+    [enc setComputePipelineState:_edrPipeline];
+    [enc setTexture:src atIndex:0];
+    [enc setTexture:drawable.texture atIndex:1];
+    [enc setBytes:&u length:sizeof(u) atIndex:0];
+    NSUInteger tw = _edrPipeline.threadExecutionWidth;
+    NSUInteger th = MAX((NSUInteger)1, _edrPipeline.maxTotalThreadsPerThreadgroup / MAX(tw, (NSUInteger)1));
+    [enc dispatchThreads:MTLSizeMake(drawable.texture.width, drawable.texture.height, 1)
+   threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+    [enc endEncoding];
+    [cmd presentDrawable:drawable];
+    [cmd commit];
+}}
+- (BOOL)supportsExtendedDynamicRangeSurface {
+    return _edrSurfaceAvailable;
+}
+- (void)setEDRHeadroom:(double)headroom targetPeakNits:(double)peakNits {
+    double safeHeadroom = (isfinite(headroom) && headroom >= 1.0) ? headroom : 1.0;
+    double safePeak = (isfinite(peakNits) && peakNits >= 203.0) ? peakNits : 203.0;
+    atomic_store_explicit(&_edrHeadroom, safeHeadroom, memory_order_relaxed);
+    atomic_store_explicit(&_edrPeakNits, safePeak, memory_order_relaxed);
+    if (atomic_load_explicit(&_edrSurfaceEnabled, memory_order_relaxed)) {
+        atomic_store(&_redraw, true);
+        if (_updates) dispatch_source_merge_data(_updates, 1);
+    }
+}
+- (void)setExtendedDynamicRangeEnabled:(BOOL)enabled {
+    BOOL next = (enabled && _edrSurfaceAvailable);
+    BOOL prev = atomic_exchange_explicit(&_edrSurfaceEnabled, next ? true : false, memory_order_acq_rel);
+    [self syncEDRLayerGeometry];
+    if (_edrLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _edrLayer.hidden = !next;
+        [CATransaction commit];
+    }
+    if (prev == next) return;
+    atomic_store(&_redraw, true);
+    if (_updates) dispatch_source_merge_data(_updates, 1);
+}
 - (void)setICCProfileData:(NSData *)data completion:(void (^)(BOOL))completion {
     NSData *profile=[data copy];
     dispatch_async(_queue, ^{
@@ -540,10 +865,140 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     dispatch_source_cancel(_updates);
     dispatch_sync(_queue,^{
         [self.openGLContext makeCurrentContext];
+        [self destroyEDRSlotsGL];
         [self destroyLuminanceSampler];
         mpv_render_context_free(self->_render);self->_render=NULL;
         [NSOpenGLContext clearCurrentContext];
     });
     _updates=nil;
+}
+- (void)dealloc {
+    [self cancelPendingSingleClick];
+}
+@end
+
+// MARK: - Native macOS System Picture-in-Picture (PIP.framework dynamic bridge)
+
+@protocol IIVEPIPMutablePlaybackState <NSObject>
+@property (nonatomic) NSTimeInterval contentDuration;
+@property (nonatomic) NSInteger contentType;
+- (void)setPlaybackRate:(double)playbackRate elapsedTime:(NSTimeInterval)elapsedTime timeControlStatus:(NSInteger)timeControlStatus;
+@end
+
+@protocol IIVEPIPViewController <NSObject>
+@property (nonatomic, copy, nullable) NSString *title;
+@property (nonatomic, weak, nullable) id delegate;
+@property (nonatomic, weak, nullable) NSWindow *replacementWindow;
+@property (nonatomic) NSRect replacementRect;
+@property (nonatomic) bool playing;
+@property (nonatomic) NSSize aspectRatio;
+- (void)presentViewControllerAsPictureInPicture:(NSViewController *)viewController;
+- (void)dismissViewController:(NSViewController *)viewController;
+@optional
+- (void)updatePlaybackStateUsingBlock:(void (NS_NOESCAPE ^)(id<IIVEPIPMutablePlaybackState>))updateBlock;
+@end
+
+static Class iiveLoadPIPViewControllerClass(void) {
+    static Class pipClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (!NSClassFromString(@"PIPViewController")) {
+            dlopen("/System/Library/PrivateFrameworks/PIP.framework/PIP", RTLD_LAZY);
+        }
+        pipClass = NSClassFromString(@"PIPViewController");
+    });
+    return pipClass;
+}
+
+@interface IIVESystemPiPController () {
+    NSViewController<IIVEPIPViewController> *_pip;
+}
+@end
+
+@implementation IIVESystemPiPController
++ (BOOL)isSupported {
+    return iiveLoadPIPViewControllerClass() != Nil;
+}
+- (BOOL)ensureController {
+    if (_pip) return YES;
+    Class cls = iiveLoadPIPViewControllerClass();
+    if (!cls) return NO;
+    id instance = [[cls alloc] init];
+    if (![instance isKindOfClass:[NSViewController class]]) return NO;
+    _pip = (NSViewController<IIVEPIPViewController> *)instance;
+    _pip.delegate = self;
+    return YES;
+}
+- (BOOL)presentViewController:(NSViewController *)viewController
+                  aspectRatio:(NSSize)aspectRatio
+                      playing:(BOOL)playing
+                        title:(NSString * _Nullable)title
+            replacementWindow:(NSWindow * _Nullable)replacementWindow
+              replacementRect:(NSRect)replacementRect {
+    if (![self ensureController]) return NO;
+    if (aspectRatio.width > 0 && aspectRatio.height > 0) {
+        _pip.aspectRatio = aspectRatio;
+    }
+    _pip.playing = playing ? true : false;
+    if (title.length > 0) {
+        _pip.title = title;
+    }
+    _pip.replacementWindow = replacementWindow;
+    _pip.replacementRect = replacementRect;
+    [_pip presentViewControllerAsPictureInPicture:viewController];
+    return YES;
+}
+- (void)setAspectRatio:(NSSize)aspectRatio {
+    if (_pip && aspectRatio.width > 0 && aspectRatio.height > 0) {
+        _pip.aspectRatio = aspectRatio;
+    }
+}
+- (void)setReplacementWindow:(NSWindow * _Nullable)window rect:(NSRect)rect {
+    if (!_pip) return;
+    _pip.replacementWindow = window;
+    _pip.replacementRect = rect;
+}
+- (void)updatePlaybackStatePlaying:(BOOL)playing
+                              rate:(double)rate
+                       elapsedTime:(NSTimeInterval)elapsedTime
+                          duration:(NSTimeInterval)duration {
+    if (!_pip) return;
+    _pip.playing = playing ? true : false;
+    if ([_pip respondsToSelector:@selector(updatePlaybackStateUsingBlock:)]) {
+        [_pip updatePlaybackStateUsingBlock:^(id<IIVEPIPMutablePlaybackState> state) {
+            state.contentType = 1;
+            state.contentDuration = isfinite(duration) && duration > 0 ? duration : 0;
+            double safeElapsed = isfinite(elapsedTime) && elapsedTime >= 0 ? elapsedTime : 0;
+            double safeRate = playing && isfinite(rate) && rate > 0 ? rate : 0;
+            [state setPlaybackRate:safeRate elapsedTime:safeElapsed timeControlStatus:(playing ? 2 : 0)];
+        }];
+    }
+}
+- (void)dismiss:(NSViewController *)viewController {
+    if (_pip && viewController) {
+        [_pip dismissViewController:viewController];
+    }
+}
+- (void)pipWillClose:(id)pip {
+    if (self.onWillClose) self.onWillClose();
+}
+- (void)pipDidClose:(id)pip {
+    if (self.onDidClose) self.onDidClose();
+}
+- (void)pipActionPlay:(id)pip {
+    if (self.onPlay) self.onPlay();
+}
+- (void)pipActionPause:(id)pip {
+    if (self.onPause) self.onPause();
+}
+- (void)pipActionStop:(id)pip {
+    if (self.onStop) self.onStop();
+}
+- (void)pipAction:(id)pip skipInterval:(NSTimeInterval)interval {
+    if (self.onSkipInterval) self.onSkipInterval(interval);
+}
+- (void)dealloc {
+    _pip.delegate = nil;
+    _pip = nil;
 }
 @end

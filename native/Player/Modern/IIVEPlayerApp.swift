@@ -4,29 +4,26 @@ import AppIntents
 import CoreSpotlight
 
 @MainActor final class PlayerAppDelegate: NSObject, NSApplicationDelegate {
-    static weak var sharedModel: PlayerModel?
-    let model: PlayerModel
+    static var sharedModel: PlayerModel? {
+        PlayerWindowRegistry.shared.activeModel ?? PlayerWindowRegistry.shared.models.first
+    }
     override init() {
         PlayerIdentity.migratePreferences()
-        model = PlayerModel()
-        Self.sharedModel = model
         super.init()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         PlayerEnergyPolicy.shared.start()
         PlayerSpotlightLibrary.shared.start()
-        PlayerAudioRouteMonitor.shared.start { [weak self] in
-            guard let model = self?.model, model.loaded, !model.paused else { return }
-            model.togglePause()
-            model.osd.show("Audio Output Changed · Paused", symbol: "headphones")
+        PlayerAudioRouteMonitor.shared.start {
+            PlayerWindowRegistry.shared.pauseAllForAudioRouteChange()
         }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Hiding the main window can invoke this callback even while the mini
+        // Hiding a main window can invoke this callback even while a mini
         // NSPanel is visible. It is a presentation change, not the end of playback.
-        !model.miniPlayer && !model.windowTransition && !model.windowModes.hasMiniPlayerWindow
+        !PlayerWindowRegistry.shared.hasAnyMiniPlayerOrTransition
     }
     func applicationWillTerminate(_ notification: Notification) {
         PlayerEnergyPolicy.shared.stop()
@@ -34,11 +31,21 @@ import CoreSpotlight
         PlayerAudioRouteMonitor.shared.stop()
         PlayerSleepAssertionManager.shared.releaseAssertion()
         PlayerUserActivityController.shared.clear()
-        model.shutdown()
+        PlayerWindowRegistry.shared.shutdownAll()
     }
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let newWin = NSMenuItem(
+            title: String(localized: "New Window"),
+            action: #selector(dockNewWindow),
+            keyEquivalent: ""
+        )
+        newWin.target = self
+        menu.addItem(newWin)
+        menu.addItem(.separator())
+
+        guard let model = Self.sharedModel else { return menu }
         if model.loaded && !model.title.isEmpty {
             let header = NSMenuItem(title: model.title, action: nil, keyEquivalent: "")
             header.isEnabled = false
@@ -112,35 +119,91 @@ import CoreSpotlight
         }
         return menu
     }
-    @objc private func dockTogglePlayPause() { model.togglePause() }
-    @objc private func dockPreviousItem() { model.previousOrRestart() }
-    @objc private func dockNextItem() { model.nextFile() }
-    @objc private func dockToggleEnhancements() { model.master.toggle() }
-    @objc private func dockToggleMiniPlayer() { model.toggleMiniPlayer() }
+    @objc private func dockNewWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.post(name: .lumaOpenNewWindowRequest, object: nil)
+    }
+    @objc private func dockTogglePlayPause() { Self.sharedModel?.togglePause() }
+    @objc private func dockPreviousItem() { Self.sharedModel?.previousOrRestart() }
+    @objc private func dockNextItem() { Self.sharedModel?.nextFile() }
+    @objc private func dockToggleEnhancements() { Self.sharedModel?.master.toggle() }
+    @objc private func dockToggleMiniPlayer() { Self.sharedModel?.toggleMiniPlayer() }
     @objc private func dockOpenRecent(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
         NSApp.activate(ignoringOtherApps: true)
-        model.open(URL(fileURLWithPath: path))
+        Self.sharedModel?.open(URL(fileURLWithPath: path))
+    }
+}
+
+private extension Notification.Name {
+    static let lumaOpenNewWindowRequest = Notification.Name("LumaOpenNewWindowRequest")
+}
+
+private struct PlayerWindowSceneHost: View {
+    @StateObject private var model = PlayerModel()
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        PlayerView(model: model)
+            .playerFileDialogs(model.fileDialogs, host: .player)
+            .onAppear {
+                PlayerWindowRegistry.shared.register(model)
+            }
+            .onDisappear {
+                // Only unregister when the window is actually closing (not when hidden by Mini Player).
+                if !model.miniPlayer && !model.windowTransition && !model.windowModes.hasMiniPlayerWindow {
+                    model.shutdown()
+                    PlayerWindowRegistry.shared.unregister(model)
+                }
+            }
+            .onOpenURL { url in
+                model.open(url)
+            }
+            .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                NSApp.activate(ignoringOtherApps: true)
+                PlayerSpotlightLibrary.shared.open(activity, model: model)
+            }
+            .onContinueUserActivity(PlayerUserActivityController.playbackActivityType) { activity in
+                NSApp.activate(ignoringOtherApps: true)
+                if let url = activity.webpageURL {
+                    model.open(url)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .lumaOpenNewWindowRequest)) { _ in
+                if PlayerWindowRegistry.shared.activeModel === model {
+                    openWindow(id: "player")
+                }
+            }
+    }
+}
+
+private struct PlayerSettingsSceneHost: View {
+    @ObservedObject private var registry = PlayerWindowRegistry.shared
+    @StateObject private var fallbackModel = PlayerModel()
+
+    var body: some View {
+        let target = registry.activeModel ?? registry.models.first ?? fallbackModel
+        PlayerSettings(model: target)
+            .playerFileDialogs(target.fileDialogs, host: .settings)
+    }
+}
+
+private struct LiveTextWindowSceneHost: View {
+    @ObservedObject private var registry = PlayerWindowRegistry.shared
+    @StateObject private var fallbackModel = PlayerModel()
+
+    var body: some View {
+        let target = registry.activeModel ?? registry.models.first ?? fallbackModel
+        LiveTextWindow(session: target.frameActions.textSession)
     }
 }
 
 @main struct LumaPlayerApp: App {
     @NSApplicationDelegateAdaptor(PlayerAppDelegate.self) private var delegate
     var body: some Scene {
-        let model = delegate.model
-        let menu = model.menuState
-        Window(PlayerIdentity.displayName, id: "player") {
-            PlayerView(model: model).playerFileDialogs(model.fileDialogs, host: .player).onOpenURL { model.open($0) }
-                .onContinueUserActivity(CSSearchableItemActionType) { activity in
-                    NSApp.activate(ignoringOtherApps: true)
-                    PlayerSpotlightLibrary.shared.open(activity, model: model)
-                }
-                .onContinueUserActivity(PlayerUserActivityController.playbackActivityType) { activity in
-                    NSApp.activate(ignoringOtherApps: true)
-                    if let url = activity.webpageURL {
-                        model.open(url)
-                    }
-                }
+        let menu = PlayerWindowRegistry.shared.activeMenuState
+        WindowGroup(PlayerIdentity.displayName, id: "player") {
+            PlayerWindowSceneHost()
         }
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
@@ -149,13 +212,13 @@ import CoreSpotlight
         .defaultSize(width: 1180, height: 760)
         .defaultLaunchBehavior(.presented)
         .commands {
-            PlayerWindowCommands(model: model)
-            PlayerFileCommands(model: model, menu: menu)
-            PlayerViewCommands(model: model, menu: menu)
-            PlayerPlaybackCommands(model: model, menu: menu)
+            PlayerWindowCommands()
+            PlayerFileCommands(menu: menu)
+            PlayerViewCommands(menu: menu)
+            PlayerPlaybackCommands(menu: menu)
         }
         Window("Live Text", id: LiveTextSession.windowID) {
-            LiveTextWindow(session: model.frameActions.textSession)
+            LiveTextWindowSceneHost()
         }
         .defaultSize(width: 640, height: 480)
         .windowResizability(.contentMinSize)
@@ -163,48 +226,67 @@ import CoreSpotlight
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .commandsRemoved()
-        Settings { PlayerSettings(model: model).playerFileDialogs(model.fileDialogs, host: .settings) }
+        Settings { PlayerSettingsSceneHost() }
     }
 }
 
 struct PlayerWindowCommands: Commands {
-    let model: PlayerModel
     @Environment(\.openWindow) private var openWindow
+    private var activeModel: PlayerModel? { PlayerAppDelegate.sharedModel }
     var body: some Commands {
         CommandGroup(after: .windowArrangement) {
-            Button("Player") { openWindow(id: "player") }
+            Button("New Window") { openWindow(id: "player") }
             Toggle("Float on Top", isOn: Binding(
-                get: { model.menuState.floatOnTop },
-                set: { _ in model.toggleFloatOnTop() }
+                get: { PlayerWindowRegistry.shared.activeMenuState.floatOnTop },
+                set: { _ in activeModel?.toggleFloatOnTop() }
             ))
             .keyboardShortcut("t", modifiers: [.command, .option])
-            .disabled(model.menuState.fullScreen || model.menuState.miniPlayer)
-            Button("Play Queue") { openWindow(id: "player"); model.showSidebar("queue") }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
+            .disabled(PlayerWindowRegistry.shared.activeMenuState.fullScreen || PlayerWindowRegistry.shared.activeMenuState.miniPlayer)
+            Button("Play Queue") {
+                if activeModel == nil { openWindow(id: "player") }
+                activeModel?.showSidebar("queue")
+            }
+            .keyboardShortcut("p", modifiers: [.command, .shift])
         }
     }
 }
 
 struct PlayerFileCommands: Commands {
-    let model: PlayerModel
     @ObservedObject var menu: PlayerMenuState
     @Environment(\.openWindow) private var openWindow
+    private var activeModel: PlayerModel? { PlayerAppDelegate.sharedModel }
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("Open Media…") { openWindow(id: "player"); model.openPanel() }
-                .keyboardShortcut("o")
-            Button("Add to Play Queue…") { openWindow(id: "player"); model.openPanel(append: true) }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
-            Button("Open Network…") { openWindow(id: "player"); model.showNetworkSheet = true }
-            Button("Use system HDR playback") { model.openSystemHDRPlayback() }
-                .keyboardShortcut("h", modifiers: [.command, .option])
+            Button("New Window") { openWindow(id: "player") }
                 .keyboardShortcut("n")
+            Divider()
+            Button("Open Media…") {
+                if let model = activeModel { model.openPanel() } else { openWindow(id: "player") }
+            }
+            .keyboardShortcut("o")
+            Button("Add to Play Queue…") {
+                if let model = activeModel { model.openPanel(append: true) } else { openWindow(id: "player") }
+            }
+            .keyboardShortcut("o", modifiers: [.command, .shift])
+            Button("Open Network…") {
+                if let model = activeModel { model.showNetworkSheet = true } else { openWindow(id: "player") }
+            }
+            .keyboardShortcut("l")
+            Button("Use system HDR playback") { activeModel?.openSystemHDRPlayback() }
+                .keyboardShortcut("h", modifiers: [.command, .option])
+            Divider()
+            Button("Export Enhanced Video / Clip…") { activeModel?.openExportSheet() }
+                .keyboardShortcut("e", modifiers: [.command, .option])
+                .disabled(!menu.loaded || !menu.hasPath)
             Menu("Open Recent") {
                 if menu.recent.isEmpty { Text("No recent media") }
                 ForEach(menu.recent, id: \.self) { path in
                     Button(URL(fileURLWithPath: path).lastPathComponent) {
-                        openWindow(id: "player")
-                        model.open(URL(fileURLWithPath: path))
+                        if let model = activeModel {
+                            model.open(URL(fileURLWithPath: path))
+                        } else {
+                            openWindow(id: "player")
+                        }
                     }
                 }
             }
@@ -213,31 +295,44 @@ struct PlayerFileCommands: Commands {
 }
 
 struct PlayerViewCommands: Commands {
-    let model: PlayerModel
     @ObservedObject var menu: PlayerMenuState
+    private var activeModel: PlayerModel? { PlayerAppDelegate.sharedModel }
     var body: some Commands {
         CommandGroup(after: .toolbar) {
             Group {
-                Button(menu.fullScreen ? String(localized: "Exit Full Screen") : String(localized: "Enter Full Screen")) { model.toggleFullScreen() }
+                Button(menu.fullScreen ? String(localized: "Exit Full Screen") : String(localized: "Enter Full Screen")) { activeModel?.toggleFullScreen() }
                     .keyboardShortcut("f", modifiers: [.control, .command])
-                Button(menu.miniPlayer ? String(localized: "Restore Player") : String(localized: "Mini Player")) { model.toggleMiniPlayer() }
+                Button(menu.miniPlayer ? String(localized: "Restore Player") : String(localized: "Mini Player")) { activeModel?.toggleMiniPlayer() }
                     .keyboardShortcut("p", modifiers: [.option, .command])
-                Toggle("Enable Enhancements", isOn: Binding(get: { menu.master }, set: { model.master = $0 }))
+                Toggle("Enable Enhancements", isOn: Binding(get: { menu.master }, set: { activeModel?.master = $0 }))
                     .keyboardShortcut("e", modifiers: [.command, .shift])
-                Toggle("Summary Card", isOn: Binding(get: { menu.showSummaryCard }, set: { model.showSummaryCard = $0 }))
-                Toggle("Video Information", isOn: Binding(get: { menu.showVideoInfo }, set: { model.showVideoInfo = $0 }))
+                Toggle("A/B Live Compare", isOn: Binding(get: { menu.abCompareActive }, set: { _ in activeModel?.toggleABCompare() }))
+                    .keyboardShortcut("b", modifiers: [.option])
+                    .disabled(!menu.loaded || !menu.hasVideo)
+                Button("Switch A / B (Original ↔ Enhanced)") { activeModel?.flipABComparison() }
+                    .keyboardShortcut("b", modifiers: [.shift])
+                    .disabled(!menu.loaded || !menu.hasVideo)
+                Toggle("Split-Screen SR Compare", isOn: Binding(get: { menu.srCompare }, set: { activeModel?.srCompare = $0 }))
+                    .keyboardShortcut("s", modifiers: [.option])
+                    .disabled(!menu.loaded || !menu.supportsSRComparison)
+                Button(menu.abLoopActive ? String(localized: "Next / Clear A-B Loop Point") : String(localized: "Set A-B Loop Point")) { activeModel?.cycleABLoopPoint() }
+                    .keyboardShortcut("l", modifiers: [.option])
+                    .disabled(!menu.loaded || !menu.hasVideo)
+                Toggle("Summary Card", isOn: Binding(get: { menu.showSummaryCard }, set: { activeModel?.showSummaryCard = $0 }))
+                Toggle("Video Information", isOn: Binding(get: { menu.showVideoInfo }, set: { activeModel?.showVideoInfo = $0 }))
                     .keyboardShortcut("i")
-                Toggle("Timeline Hover Preview", isOn: Binding(get: { menu.showTimelinePreview }, set: { model.showTimelinePreview = $0 }))
+                Toggle("Timeline Hover Preview", isOn: Binding(get: { menu.showTimelinePreview }, set: { activeModel?.showTimelinePreview = $0 }))
                 Button(menu.fullScreen ? String(localized: "Enhancement Settings") : String(localized: "Sidebar")) {
+                    guard let model = activeModel else { return }
                     if menu.inspector && !menu.fullScreen { model.inspector = false }
                     else { model.showSidebar("enhance") }
                 }.keyboardShortcut("i", modifiers: [.option, .command])
                 Divider()
                 Button(menu.recordingMetrics ? String(localized: "Stop Performance Recording") : String(localized: "Start Performance Recording")) {
-                    model.toggleMetricsRecording()
+                    activeModel?.toggleMetricsRecording()
                 }.keyboardShortcut("r", modifiers: [.option, .command])
                 Button("Export Performance Recording…") {
-                    model.exportMetricsRecording()
+                    activeModel?.exportMetricsRecording()
                 }.disabled(!menu.recordingMetrics && !menu.hasMetricsRecording)
             }.disabled(!menu.playerWindowCommandsEnabled)
         }
@@ -245,84 +340,89 @@ struct PlayerViewCommands: Commands {
 }
 
 struct PlayerPlaybackCommands: Commands {
-    let model: PlayerModel
     @ObservedObject var menu: PlayerMenuState
+    private var activeModel: PlayerModel? { PlayerAppDelegate.sharedModel }
     var body: some Commands {
         let singleKeyDisabled = !menu.playerWindowCommandsEnabled
         CommandMenu("Playback") {
             Group {
-                Button(menu.paused ? String(localized: "Play") : String(localized: "Pause")) { model.performPlaybackShortcut(.pause) }
+                Button(menu.paused ? String(localized: "Play") : String(localized: "Pause")) { activeModel?.performPlaybackShortcut(.pause) }
                     .playbackShortcut(.space, modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(singleKeyDisabled)
-                Button("Back \(Int(menu.seekSeconds)) Seconds") { model.performPlaybackShortcut(.seek(backward: true, long: false)) }
+                Button("Back \(Int(menu.seekSeconds)) Seconds") { activeModel?.performPlaybackShortcut(.seek(backward: true, long: false)) }
                     .playbackShortcut(.leftArrow, modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded || singleKeyDisabled)
-                Button("Forward \(Int(menu.seekSeconds)) Seconds") { model.performPlaybackShortcut(.seek(backward: false, long: false)) }
+                Button("Forward \(Int(menu.seekSeconds)) Seconds") { activeModel?.performPlaybackShortcut(.seek(backward: false, long: false)) }
                     .playbackShortcut(.rightArrow, modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded || singleKeyDisabled)
-                Button("Back \(Int(menu.longSeekSeconds)) Seconds") { model.performPlaybackShortcut(.seek(backward: true, long: true)) }
+                Button("Back \(Int(menu.longSeekSeconds)) Seconds") { activeModel?.performPlaybackShortcut(.seek(backward: true, long: true)) }
                     .playbackShortcut(.leftArrow, modifiers: [.shift], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded || singleKeyDisabled)
-                Button("Forward \(Int(menu.longSeekSeconds)) Seconds") { model.performPlaybackShortcut(.seek(backward: false, long: true)) }
+                Button("Forward \(Int(menu.longSeekSeconds)) Seconds") { activeModel?.performPlaybackShortcut(.seek(backward: false, long: true)) }
                     .playbackShortcut(.rightArrow, modifiers: [.shift], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded || singleKeyDisabled)
-                Button("Previous Frame") { model.performPlaybackShortcut(.frame(backward: true)) }
+                Button("Previous Frame") { activeModel?.performPlaybackShortcut(.frame(backward: true)) }
                     .playbackShortcut(.leftArrow, modifiers: [.command], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.hasVideo || singleKeyDisabled)
-                Button("Next Frame") { model.performPlaybackShortcut(.frame(backward: false)) }
+                Button("Next Frame") { activeModel?.performPlaybackShortcut(.frame(backward: false)) }
                     .playbackShortcut(.rightArrow, modifiers: [.command], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.hasVideo || singleKeyDisabled)
-                Button("Previous Item") { model.performPlaybackShortcut(.previousItem) }
+                Button("Previous Item") { activeModel?.performPlaybackShortcut(.previousItem) }
                     .playbackShortcut(.leftArrow, modifiers: [.option, .command], enabled: menu.playbackShortcutsEnabled)
                     .disabled((!menu.canPrevious && !menu.loaded) || singleKeyDisabled)
-                Button("Next Item") { model.performPlaybackShortcut(.nextItem) }
+                Button("Next Item") { activeModel?.performPlaybackShortcut(.nextItem) }
                     .playbackShortcut(.rightArrow, modifiers: [.option, .command], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.canNext || singleKeyDisabled)
-                Button("Step Forward One Frame") { model.performPlaybackShortcut(.frame(backward: false)) }
+                Button("Step Forward One Frame") { activeModel?.performPlaybackShortcut(.frame(backward: false)) }
                     .playbackShortcut(".", modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.hasVideo || singleKeyDisabled)
-                Button("Step Back One Frame") { model.performPlaybackShortcut(.frame(backward: true)) }
+                Button("Step Back One Frame") { activeModel?.performPlaybackShortcut(.frame(backward: true)) }
                     .playbackShortcut(",", modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.hasVideo || singleKeyDisabled)
-                Button("Volume Up") { model.performPlaybackShortcut(.volume(up: true)) }
+                Button("Volume Up") { activeModel?.performPlaybackShortcut(.volume(up: true)) }
                     .playbackShortcut(.upArrow, modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(singleKeyDisabled)
-                Button("Volume Down") { model.performPlaybackShortcut(.volume(up: false)) }
+                Button("Volume Down") { activeModel?.performPlaybackShortcut(.volume(up: false)) }
                     .playbackShortcut(.downArrow, modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(singleKeyDisabled)
                 Divider()
                 Menu("Chapters") {
                     if menu.chapters.isEmpty { Text("No chapters available") }
-                    ForEach(menu.chapters) { chapter in Button(chapter.title) { model.seek(chapter.time) } }
+                    ForEach(menu.chapters) { chapter in Button(chapter.title) { activeModel?.seek(chapter.time) } }
                 }
-                Picker("Repeat", selection: Binding(get: { menu.repeatMode }, set: { model.repeatMode = $0 })) {
+                Picker("Repeat", selection: Binding(get: { menu.repeatMode }, set: { activeModel?.repeatMode = $0 })) {
                     Text("Off").tag("off"); Text("Current Video").tag("file"); Text("Play Queue").tag("queue")
                 }
-                ABLoopMenu(model: model)
-                Button(menu.muted ? String(localized: "Unmute") : String(localized: "Mute")) { model.performPlaybackShortcut(.mute) }
+                if let model = activeModel {
+                    ABLoopMenu(model: model)
+                }
+                Button(menu.muted ? String(localized: "Unmute") : String(localized: "Mute")) { activeModel?.performPlaybackShortcut(.mute) }
                     .playbackShortcut("m", modifiers: [], enabled: menu.playbackShortcutsEnabled)
                     .disabled(singleKeyDisabled)
-                Button("Stop") { model.stop() }
+                Button("Stop") { activeModel?.stop() }
                     .disabled(!menu.hasPath)
                 Divider()
-                Button("Save Screenshot") { model.saveScreenshot() }
+                Button("Save Screenshot") { activeModel?.saveScreenshot() }
                     .playbackShortcut("s", modifiers: [.command, .option], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded)
-                Button("Save Screenshot As…") { model.saveScreenshotAs() }
+                Button("Save Screenshot As…") { activeModel?.saveScreenshotAs() }
                     .playbackShortcut("s", modifiers: [.command, .option, .shift], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded)
-                Button("Copy Frame") { model.frameActions.copyFrame() }
+                Button("Copy Frame") { activeModel?.frameActions.copyFrame() }
                     .disabled(!menu.loaded || !menu.hasVideo)
-                Button("Add Time Marker") { model.frameActions.addMarker() }
+                Button("Add Time Marker") { activeModel?.frameActions.addMarker() }
                     .playbackShortcut("b", modifiers: [.command], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded)
-                Button("Show in Finder") { model.showInFinder() }
+                Button("Split Chapter Here") { activeModel?.splitChapterAtCurrentPosition() }
+                    .playbackShortcut("b", modifiers: [.command, .shift], enabled: menu.playbackShortcutsEnabled)
+                    .disabled(!menu.loaded || !menu.hasVideo)
+                Button("Show in Finder") { activeModel?.showInFinder() }
                     .disabled(!menu.hasPath)
-                Button("Normal Speed") { model.setSpeed(1) }
+                Button("Normal Speed") { activeModel?.setSpeed(1) }
                     .playbackShortcut("0", enabled: menu.playbackShortcutsEnabled)
-                Button("Load Subtitles…") { model.openPanel(subtitle: true) }
+                Button("Load Subtitles…") { activeModel?.openPanel(subtitle: true) }
                     .playbackShortcut("s", modifiers: [.command, .shift], enabled: menu.playbackShortcutsEnabled)
-                Button("Copy Current Subtitle") { model.copyCurrentSubtitle() }
+                Button("Copy Current Subtitle") { activeModel?.copyCurrentSubtitle() }
                     .playbackShortcut("c", modifiers: [.command, .shift], enabled: menu.playbackShortcutsEnabled)
                     .disabled(!menu.loaded)
             }.disabled(!menu.playerWindowCommandsEnabled)
@@ -416,6 +516,49 @@ struct LumaToggleMiniPlayerIntent: AppIntent {
     }
 }
 
+struct LumaStreamURLIntent: AppIntent {
+    static let title: LocalizedStringResource = "Stream URL"
+    static let description = IntentDescription("Open and stream a media, playlist, or video web page URL in Luma Player.")
+    static let openAppWhenRun = true
+
+    @Parameter(title: "URL")
+    var url: URL
+
+    @MainActor func perform() async throws -> some IntentResult {
+        NSApp.activate(ignoringOtherApps: true)
+        if let model = PlayerAppDelegate.sharedModel {
+            model.openStreamURL(url, append: false)
+        }
+        return .result()
+    }
+}
+
+struct LumaAddMarkerIntent: AppIntent {
+    static let title: LocalizedStringResource = "Add Time Marker"
+    static let description = IntentDescription("Add a bookmark marker at the current playback position in Luma Player.")
+    static let openAppWhenRun = false
+
+    @MainActor func perform() async throws -> some IntentResult {
+        if let model = PlayerAppDelegate.sharedModel, model.loaded {
+            model.frameActions.addMarker()
+        }
+        return .result()
+    }
+}
+
+struct LumaToggleMuteIntent: AppIntent {
+    static let title: LocalizedStringResource = "Mute or Unmute"
+    static let description = IntentDescription("Toggle audio mute in Luma Player.")
+    static let openAppWhenRun = false
+
+    @MainActor func perform() async throws -> some IntentResult {
+        if let model = PlayerAppDelegate.sharedModel, model.loaded || !model.path.isEmpty {
+            model.toggleMute()
+        }
+        return .result()
+    }
+}
+
 struct LumaAppShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -453,6 +596,18 @@ struct LumaAppShortcuts: AppShortcutsProvider {
             phrases: ["Toggle Mini Player in \(.applicationName)"],
             shortTitle: "Mini Player",
             systemImageName: "pip.enter"
+        )
+        AppShortcut(
+            intent: LumaAddMarkerIntent(),
+            phrases: ["Add time marker in \(.applicationName)", "Bookmark moment in \(.applicationName)"],
+            shortTitle: "Add Marker",
+            systemImageName: "bookmark.fill"
+        )
+        AppShortcut(
+            intent: LumaToggleMuteIntent(),
+            phrases: ["Mute \(.applicationName)", "Unmute \(.applicationName)"],
+            shortTitle: "Mute / Unmute",
+            systemImageName: "speaker.slash.fill"
         )
     }
 }

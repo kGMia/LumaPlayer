@@ -28,13 +28,17 @@ public final class FrameProcessor {
  private let nativeNV12Output:Bool
  private let autoFallback:Bool
  private let sceneThreshold:Double
+ private let fixedFactor:Int32 // 0 = fixed target FPS via Timeline; 2 or 4 = exact integer passthrough + equal-phase synthesis
+ private let targetFPS:Double
  public let initialPreparationMilliseconds:[Double]
  public let initialCompilationCacheHit:Bool
- public init(width:Int,height:Int,fps:Int32,tier:RifeQualityTier,autoFallback:Bool=true,sceneThreshold:Double=0.30,nativeNV12Output:Bool=false,modelURL:URL=RifeConfiguration.bundledModelURL,checkCancellation:() throws -> Void = {}) throws {
+ public init(width:Int,height:Int,fps:Int32,factor:Int32=0,tier:RifeQualityTier,autoFallback:Bool=true,sceneThreshold:Double=0.30,nativeNV12Output:Bool=false,modelURL:URL=RifeConfiguration.bundledModelURL,checkCancellation:() throws -> Void = {}) throws {
   try checkCancellation()
   guard width>0,height>0,width<=4096,height<=4096 else {throw BackendError.invalid("Unsupported dimensions")}
   self.modelURL=modelURL
   self.width=width;self.height=height;self.autoFallback=autoFallback;self.sceneThreshold=sceneThreshold;self.nativeNV12Output=nativeNV12Output;self.qualityTier=tier
+  self.fixedFactor=(factor==2 || factor==4) ? factor : 0
+  self.targetFPS=Double(max(16,fps))
   timeline=try Timeline(fps:fps)
   interpolator=try RifeInterpolator(configuration:RifeConfiguration(modelURL:modelURL,qualityTier:tier))
   try checkCancellation()
@@ -43,7 +47,7 @@ public final class FrameProcessor {
   initialCompilationCacheHit=interpolator.compilationCacheHit
  }
  deinit { preparation?.cancel() }
- public func reset(){lastTiming=nil;preparation?.cancel();preparation=nil;stream.reset(releasingUnusedResources:true);timeline.reset();previous=nil;previousSignature=nil;needsPrerollRebase=false;bad=0;pushes=0;fallback=false}
+ public func reset(keepingInputStaging:Bool=false){lastTiming=nil;preparation?.cancel();preparation=nil;stream.reset(releasingUnusedResources:true,keepingInputStaging:keepingInputStaging);timeline.reset();previous=nil;previousSignature=nil;needsPrerollRebase=false;bad=0;pushes=0;fallback=false}
  /// Serial caller only. Prepare and seed before replacing the old stream;
  /// retain the output clock and pending source frame across a quality change.
  public func setQualityTier(_ tier:RifeQualityTier) throws {
@@ -85,14 +89,29 @@ public final class FrameProcessor {
  }
  public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false) throws -> [VideoFrame] {
   lastTiming=nil
-  guard pts.isNumeric,CVPixelBufferGetWidth(pixels)==width,CVPixelBufferGetHeight(pixels)==height,[kCVPixelFormatType_32BGRA,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange].contains(CVPixelBufferGetPixelFormatType(pixels)) else {throw BackendError.invalid("Expected fixed-size BGRA8 or BT.709 centered NV12 and numeric PTS")}
+  guard pts.isNumeric,CVPixelBufferGetWidth(pixels)==width,CVPixelBufferGetHeight(pixels)==height,[kCVPixelFormatType_32BGRA,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange].contains(CVPixelBufferGetPixelFormatType(pixels)) else {throw BackendError.invalid("Expected fixed-size BGRA8, NV12, or P010 and numeric PTS")}
   guard let (prev,prevPTS)=previous else {
    if preroll { needsPrerollRebase=true }
    else { _=try stream.push(pixels,timesteps:[]);previousSignature=Self.signature(pixels) }
    previous=(pixels,pts);return []
   }
   guard CVPixelBufferGetPixelFormatType(prev)==CVPixelBufferGetPixelFormatType(pixels) else {throw BackendError.invalid("Reset stream before changing input format")}
-  let schedule=try timeline.between(prevPTS,pts)
+  let span=CMTimeGetSeconds(CMTimeSubtract(pts,prevPTS))
+  let schedule:[OutputTime]
+  if fixedFactor>=2 {
+   guard span.isFinite,span>0,span<=1.5 else {throw BackendError.invalid("PTS gap out of range; reset stream")}
+   // Cap local multiplier by targetFPS so short non-decimated spans (e.g. 0.04s in 25->15fps
+   // mpdecimate streams targeting 60fps) step down to 2x (50fps) instead of spiking to 4x (100fps).
+   let capMult=max(1,Int((span*targetFPS).rounded()))
+   let mult=min(Int(fixedFactor),capMult)
+   let step=span/Double(mult)
+   schedule=(0..<mult).map { idx in
+    let outPTS=CMTimeAdd(prevPTS,CMTime(seconds:step*Double(idx),preferredTimescale:1_000_000_000))
+    return OutputTime(pts:outPTS,fraction:Float(idx)/Float(mult))
+   }
+  } else {
+   schedule=try timeline.between(prevPTS,pts)
+  }
   // Exact backsteps decode the full GOP. Advance the same output clock, but
   // don't run inference on intervals guaranteed to be discarded by mpv.
   if preroll && !fallback && preparation == nil {
@@ -112,15 +131,23 @@ public final class FrameProcessor {
    return [VideoFrame(pixels:prev,pts:prevPTS,synthesized:false)]
   }
   let signature=Self.signature(pixels)
-  let difference=Self.meanDifference(previousSignature,signature,planar:CVPixelBufferIsPlanar(pixels))
-  let cut=difference>sceneThreshold || schedule.count>4, duplicate=difference<0.0005
+  let analysis=Self.analyzeInterior(previousSignature,signature)
+  // Match Apple FI's 6x4 interior block-grid analysis: ignore outer watermark/ticker margins,
+  // avoid 3x chroma dilution on slow motion, and allow VFR/mpdecimate 4x intervals up to 0.35s
+  // (up to 16 ticks) without falsely triggering scene-cut static holds.
+  let cut=(analysis.mean>42.0 && analysis.normMean>28.0) || span>0.35 || (fixedFactor==0 && schedule.count>16)
+  let strictDup=(analysis.trimmedMean<0.45) && (analysis.maxBlockMad<2.2) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<5)
+  let grainyStatic=(analysis.trimmedMean<0.95) && (analysis.maxBlockShift<0.75) && (analysis.movingBlocks<=1) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<4)
+  let duplicate=strictDup || grainyStatic
   if cut {sceneCuts+=1};if duplicate {duplicates+=1}
   let times=schedule.filter{$0.fraction>0.000001}.map(\.fraction)
   let start=ProcessInfo.processInfo.systemUptime
   var outputs:[CVPixelBuffer]=[]
+  let pxFmt=CVPixelBufferGetPixelFormatType(pixels)
+  let useYUVOut=nativeNV12Output && (pxFmt==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || pxFmt==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
   if cut || duplicate {
    stream.reset();_=try stream.push(pixels,timesteps:[])
-  } else { outputs=try stream.push(pixels,timesteps:times,outputNV12:nativeNV12Output && CVPixelBufferGetPixelFormatType(pixels)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) }
+  } else { outputs=try stream.push(pixels,timesteps:times,outputNV12:useYUVOut) }
   let ms=(ProcessInfo.processInfo.systemUptime-start)*1000
   if !times.isEmpty && !cut && !duplicate {
    lastTiming=stream.lastTiming
@@ -147,54 +174,83 @@ public final class FrameProcessor {
   guard let (prev,pts)=previous else{return []}
   defer {preparation?.cancel();preparation=nil;previous=nil;previousSignature=nil;needsPrerollRebase=false;stream.reset(releasingUnusedResources:true)}
   guard CMTimeCompare(end,pts)>0 else{return []}
-  if fallback {return [VideoFrame(pixels:prev,pts:pts,synthesized:false)]}
+  if fallback || fixedFactor>=2 {return [VideoFrame(pixels:prev,pts:pts,synthesized:false)]}
   return try timeline.between(pts,end).map{VideoFrame(pixels:prev,pts:$0.pts,synthesized:false)}
  }
- // Cache one sparse signature per source frame. Adjacent pairs reuse the previous
- // signature rather than locking and reading the same GPU-backed surface twice.
+ // Cache one 6x4 interior block-grid luma signature (24 blocks x 16 samples = 384 bytes)
+ // per source frame, excluding outer ~12.5% horizontal / ~14% vertical watermark margins.
  static func signature(_ pixels:CVPixelBuffer)->[UInt8]? {
   guard CVPixelBufferLockBaseAddress(pixels,.readOnly)==kCVReturnSuccess else{return nil}
   defer{CVPixelBufferUnlockBaseAddress(pixels,.readOnly)}
   let planar=CVPixelBufferIsPlanar(pixels)
-  guard let base=(planar ? CVPixelBufferGetBaseAddressOfPlane(pixels,0) : CVPixelBufferGetBaseAddress(pixels))?.assumingMemoryBound(to:UInt8.self) else{return nil}
-  let uv=planar ? CVPixelBufferGetBaseAddressOfPlane(pixels,1)?.assumingMemoryBound(to:UInt8.self) : nil
-  if planar && uv == nil {return nil}
+  let isP010=CVPixelBufferGetPixelFormatType(pixels)==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+  guard let rawBase=(planar ? CVPixelBufferGetBaseAddressOfPlane(pixels,0) : CVPixelBufferGetBaseAddress(pixels)) else{return nil}
+  let base=rawBase.assumingMemoryBound(to:UInt8.self)
   let w=CVPixelBufferGetWidth(pixels),h=CVPixelBufferGetHeight(pixels)
   let strideY=planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels,0) : CVPixelBufferGetBytesPerRow(pixels)
-  let strideUV=planar ? CVPixelBufferGetBytesPerRowOfPlane(pixels,1) : 0
-  let stepX=max(1,w/32),stepY=max(1,h/18)
-  let columns=(w+stepX-1)/stepX,rows=(h+stepY-1)/stepY
-  return Array(unsafeUninitializedCapacity:columns*rows*3) { result,count in
+  var x0=w/8, x1=w-x0
+  var y0=h/7, y1=h-y0
+  if x1-x0<24 || y1-y0<16 { x0=0; x1=w; y0=0; y1=h }
+  let cols=6, rows=4
+  let cellW=max(4,(x1-x0)/cols), cellH=max(4,(y1-y0)/rows)
+  return Array(unsafeUninitializedCapacity:cols*rows*16) { result,count in
    var index=0
-   for y in stride(from:0,to:h,by:stepY) {
-    let row=base+y*strideY
-    let uvRow=uv.map{$0+(y/2)*strideUV}
-    for x in stride(from:0,to:w,by:stepX) {
-     if let uvRow {
-      result[index]=row[x]
-      result[index+1]=uvRow[(x/2)*2]
-      result[index+2]=uvRow[(x/2)*2+1]
-     } else {
-      result[index]=row[x*4]
-      result[index+1]=row[x*4+1]
-      result[index+2]=row[x*4+2]
+   for gy in 0..<rows {
+    let by0=y0+gy*cellH
+    for gx in 0..<cols {
+     let bx0=x0+gx*cellW
+     for sy in 0..<4 {
+      let y=min(h-1, by0+(sy*cellH)/4)
+      let row=base+y*strideY
+      for sx in 0..<4 {
+       let x=min(w-1, bx0+(sx*cellW)/4)
+       if isP010 {
+        let v=row.withMemoryRebound(to:UInt16.self,capacity:w) { $0[x] }
+        result[index]=UInt8(truncatingIfNeeded:v>>8)
+       } else if planar {
+        result[index]=row[x]
+       } else {
+        let o=x*4
+        let yVal=(77*Int(row[o+2])+150*Int(row[o+1])+29*Int(row[o]))>>8
+        result[index]=UInt8(clamping:yVal)
+       }
+       index+=1
+      }
      }
-     index+=3
     }
    }
    count=index
   }
  }
- static func meanDifference(_ a:[UInt8]?,_ b:[UInt8]?,planar:Bool)->Double {
-  guard let a,let b,!a.isEmpty,a.count==b.count else{return 1}
-  guard a.count%3==0 else{return 1}
-  // Sum exactly in integer space; normalize once per channel group. Preserve
-  // the old NV12 (Y/219, U,V/224) and BGRA (B,G,R/255) weighting.
-  var first=0,other=0
-  for i in stride(from:0,to:a.count,by:3) {
-   first+=abs(Int(a[i])-Int(b[i]))
-   other+=abs(Int(a[i+1])-Int(b[i+1]))+abs(Int(a[i+2])-Int(b[i+2]))
+ static func analyzeInterior(_ a:[UInt8]?,_ b:[UInt8]?)->(mean:Double, normMean:Double, trimmedMean:Double, maxBlockMad:Double, maxBlockShift:Double, movingBlocks:Int, strongBlocks:Int, subtlePanBlocks:Int) {
+  guard let a,let b,a.count==384,b.count==384 else{return (255.0, 255.0, 255.0, 255.0, 255.0, 24, 24, 24)}
+  var sumDiff=0
+  for i in 0..<384 { sumDiff+=Int(a[i])-Int(b[i]) }
+  let delta=Double(sumDiff)/384.0
+  var totalMad=0.0, totalNorm=0.0, max1=0.0, max2=0.0, maxShift=0.0
+  var movingBlocks=0, strongBlocks=0, subtlePanBlocks=0
+  for blk in 0..<24 {
+   let base=blk*16
+   var sumAbs=0, sumSigned=0, sigPx=0
+   var nsum=0.0
+   for i in 0..<16 {
+    let d=Int(a[base+i])-Int(b[base+i])
+    let ad=abs(d)
+    sumAbs+=ad
+    sumSigned+=d
+    if ad>=4 { sigPx+=1 }
+    nsum+=abs(Double(d)-delta)
+   }
+   let mad=Double(sumAbs)/16.0
+   let bshift=abs(Double(sumSigned))/16.0
+   totalMad+=mad
+   totalNorm+=nsum/16.0
+   if mad>=max1 { max2=max1; max1=mad } else if mad>max2 { max2=mad }
+   if bshift>maxShift { maxShift=bshift }
+   if mad>=1.5 || bshift>=0.85 || sigPx>=3 { movingBlocks+=1 }
+   if mad>=3.2 || sigPx>=5 { strongBlocks+=1 }
+   if bshift>=0.45 { subtlePanBlocks+=1 }
   }
-  return (Double(first)/(planar ? 219 : 255)+Double(other)/(planar ? 224 : 255))/Double(a.count)
+  return (totalMad/24.0, totalNorm/24.0, (totalMad-max1-max2)/22.0, max1, maxShift, movingBlocks, strongBlocks, subtlePanBlocks)
  }
 }

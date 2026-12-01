@@ -51,6 +51,21 @@ static int verify_p010_reference_math(void) {
         double expectedChroma=full?(128.0+(chroma10-512.0)*(224.0/1023.0)):(chroma10/4.0);
         if(fabs(out_uv*255.0 - expectedChroma) > 0.05) failures++;
     }
+    // Verify exact BT.601 -> BT.709 YCbCr matrix math on pure Red (1,0,0), Green (0,1,0), and Gray (0.5,0.5,0.5).
+    struct { double r, g, b; } samples[3] = {{1,0,0}, {0,1,0}, {0.5,0.5,0.5}};
+    for (int i = 0; i < 3; i++) {
+        double r = samples[i].r, g = samples[i].g, b = samples[i].b;
+        double y601 = 0.299 * r + 0.587 * g + 0.114 * b;
+        double cb601 = (b - y601) / 1.772;
+        double cr601 = (r - y601) / 1.402;
+        double y709 = y601 - 0.11818787 * cb601 - 0.21268507 * cr601;
+        double cb709 = 1.01863972 * cb601 + 0.11461795 * cr601;
+        double cr709 = 0.07504945 * cb601 + 1.02532707 * cr601;
+        double expY = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        double expCb = (b - expY) / 1.8556;
+        double expCr = (r - expY) / 1.5748;
+        if (fabs(y709 - expY) > 1e-6 || fabs(cb709 - expCb) > 1e-6 || fabs(cr709 - expCr) > 1e-6) failures++;
+    }
     return failures;
 }
 
@@ -79,12 +94,55 @@ static int test_nv12_8bit(void *engine) {
             CVPixelBufferUnlockBaseAddress(output,kCVPixelBufferLock_ReadOnly);
             CFTypeRef inputTag=CVBufferCopyAttachment(source,kCVImageBufferChromaLocationTopFieldKey,NULL);
             CFTypeRef outputTag=CVBufferCopyAttachment(output,kCVImageBufferChromaLocationTopFieldKey,NULL);
+            CFTypeRef outputBottomTag=CVBufferCopyAttachment(output,kCVImageBufferChromaLocationBottomFieldKey,NULL);
             if(!inputTag || !CFEqual(inputTag,left?kCVImageBufferChromaLocation_Left:kCVImageBufferChromaLocation_Center) ||
-               !outputTag || !CFEqual(outputTag,kCVImageBufferChromaLocation_Center))failures++;
-            if(inputTag)CFRelease(inputTag);if(outputTag)CFRelease(outputTag);
+               !outputTag || !CFEqual(outputTag,kCVImageBufferChromaLocation_Center) ||
+               !outputBottomTag || !CFEqual(outputBottomTag,kCVImageBufferChromaLocation_Center))failures++;
+            if(inputTag)CFRelease(inputTag);if(outputTag)CFRelease(outputTag);if(outputBottomTag)CFRelease(outputBottomTag);
         }
         CVPixelBufferRelease(source);CVPixelBufferRelease(output);
     }
+    // Verify Display P3 primaries and sRGB transfer attachments are preserved across GPU normalization.
+    CVPixelBufferRef p3Source=make_buffer(4,2,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,YES);
+    CVPixelBufferRef p3Output=make_buffer(4,2,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,YES);
+    if(p3Source && p3Output) {
+        CVBufferSetAttachment(p3Source,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_P3_D65,kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(p3Source,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_sRGB,kCVAttachmentMode_ShouldPropagate);
+        if(!iive_nv12_normalize(engine,p3Source,p3Output,false,true)) failures++;
+        else {
+            CFTypeRef prim=CVBufferCopyAttachment(p3Output,kCVImageBufferColorPrimariesKey,NULL);
+            CFTypeRef trc=CVBufferCopyAttachment(p3Output,kCVImageBufferTransferFunctionKey,NULL);
+            if(!prim || !CFEqual(prim,kCVImageBufferColorPrimaries_P3_D65) ||
+               !trc || !CFEqual(trc,kCVImageBufferTransferFunction_sRGB)) failures++;
+            if(prim)CFRelease(prim);if(trc)CFRelease(trc);
+        }
+    } else failures++;
+    if(p3Source)CVPixelBufferRelease(p3Source);
+    if(p3Output)CVPixelBufferRelease(p3Output);
+    // Verify BT.601 -> BT.709 GPU conversion on pure Red (R=1,G=0,B=0) limited-range 8-bit NV12:
+    // BT.601 limited: Y=81, Cb=90, Cr=240 -> BT.709 limited: Y=63, Cb=102, Cr=240.
+    CVPixelBufferRef bt601Src=make_buffer(4,2,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,YES);
+    CVPixelBufferRef bt709Dst=make_buffer(4,2,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,YES);
+    if(bt601Src && bt709Dst) {
+        CVPixelBufferLockBaseAddress(bt601Src,0);
+        uint8_t *sy=CVPixelBufferGetBaseAddressOfPlane(bt601Src,0), *suv=CVPixelBufferGetBaseAddressOfPlane(bt601Src,1);
+        size_t sStride=CVPixelBufferGetBytesPerRowOfPlane(bt601Src,0);
+        for(int r=0;r<2;r++)for(int c=0;c<4;c++) sy[r*sStride+c]=81;
+        suv[0]=90; suv[1]=240; suv[2]=90; suv[3]=240;
+        CVPixelBufferUnlockBaseAddress(bt601Src,0);
+        if(!iive_nv12_normalize_matrix(engine,bt601Src,bt709Dst,false,true,true)) failures++;
+        else {
+            CVPixelBufferLockBaseAddress(bt709Dst,kCVPixelBufferLock_ReadOnly);
+            uint8_t *dy=CVPixelBufferGetBaseAddressOfPlane(bt709Dst,0), *duv=CVPixelBufferGetBaseAddressOfPlane(bt709Dst,1);
+            if(abs((int)dy[0]-63)>1 || abs((int)duv[0]-102)>1 || abs((int)duv[1]-240)>1) failures++;
+            CVPixelBufferUnlockBaseAddress(bt709Dst,kCVPixelBufferLock_ReadOnly);
+            CFTypeRef mat=CVBufferCopyAttachment(bt709Dst,kCVImageBufferYCbCrMatrixKey,NULL);
+            if(!mat || !CFEqual(mat,kCVImageBufferYCbCrMatrix_ITU_R_709_2)) failures++;
+            if(mat)CFRelease(mat);
+        }
+    } else failures++;
+    if(bt601Src)CVPixelBufferRelease(bt601Src);
+    if(bt709Dst)CVPixelBufferRelease(bt709Dst);
     return failures;
 }
 
@@ -192,6 +250,69 @@ static void measure_p010_latency(void *engine, size_t w, size_t h, const char *l
     CVPixelBufferRelease(dest);
 }
 
+
+// Independent RGB round-trip reference, including colored horizontal/vertical edges.
+static double bounded(double v,double lo,double hi){return fmin(hi,fmax(lo,v));}
+static double edgeChroma(int x,int y,int channel,bool full,bool ten) {
+    int maxCode=ten?1023:255,mid=ten?512:128;
+    int offset=((x+y+channel)%2 ? 1:-1)*(ten?180:45);
+    return (mid+offset-mid)/(double)(full?maxCode:(ten?896:224));
+}
+static double edgeSample(double x,double y,int channel,bool full,bool ten) {
+    x=bounded(x,0,3);y=bounded(y,0,1);
+    int a=(int)floor(x),b=(int)floor(y),c=MIN(3,a+1),d=MIN(1,b+1);
+    double fx=x-a,fy=y-b;
+    return (1-fy)*((1-fx)*edgeChroma(a,b,channel,full,ten)+fx*edgeChroma(c,b,channel,full,ten))+
+           fy*((1-fx)*edgeChroma(a,d,channel,full,ten)+fx*edgeChroma(c,d,channel,full,ten));
+}
+static void reference709(double y,double cb,double cr,double *oy,double *ocb,double *ocr) {
+    double r=y+1.402*cr,b=y+1.772*cb,g=(y-0.299*r-0.114*b)/0.587;
+    *oy=0.2126*r+0.7152*g+0.0722*b;
+    *ocb=(b-*oy)/1.8556;*ocr=(r-*oy)/1.5748;
+}
+static int test_bt601_edges(void *engine) {
+    int failures=0;
+    for(int ten=0;ten<2;ten++)for(int full=0;full<2;full++)for(int left=0;left<2;left++) {
+        OSType format=ten?(full?kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange):
+                         (full?kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        CVPixelBufferRef src=make_buffer(8,4,format,YES),dst=make_buffer(8,4,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,YES);
+        if(!src||!dst){if(src)CFRelease(src);if(dst)CFRelease(dst);failures++;continue;}
+        CVPixelBufferLockBaseAddress(src,0);
+        for(int y=0;y<4;y++)for(int x=0;x<8;x++) {
+            uint8_t *row=CVPixelBufferGetBaseAddressOfPlane(src,0)+y*CVPixelBufferGetBytesPerRowOfPlane(src,0);
+            int value=(ten?300:75)+x*(ten?24:6)+y*(ten?16:4);
+            if(ten)((uint16_t*)row)[x]=value<<6;else row[x]=value;
+        }
+        for(int y=0;y<2;y++)for(int x=0;x<4;x++)for(int c=0;c<2;c++) {
+            uint8_t *row=CVPixelBufferGetBaseAddressOfPlane(src,1)+y*CVPixelBufferGetBytesPerRowOfPlane(src,1);
+            int value=(ten?512:128)+((x+y+c)%2?1:-1)*(ten?180:45);
+            if(ten)((uint16_t*)row)[x*2+c]=value<<6;else row[x*2+c]=value;
+        }
+        CVPixelBufferUnlockBaseAddress(src,0);
+        if(!iive_nv12_normalize_matrix(engine,src,dst,full,left,true)){failures++;CFRelease(src);CFRelease(dst);continue;}
+        CVPixelBufferLockBaseAddress(dst,kCVPixelBufferLock_ReadOnly);
+        for(int y=0;y<4;y++)for(int x=0;x<8;x++) {
+            double raw=(ten?300:75)+x*(ten?24:6)+y*(ten?16:4);
+            double yn=full?raw/(ten?1023:255):(raw-(ten?64:16))/(ten?876:219);
+            double u=edgeSample((x+.5)/2-.5+(left?.25:0),(y+.5)/2-.5,0,full,ten);
+            double v=edgeSample((x+.5)/2-.5+(left?.25:0),(y+.5)/2-.5,1,full,ten),oy,ou,ov;
+            reference709(yn,u,v,&oy,&ou,&ov);
+            uint8_t *row=CVPixelBufferGetBaseAddressOfPlane(dst,0)+y*CVPixelBufferGetBytesPerRowOfPlane(dst,0);
+            if(fabs(row[x]-(16+219*bounded(oy,0,1)))>1.1)failures++;
+        }
+        for(int y=0;y<2;y++)for(int x=0;x<4;x++) {
+            double u=edgeSample(x+(left?.25:0),y,0,full,ten),v=edgeSample(x+(left?.25:0),y,1,full,ten),oy,ou,ov;
+            reference709(.5,u,v,&oy,&ou,&ov);
+            uint8_t *row=CVPixelBufferGetBaseAddressOfPlane(dst,1)+y*CVPixelBufferGetBytesPerRowOfPlane(dst,1);
+            if(fabs(row[x*2]-(128+224*bounded(ou,-.5,.5)))>1.1 || fabs(row[x*2+1]-(128+224*bounded(ov,-.5,.5)))>1.1)failures++;
+        }
+        CVPixelBufferUnlockBaseAddress(dst,kCVPixelBufferLock_ReadOnly);
+        CFRelease(src);CFRelease(dst);
+    }
+    printf("BT.601 colored edges NV12/P010 × limited/full × center/left: %s (%d failures)\n",failures?"FAIL":"PASS",failures);
+    return failures;
+}
+
 int main(void) { @autoreleasepool {
     int mathFailures=verify_p010_reference_math();
     printf("P010 10-bit reference quantization/chroma math: %s (%d failures)\n",mathFailures?"FAIL":"PASS",mathFailures);
@@ -203,7 +324,7 @@ int main(void) { @autoreleasepool {
     }
     int failures8=test_nv12_8bit(engine);
     int failures10=test_p010_10bit(engine);
-    int failures=mathFailures+failures8+failures10;
+    int failures=mathFailures+failures8+failures10+test_bt601_edges(engine);
     printf("NV12 8-bit limited/full × centered/left: %s (%d failures)\n",failures8?"FAIL":"PASS",failures8);
     printf("P010 10-bit limited/full × centered/left: %s (%d failures)\n",failures10?"FAIL":"PASS",failures10);
     if(!failures) {

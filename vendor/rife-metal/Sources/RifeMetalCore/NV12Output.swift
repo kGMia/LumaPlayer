@@ -6,34 +6,46 @@ public final class NV12Output {
     private let pixels: CVPixelBuffer
     private let wrappers: [CVMetalTexture]
     private let planes: [MTLTexture]
-    public static func makePool(width:Int,height:Int)throws->CVPixelBufferPool {
+    public let is10Bit: Bool
+    public static func makePool(width:Int,height:Int,is10Bit:Bool=false)throws->CVPixelBufferPool {
         guard width>0,height>0,width%2==0,height%2==0 else {throw IFNetError.dimensionsMismatch}
         var pool:CVPixelBufferPool?
+        let pxType = is10Bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let attrs:[CFString:Any]=[kCVPixelBufferWidthKey:width,kCVPixelBufferHeightKey:height,
-            kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey:pxType,
             kCVPixelBufferIOSurfacePropertiesKey:[:],kCVPixelBufferMetalCompatibilityKey:true]
         guard CVPixelBufferPoolCreate(nil,nil,attrs as CFDictionary,&pool)==kCVReturnSuccess,let pool else {throw IFNetError.textureAllocationFailed}
         return pool
     }
-    public static func allocate(_ pool:CVPixelBufferPool)throws->CVPixelBuffer {
+    public static func allocate(_ pool:CVPixelBufferPool,is10Bit:Bool=false)throws->CVPixelBuffer {
         var pixels:CVPixelBuffer?
         let limits=[kCVPixelBufferPoolAllocationThresholdKey:12] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limits,&pixels)==kCVReturnSuccess,let pixels else {throw IFNetError.textureAllocationFailed}
-        CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,.shouldPropagate)
-        CVBufferSetAttachment(pixels,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,.shouldPropagate)
-        CVBufferSetAttachment(pixels,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,.shouldPropagate)
-        CVBufferSetAttachment(pixels,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
+        if is10Bit {
+            CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
+            CVBufferSetAttachment(pixels,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
+            CVBufferSetAttachment(pixels,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,.shouldPropagate)
+        } else {
+            CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,.shouldPropagate)
+            CVBufferSetAttachment(pixels,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,.shouldPropagate)
+            CVBufferSetAttachment(pixels,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,.shouldPropagate)
+            CVBufferSetAttachment(pixels,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
+        }
         return pixels
     }
     public init(_ pixels:CVPixelBuffer,cache:CVMetalTextureCache)throws {
-        guard CVPixelBufferGetPixelFormatType(pixels)==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        let fmt = CVPixelBufferGetPixelFormatType(pixels)
+        let b10 = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        guard (fmt==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || b10),
               CVPixelBufferGetWidth(pixels)%2==0,CVPixelBufferGetHeight(pixels)%2==0 else {throw IFNetError.dimensionsMismatch}
         self.pixels=pixels
+        self.is10Bit=b10
         var refs:[CVMetalTexture]=[],textures:[MTLTexture]=[]
         for i in 0..<2 {
             var ref:CVMetalTexture?
             let attrs=[kCVMetalTextureUsage:MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
-            let code=CVMetalTextureCacheCreateTextureFromImage(nil,cache,pixels,attrs,i==0 ? .r8Unorm:.rg8Unorm,
+            let pxFmt:MTLPixelFormat = b10 ? (i==0 ? .r16Unorm : .rg16Unorm) : (i==0 ? .r8Unorm : .rg8Unorm)
+            let code=CVMetalTextureCacheCreateTextureFromImage(nil,cache,pixels,attrs,pxFmt,
                 CVPixelBufferGetWidthOfPlane(pixels,i),CVPixelBufferGetHeightOfPlane(pixels,i),i,&ref)
             guard code==kCVReturnSuccess,let ref,let tex=CVMetalTextureGetTexture(ref) else {throw IFNetError.textureAllocationFailed}
             refs.append(ref);textures.append(tex)

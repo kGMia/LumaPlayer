@@ -26,7 +26,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)updateSplit:(double)ratio expectedPath:(NSString *)path NS_SWIFT_NAME(updateSplit(_:expectedPath:));
 - (void)saveFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveSourceFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
+- (void)saveHDRFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(nullable NSString *)shader;
+- (void)applyAudioFilters:(NSArray<NSString *> *)filters;
+- (void)setNativeSpatialAudioMode:(NSString *)mode;
+- (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality;
+- (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality is10Bit:(BOOL)is10Bit;
 - (void)setRIFEPerformanceState:(NSDictionary<NSString *, NSString *> *)state;
 // Display-only sampling. Playback safety and diagnostic recording stay at 4 Hz.
 - (void)setDetailedTelemetryEnabled:(BOOL)enabled;
@@ -38,6 +43,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Callback runs on the client queue, never a real-time audio callback.
 - (void)setCaptionAudioEnabled:(BOOL)enabled handler:(nullable void (^)(NSDictionary *packet))handler;
 - (void)loadSubtitle:(NSString *)path secondary:(BOOL)secondary;
+// Numeric native-backend milestones; no media paths or credentials.
+- (void)setNativePlaybackMetrics:(nullable NSDictionary *)metrics;
 - (nullable NSString *)activeMetricsPath;
 - (void)startMetricsRecordingToPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion NS_SWIFT_NAME(startMetricsRecording(to:completion:));
 - (void)stopMetricsRecordingWithCompletion:(void (^)(NSInteger samples, NSString * _Nullable path))completion NS_SWIFT_NAME(stopMetricsRecording(completion:));

@@ -12,6 +12,8 @@
 struct iive_latency_window {
     double samples[IIVE_LATENCY_CAPACITY];
     unsigned count, next;
+    bool cached;
+    double cached_p50, cached_p95;
 };
 
 static inline void iive_latency_reset(struct iive_latency_window *window)
@@ -22,6 +24,7 @@ static inline void iive_latency_reset(struct iive_latency_window *window)
 static inline void iive_latency_add(struct iive_latency_window *window, double ms)
 {
     if (!isfinite(ms) || ms < 0) return;
+    window->cached = false;
     window->samples[window->next] = ms;
     window->next = (window->next + 1) % IIVE_LATENCY_CAPACITY;
     if (window->count < IIVE_LATENCY_CAPACITY) window->count++;
@@ -33,16 +36,25 @@ static inline int iive_latency_compare(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
-// Nearest-rank percentiles. Caller controls snapshot frequency.
-static inline bool iive_latency_read(const struct iive_latency_window *window,
+// Nearest-rank percentiles. Scheduling and telemetry often read the same window;
+// sort only after a valid sample changes it. Reads also require the owner's lock.
+static inline bool iive_latency_read(struct iive_latency_window *window,
                                      double *p50, double *p95)
 {
     if (!window->count) return false;
+    if (window->cached) {
+        *p50 = window->cached_p50;
+        *p95 = window->cached_p95;
+        return true;
+    }
     double sorted[IIVE_LATENCY_CAPACITY];
     memcpy(sorted, window->samples, window->count * sizeof(double));
     qsort(sorted, window->count, sizeof(double), iive_latency_compare);
     *p50 = sorted[(window->count * 50 + 99) / 100 - 1];
     *p95 = sorted[(window->count * 95 + 99) / 100 - 1];
+    window->cached_p50 = *p50;
+    window->cached_p95 = *p95;
+    window->cached = true;
     return true;
 }
 

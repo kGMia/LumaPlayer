@@ -63,6 +63,14 @@ import Observation
         return nil
     }
 
+    /// Smooth playhead updates from native AVKit playback without waiting for the 4 Hz mpv poll.
+    func setDirectPosition(_ nextPosition: Double, path: String) {
+        guard nextPosition.isFinite, nextPosition >= 0, path == mediaPath || mediaPath.isEmpty, pendingSeek == nil else { return }
+        if mediaPath.isEmpty { mediaPath = path }
+        let clamped = duration > 0 ? min(duration, nextPosition) : nextPosition
+        if abs(position - clamped) > 0.001 { position = clamped }
+    }
+
     func cancelSeek() { if pendingSeek != nil { pendingSeek = nil } }
     func reset() {
         cancelSeek(); mediaPath = ""
@@ -91,5 +99,54 @@ struct MediaTitleNotice {
         if expires == nil { expires = now + 2.3 }
         if hovering { expires = max(expires!, now + 0.5) }
         return now < expires! ? title : ""
+    }
+}
+
+/// Serial transport policy shared by AVKit and its no-GUI regression tests.
+/// Tokens survive reset so completions from a previous file cannot match a new seek.
+struct SystemHDRSeekState {
+    struct Request: Equatable {
+        let token: UInt64
+        let target: Double
+        let precise: Bool
+        let issuedAt: Double
+    }
+    private(set) var active: Request?
+    private var pending: Double?
+    private var serial: UInt64 = 0
+    private(set) var ended = false
+    private(set) var completedMilliseconds: Double?
+    private(set) var lastFinished: Bool?
+    var target: Double? { pending ?? active?.target }
+
+    mutating func reset() {
+        serial &+= 1; active = nil; pending = nil; ended = false
+        completedMilliseconds = nil; lastFinished = nil
+    }
+    mutating func request(_ target: Double, precise: Bool, now: Double) -> Request? {
+        guard target.isFinite, target >= 0, now.isFinite else { return nil }
+        ended = false
+        if !precise, active?.precise == false { pending = target; return nil }
+        pending = nil
+        serial &+= 1
+        let next = Request(token: serial, target: target, precise: precise, issuedAt: now)
+        active = next
+        return next
+    }
+    func accepts(_ request: Request) -> Bool { active?.token == request.token }
+    mutating func complete(_ request: Request, finished: Bool, now: Double) -> Request? {
+        guard accepts(request) else { return nil }
+        active = nil
+        lastFinished = finished
+        completedMilliseconds = finished && now.isFinite && now >= request.issuedAt
+            ? (now - request.issuedAt) * 1000 : nil
+        guard let next = pending else { return nil }
+        pending = nil
+        return self.request(next, precise: false, now: now)
+    }
+    mutating func acceptEnd() -> Bool {
+        guard active == nil, !ended else { return false }
+        ended = true
+        return true
     }
 }

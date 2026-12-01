@@ -28,6 +28,7 @@ void *iive_stream_create_with_error(int32_t width,int32_t height,int32_t fps,int
 // Nonzero means cancel (code 102). Never forcibly interrupts a compile/GPU call.
 typedef int32_t (*iive_stream_cancel_probe)(void *context);
 void *iive_stream_create_cancellable(int32_t width,int32_t height,int32_t fps,int32_t tier,int32_t fallback,iive_stream_cancel_probe canceled,void *context,int32_t *error);
+void *iive_stream_create_cancellable_ex(int32_t width,int32_t height,int32_t fps,int32_t factor,int32_t tier,int32_t fallback,iive_stream_cancel_probe canceled,void *context,int32_t *error);
 int32_t iive_stream_last_error(void *handle);
 // Immutable initial preparation snapshot, serial caller; never waits for GPU.
 // Writes five milliseconds values: weights/context/pool/graph build+compile/

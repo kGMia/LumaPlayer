@@ -27,7 +27,34 @@ NS_ASSUME_NONNULL_BEGIN
 - (double)presentationLuminance;
 - (void)prepareForWindowTransition:(void (^)(void))completion;
 - (void)finishWindowTransition;
+- (BOOL)supportsExtendedDynamicRangeSurface;
+- (void)setExtendedDynamicRangeEnabled:(BOOL)enabled;
+- (void)setEDRHeadroom:(double)headroom targetPeakNits:(double)peakNits;
 - (void)setICCProfileData:(NSData * _Nullable)data completion:(void (^ _Nonnull)(BOOL accepted))completion;
+- (void)requestImmediateRedraw;
+@end
+
+@interface IIVESystemPiPController : NSObject
+@property (nonatomic, copy, nullable) void (^onPlay)(void);
+@property (nonatomic, copy, nullable) void (^onPause)(void);
+@property (nonatomic, copy, nullable) void (^onStop)(void);
+@property (nonatomic, copy, nullable) void (^onSkipInterval)(NSTimeInterval interval);
+@property (nonatomic, copy, nullable) void (^onWillClose)(void);
+@property (nonatomic, copy, nullable) void (^onDidClose)(void);
++ (BOOL)isSupported;
+- (BOOL)presentViewController:(NSViewController *)viewController
+                  aspectRatio:(NSSize)aspectRatio
+                      playing:(BOOL)playing
+                        title:(NSString * _Nullable)title
+            replacementWindow:(NSWindow * _Nullable)replacementWindow
+              replacementRect:(NSRect)replacementRect;
+- (void)setAspectRatio:(NSSize)aspectRatio;
+- (void)setReplacementWindow:(NSWindow * _Nullable)window rect:(NSRect)rect;
+- (void)updatePlaybackStatePlaying:(BOOL)playing
+                              rate:(double)rate
+                       elapsedTime:(NSTimeInterval)elapsedTime
+                          duration:(NSTimeInterval)duration;
+- (void)dismiss:(NSViewController *)viewController;
 @end
 
 NS_ASSUME_NONNULL_END

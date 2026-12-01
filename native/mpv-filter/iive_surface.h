@@ -17,8 +17,12 @@ struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *att
 CVPixelBufferRef iive_surface_acquire(const struct mp_image *image);
 // Retains a left-sited 420v VT frame for FSRCNNX's fused chroma output kernel.
 CVPixelBufferRef iive_surface_acquire_fsr_left(const struct mp_image *image);
-// Retains a 10-bit limited-range BT.709/BT.1886 x420 VT frame (centered or left chroma) for FSRCNNX direct 10-bit Metal input.
+// Retains an 8-bit limited-range BT.709-matrix SDR 420v VT frame (centered or left chroma) for FSRCNNX Metal.
+CVPixelBufferRef iive_surface_acquire_fsr_nv12(const struct mp_image *image, bool *out_left);
+// Retains a 10-bit limited-range BT.709-matrix SDR x420 VT frame (centered or left chroma) for FSRCNNX direct 10-bit Metal input.
 CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *image, bool *out_left);
+// Retains a 10-bit limited-range HDR10 (PQ/HLG) x420 VT frame for zero-copy Apple FRC 10-bit interpolation.
+CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *image);
 // Returns true if the input frame is supported by swscale or is a valid 2-plane IOSurface VT frame.
 bool iive_surface_supported_input(const struct mp_image *image);
 // Scales/converts a software or VideoToolbox hardware frame into dst via mp_sws_scale.

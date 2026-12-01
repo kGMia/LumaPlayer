@@ -21,3 +21,24 @@ kernel void rifeNV12ToRGB(texture2d<float, access::sample> yPlane [[texture(0)]]
     uint i = (gid.y * size.x + gid.x) * 3;
     out[i] = half(rgb.r); out[i+1] = half(rgb.g); out[i+2] = half(rgb.b);
 }
+
+// Fused 10-bit P010 (BT.2020 limited-range) -> packed FP16 NHWC RGB.
+// Preserves full 10-bit PQ/HLG precision through Metal R16Unorm/RG16Unorm sampling.
+kernel void rifeP010ToRGB(texture2d<float, access::sample> yPlane [[texture(0)]],
+                          texture2d<float, access::sample> uvPlane [[texture(1)]],
+                          device half *out [[buffer(0)]],
+                          constant float &inverseScale [[buffer(1)]],
+                          constant uint2 &size [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (any(gid >= size)) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    float2 pos = clamp((float2(gid) + 0.5f) * inverseScale,
+                       float2(0.5f), float2(yPlane.get_width(), yPlane.get_height()) - 0.5f);
+    float y = (yPlane.sample(s, pos).r * 65535.0f - 4096.0f) / 56064.0f;
+    float2 uv = (uvPlane.sample(s, pos * 0.5f).rg * 65535.0f - 32768.0f) / 57344.0f;
+    float3 rgb = clamp(float3(y + 1.474600f * uv.y,
+                             y - 0.164553f * uv.x - 0.571353f * uv.y,
+                             y + 1.881400f * uv.x), 0.0f, 1.0f);
+    uint i = (gid.y * size.x + gid.x) * 3;
+    out[i] = half(rgb.r); out[i+1] = half(rgb.g); out[i+2] = half(rgb.b);
+}

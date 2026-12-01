@@ -133,13 +133,13 @@ private struct FrameTextView: View {
                         .accessibilityLabel("Select text directly in the captured frame")
                 }
                 switch result.phase {
-                case .capturing: ProgressView("Capturing frame…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                case .recognizing: ProgressView("Recognizing text…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                case .capturing: ProgressView("Capturing frame…").padding().glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                case .recognizing: ProgressView("Recognizing text…").padding().glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
                 case .failed(let message):
                     ContentUnavailableView("Unable to Recognize Text", systemImage: "exclamationmark.bubble", description: Text(message)).foregroundStyle(.white)
                 case .ready:
                     if result.transcript.isEmpty {
-                        VStack { Text("No Text Found").padding(8).background(.regularMaterial, in: Capsule()); Spacer() }.padding()
+                        VStack { Text("No Text Found").padding(.horizontal, 12).padding(.vertical, 8).glassEffect(.regular, in: Capsule()); Spacer() }.padding()
                     }
                 case .cancelled: EmptyView()
                 }

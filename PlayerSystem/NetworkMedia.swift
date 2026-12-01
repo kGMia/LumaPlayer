@@ -152,10 +152,16 @@ struct NetworkMediaRequest: Sendable {
     let url: URL
     let options: [String: String]
     var contentVersion: RemoteContentVersion? = nil
-    static let directFormats = ["mp4":"mov", "m4v":"mov", "mov":"mov", "m4a":"mov", "m4b":"mov",
+    static let directFormats = ["mp4":"mov", "m4v":"mov", "mov":"mov", "m4a":"mov", "m4b":"mov", "m4r":"mov",
         "mkv":"matroska", "webm":"matroska", "mka":"matroska", "avi":"avi", "ts":"mpegts", "m2ts":"mpegts",
-        "mpg":"mpeg", "mpeg":"mpeg", "mts":"mpegts", "wmv":"asf", "wma":"asf", "flv":"flv", "3gp":"mov",
-        "aiff":"aiff", "aif":"aiff", "caf":"caf", "oga":"ogg", "ogv":"ogg", "mp3":"mp3", "flac":"flac", "wav":"wav", "aac":"aac", "ogg":"ogg", "opus":"ogg"]
+        "mpg":"mpeg", "mpeg":"mpeg", "vob":"mpeg", "m2v":"mpegvideo", "mts":"mpegts", "wmv":"asf", "wma":"asf", "asf":"asf",
+        "flv":"flv", "f4v":"flv", "3gp":"mov", "3g2":"mov", "mxf":"mxf", "rmvb":"rm", "rm":"rm",
+        "aiff":"aiff", "aif":"aiff", "caf":"caf", "oga":"ogg", "ogv":"ogg", "mp3":"mp3", "flac":"flac", "wav":"wav",
+        "aac":"aac", "ogg":"ogg", "opus":"ogg", "ape":"ape", "wv":"wv", "ac3":"ac3", "dts":"dts", "dsf":"dsf"]
+    static let streamingSchemes: Set<String> = [
+        "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "rtmpt", "rtmpte",
+        "mms", "mmsh", "mmst", "srt", "udp", "rtp", "ftp", "ftps", "icyx"
+    ]
     static func parse(_ text: String, webDAV: Bool = false) throws -> URL {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
@@ -163,12 +169,17 @@ struct NetworkMediaRequest: Sendable {
         parts.scheme = parts.scheme?.lowercased()
         if parts.scheme == "dav" { parts.scheme = "http" }
         if parts.scheme == "davs" { parts.scheme = "https" }
-        let allowed = webDAV ? ["http", "https"] : ["http", "https", "rtsp", "rtsps"]
-        guard allowed.contains(parts.scheme?.lowercased() ?? ""), !(parts.host ?? "").isEmpty,
+        let scheme = parts.scheme ?? ""
+        let schemeAllowed = webDAV ? (scheme == "http" || scheme == "https") : streamingSchemes.contains(scheme)
+        guard schemeAllowed, !(parts.host ?? "").isEmpty,
               parts.user == nil, parts.password == nil, let url = parts.url else {
-            throw NetworkMediaError.invalid("Use an HTTP(S) or RTSP URL. Enter credentials in the separate fields, not in the URL.")
+            throw NetworkMediaError.invalid("Use a valid streaming URL (HTTP/HTTPS/RTSP/RTMP/SRT/UDP/MMS/FTP). Enter credentials in the separate fields, not in the URL.")
         }
         return url
+    }
+    static func sanitizeHeaderValue(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(String.UnicodeScalarView(trimmed.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }))
     }
     static func title(_ url: URL) -> String {
         let text = url.lastPathComponent.isEmpty ? (url.host ?? "Network Media") : url.lastPathComponent
@@ -183,16 +194,43 @@ struct NetworkMediaRequest: Sendable {
         }
         return "Basic " + Data("\(username):\(password)".utf8).base64EncodedString()
     }
-    init(url: URL, username: String = "", password: String = "", directFileName: String? = nil) throws {
+    init(
+        url: URL,
+        username: String = "",
+        password: String = "",
+        directFileName: String? = nil,
+        referer: String = "",
+        userAgent: String = "",
+        extraAudioURL: URL? = nil,
+        titleOverride: String? = nil
+    ) throws {
         let url = try Self.parse(url.absoluteString)
         self.url = url
+        let scheme = url.scheme?.lowercased() ?? ""
+        let isHTTP = scheme == "http" || scheme == "https"
+        let resolvedTitle: String = {
+            if let titleOverride {
+                let cleaned = Self.sanitizeHeaderValue(titleOverride).prefix(240).description.replacingOccurrences(of: "$", with: "＄")
+                if !cleaned.isEmpty { return cleaned }
+            }
+            return Self.title(url)
+        }()
         var options = ["tls-verify":"yes", "cache":"yes", "pause":"no", "demuxer-max-bytes":"64MiB",
-                       "demuxer-max-back-bytes":"16MiB", "force-media-title":Self.title(url),
+                       "demuxer-max-back-bytes":"16MiB", "force-media-title":resolvedTitle,
                        "sub-auto":"no", "audio-file-auto":"no"]
-        if ["http", "https"].contains(url.scheme?.lowercased() ?? "") { options["network-timeout"] = String(Int(NetworkRequestPolicy.idleTimeout)) }
+        if isHTTP {
+            options["network-timeout"] = String(Int(NetworkRequestPolicy.idleTimeout))
+            let cleanReferer = Self.sanitizeHeaderValue(referer)
+            if !cleanReferer.isEmpty { options["referrer"] = cleanReferer }
+            let cleanUA = Self.sanitizeHeaderValue(userAgent)
+            if !cleanUA.isEmpty { options["user-agent"] = cleanUA }
+        }
+        if let extraAudioURL, let checkedAudio = try? Self.parse(extraAudioURL.absoluteString) {
+            options["audio-file"] = checkedAudio.absoluteString
+        }
         let authorization = try Self.authorization(username: username, password: password)
         if authorization != nil || directFileName != nil {
-            guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+            guard isHTTP,
                   let format = Self.directFormats[(directFileName.map { ($0 as NSString).pathExtension } ?? url.pathExtension).lowercased()] else {
                 throw NetworkMediaError.invalid("Authenticated playback requires a direct MP4/MKV/MOV/WebM/AVI/TS or supported audio file, not a playlist.")
             }
@@ -351,19 +389,182 @@ private final class DAVParser: NSObject, XMLParserDelegate {
     }
 }
 
+/// Resolves arbitrary public web links: direct media/playlists go straight to mpv,
+/// while HTML video web pages (YouTube, Bilibili, Vimeo, Twitch, etc.) are extracted via local yt-dlp if installed.
+enum WebStreamResolver {
+    static let playlistExtensions: Set<String> = ["m3u8", "m3u", "mpd", "pls", "xspf", "asx", "smil"]
+
+    static func isLikelyDirectStream(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return !ext.isEmpty && (NetworkMediaRequest.directFormats[ext] != nil || playlistExtensions.contains(ext))
+    }
+
+    static func findYTDLP() -> URL? {
+        let fm = FileManager.default
+        var candidates = [
+            "/opt/homebrew/bin/yt-dlp",
+            "/usr/local/bin/yt-dlp",
+            "/usr/bin/yt-dlp",
+            fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/yt-dlp").path
+        ]
+        if let envPath = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in envPath.split(separator: ":") where !dir.isEmpty {
+                candidates.append(URL(fileURLWithPath: String(dir)).appendingPathComponent("yt-dlp").path)
+            }
+        }
+        var seen = Set<String>()
+        for path in candidates where seen.insert(path).inserted {
+            if fm.isExecutableFile(atPath: path) {
+                return URL(fileURLWithPath: path)
+            }
+        }
+        return nil
+    }
+
+    static func probeIsWebPage(_ url: URL, referer: String = "", userAgent: String = "") async -> Bool {
+        let config = NetworkRequestPolicy.configuration(remaining: 4)
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 4
+        let cleanReferer = NetworkMediaRequest.sanitizeHeaderValue(referer)
+        if !cleanReferer.isEmpty { request.setValue(cleanReferer, forHTTPHeaderField: "Referer") }
+        let cleanUA = NetworkMediaRequest.sanitizeHeaderValue(userAgent)
+        if !cleanUA.isEmpty { request.setValue(cleanUA, forHTTPHeaderField: "User-Agent") }
+        do {
+            let (_, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return false }
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            return contentType.contains("text/html") || contentType.contains("application/xhtml+xml")
+        } catch {
+            return false
+        }
+    }
+
+    private struct YTDLPFormat: Decodable {
+        let url: String?
+        let vcodec: String?
+        let acodec: String?
+        let http_headers: [String: String]?
+    }
+
+    private struct YTDLPInfo: Decodable {
+        let title: String?
+        let url: String?
+        let http_headers: [String: String]?
+        let requested_formats: [YTDLPFormat]?
+        let entries: [YTDLPInfo]?
+    }
+
+    static func extractWithYTDLP(_ url: URL, referer: String = "", userAgent: String = "") async throws -> NetworkMediaRequest {
+        guard let executable = findYTDLP() else {
+            throw NetworkMediaError.invalid("This link points to a web page rather than a direct media stream. Install yt-dlp (e.g. brew install yt-dlp) to stream video web pages directly.")
+        }
+        let cleanReferer = NetworkMediaRequest.sanitizeHeaderValue(referer)
+        let cleanUA = NetworkMediaRequest.sanitizeHeaderValue(userAgent)
+        var arguments = [
+            "--no-playlist",
+            "--no-warnings",
+            "--dump-single-json",
+            "-f", "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+        ]
+        if !cleanReferer.isEmpty { arguments += ["--referer", cleanReferer] }
+        if !cleanUA.isEmpty { arguments += ["--user-agent", cleanUA] }
+        arguments += ["--", url.absoluteString]
+
+        let work = Task.detached(priority: .userInitiated) { () throws -> Data in
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = arguments
+            let stdout = Pipe()
+            let stderr = Pipe()
+            process.standardOutput = stdout
+            process.standardError = stderr
+            try process.run()
+            let deadline = Date().addingTimeInterval(25)
+            while process.isRunning {
+                if Task.isCancelled || Date() > deadline {
+                    process.terminate()
+                    throw Task.isCancelled ? CancellationError() : URLError(.timedOut)
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(50))
+                } catch {
+                    if process.isRunning { process.terminate() }
+                    throw error
+                }
+            }
+            let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+            guard process.terminationStatus == 0, !outData.isEmpty else {
+                throw NetworkMediaError.invalid("Could not extract a playable stream from this web page.")
+            }
+            return outData
+        }
+        let data = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        guard let root = try? JSONDecoder().decode(YTDLPInfo.self, from: data) else {
+            throw NetworkMediaError.invalid("Could not read stream information from this web page.")
+        }
+        let info = root.entries?.first ?? root
+        let title = info.title ?? root.title
+        let baseHeaders = info.http_headers ?? root.http_headers ?? [:]
+        let resolvedReferer = cleanReferer.isEmpty ? (baseHeaders["Referer"] ?? baseHeaders["referer"] ?? "") : cleanReferer
+        let resolvedUA = cleanUA.isEmpty ? (baseHeaders["User-Agent"] ?? baseHeaders["user-agent"] ?? "") : cleanUA
+
+        if let formats = info.requested_formats, !formats.isEmpty {
+            let videoFormat = formats.first(where: { ($0.vcodec ?? "none") != "none" && $0.url != nil }) ?? formats.first
+            let audioFormat = formats.first(where: { $0.url != videoFormat?.url && ($0.acodec ?? "none") != "none" && $0.url != nil })
+            if let videoRaw = videoFormat?.url, let videoURL = URL(string: videoRaw) {
+                let fmtHeaders = videoFormat?.http_headers ?? [:]
+                let finalReferer = resolvedReferer.isEmpty ? (fmtHeaders["Referer"] ?? fmtHeaders["referer"] ?? "") : resolvedReferer
+                let finalUA = resolvedUA.isEmpty ? (fmtHeaders["User-Agent"] ?? fmtHeaders["user-agent"] ?? "") : resolvedUA
+                let audioURL = audioFormat?.url.flatMap(URL.init(string:))
+                return try NetworkMediaRequest(
+                    url: videoURL,
+                    referer: finalReferer,
+                    userAgent: finalUA,
+                    extraAudioURL: audioURL,
+                    titleOverride: title
+                )
+            }
+        }
+        if let raw = info.url, let streamURL = URL(string: raw) {
+            return try NetworkMediaRequest(
+                url: streamURL,
+                referer: resolvedReferer,
+                userAgent: resolvedUA,
+                titleOverride: title
+            )
+        }
+        throw NetworkMediaError.invalid("No playable media stream was found at this link.")
+    }
+}
+
 /// Resolve WebDAV GET redirects before handing the final direct file to mpv.
 /// Credentials follow only the original origin; cross-origin CDN URLs are anonymous.
 /// A one-byte Range request checks access without downloading the video.
 enum NetworkPlaybackResolver {
-    static func prepare(_ original: URL, username: String, password: String, fileName: String? = nil) async throws -> NetworkMediaRequest {
+    static func prepare(
+        _ original: URL,
+        username: String = "",
+        password: String = "",
+        fileName: String? = nil,
+        referer: String = "",
+        userAgent: String = ""
+    ) async throws -> NetworkMediaRequest {
         let original = try NetworkMediaRequest.parse(original.absoluteString)
         guard ["http", "https"].contains(original.scheme ?? "") else {
             return try NetworkMediaRequest(url: original, username: username, password: password)
         }
         let authorization = try NetworkMediaRequest.authorization(username: username, password: password)
-        // Public manifests retain mpv's nested-request handling. Only authenticated
-        // direct files need the explicit credential boundary and preflight.
-        guard authorization != nil || fileName != nil else { return try NetworkMediaRequest(url: original) }
+        // Public streams: pass direct media/playlists straight to mpv; extract HTML video pages via yt-dlp.
+        if authorization == nil && fileName == nil {
+            if !WebStreamResolver.isLikelyDirectStream(original),
+               await WebStreamResolver.probeIsWebPage(original, referer: referer, userAgent: userAgent) {
+                return try await WebStreamResolver.extractWithYTDLP(original, referer: referer, userAgent: userAgent)
+            }
+            return try NetworkMediaRequest(url: original, referer: referer, userAgent: userAgent)
+        }
         let sourceName = (fileName.flatMap { NetworkMediaRequest.directFormats[($0 as NSString).pathExtension.lowercased()] != nil ? $0 : nil }) ?? original.lastPathComponent
         _ = try NetworkMediaRequest(url: original, username: username, password: password, directFileName: sourceName)
         var current = original

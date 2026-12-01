@@ -3,13 +3,31 @@
 #include <CoreVideo/CoreVideo.h>
 #include <stdbool.h>
 // Single worker ownership. Returned buffers are retained; caller releases.
+// quality: 0 = VTLowLatencyFrameInterpolationConfiguration,
+//          1 = VTFrameRateConversionConfiguration (Normal),
+//          2 = VTFrameRateConversionConfiguration (Quality).
 void *iive_apple_create(int width, int height, int interpolation, float scale);
+void *iive_apple_create_metalfx(int width, int height, float scale, int is_10bit);
+void *iive_apple_create_fi(int width, int height, int multiplier);
+void *iive_apple_create_fi_ex(int width, int height, int multiplier, int quality);
+void *iive_apple_create_fi_hdr(int width, int height, int multiplier, int quality, int is_10bit);
 CVPixelBufferRef iive_apple_input(void *handle);
 CVPixelBufferRef iive_apple_process(void *handle, CVPixelBufferRef current,
                                   CVPixelBufferRef previous, double pts, double previous_pts);
+CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current, float split);
+int iive_apple_timing(void *handle, double *gpu_ms, double *wait_ms);
+int iive_apple_process_fi(void *handle, CVPixelBufferRef current,
+                          CVPixelBufferRef previous, double pts, double previous_pts,
+                          CVPixelBufferRef *outputs, int max_outputs);
+int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current,
+                             CVPixelBufferRef previous, double pts, double previous_pts,
+                             bool random_access, CVPixelBufferRef *outputs, int max_outputs);
 void iive_apple_trim(void *handle);
 void iive_apple_destroy(void *handle);
-// Per-worker Metal converter; input must already have BT.709/BT.1886 color.
+void iive_apple_prewarm_fi(int width, int height, int multiplier, int quality);
+void iive_apple_prewarm_fi_hdr(int width, int height, int multiplier, int quality, int is_10bit);
+// Per-worker Metal converter; converts range, chroma siting, bit depth, and optional BT.601 -> BT.709 matrix.
 void *iive_nv12_create(void);
 bool iive_nv12_normalize(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma);
+bool iive_nv12_normalize_matrix(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix);
 void iive_nv12_destroy(void *handle);

@@ -16,6 +16,9 @@ for channels in (8, 16):
         shader = shader_path.read_text()
         shader = shader.replace('//!DESC ', f'//!DESC IIVE FSRCNNX {channels} / ')
         (shaders_dir / name).write_text(shader)
+anime_shader = root / 'plugin/shaders/IIVE_Anime_LineArt_x2.glsl'
+if anime_shader.exists():
+    shutil.copy2(anime_shader, shaders_dir / anime_shader.name)
 
 # These earlier experimental files are not valid trained model exports.
 # Remove stale copies on incremental builds; retain unrelated resources.

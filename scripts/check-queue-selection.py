@@ -26,6 +26,7 @@ print("PASS: selected order, duplicate/stale IDs, current-item exclusion, no-cur
 out = root / 'build/checks/queue-selection'
 out.mkdir(parents=True, exist_ok=True)
 (out / 'check.swift').write_text(fixture)
-env = dict(os.environ, DEVELOPER_DIR='/Applications/Xcode.app/Contents/Developer')
+env = dict(os.environ)
+env.setdefault('DEVELOPER_DIR', '/Applications/Xcode.app/Contents/Developer')
 subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-module-cache-path', str(out / 'cache'), str(out / 'check.swift'), '-o', str(out / 'check')], env=env, check=True)
 subprocess.run([str(out / 'check')], check=True)

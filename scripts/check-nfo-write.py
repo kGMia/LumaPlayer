@@ -4,11 +4,11 @@ from pathlib import Path
 import os
 import subprocess
 root = Path(__file__).resolve().parents[1]
-source = (root / 'PlayerSystem/PlayQueueView.swift').read_text()
+source = (root / 'PlayerSystem/MediaNFOMetadata.swift').read_text()
 parser = source[source.index('struct MediaNFOMetadata:'):source.index('actor MediaNFOCache')]
 writer = source[source.index('    @discardableResult\n    func saveLocalMetadata'):source.index('    func metadata(for key:')]
 # Isolate filesystem writing from UI notifications/cache consumers; use the exact production method.
-scaffold = 'import Foundation\n' + parser + '\nactor Writer {\nfunc store(_ key: String, value: MediaNFOMetadata?) {}\nstatic func locateLocalNFO(for url: URL, isFolder: Bool) -> URL? { nil }\n' + writer + '}\n'
+scaffold = 'import Foundation\n' + parser + '\nactor Writer {\nfunc store(_ key: String, value: MediaNFOMetadata?) {}\nfunc invalidateLocalPath(_ path: String) {}\nstatic func clearFileIndex() {}\nstatic func readLocalNFO(_ url: URL) -> Data? { try? Data(contentsOf: url) }\nstatic func locateLocalNFO(for url: URL, isFolder: Bool) -> URL? { nil }\n' + writer + '}\n'
 out = root / 'build/checks/nfo-write'
 out.mkdir(parents=True, exist_ok=True)
 swift = out / 'check.swift'

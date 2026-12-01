@@ -3,9 +3,9 @@
 from pathlib import Path
 import subprocess
 root = Path(__file__).resolve().parents[1]
-source = (root / 'PlayerSystem/PlayQueueView.swift').read_text()
+source = (root / 'PlayerSystem/MediaNFOMetadata.swift').read_text()
 model = source[source.index('struct MediaNFOMetadata:'):source.index('actor MediaNFOCache')]
-info = (root / 'native/Player/Modern/VideoInformation.swift').read_text()
+info = (root / 'native/Player/Modern/CurrentMediaMetadataResolver.swift').read_text()
 resolver = info[info.index('enum CurrentMediaMetadataResolver {'):]
 online = (root / 'PlayerSystem/OnlineMovieMetadata.swift').read_text()
 online = online[online.index('struct OnlineMovie:'):online.index('struct MovieMetadataError:')]

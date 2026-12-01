@@ -58,6 +58,7 @@ import AppKit
         if notification.name == NSWindow.didBecomeKeyNotification {
             guard isMain, window.isVisible else { return }
             closed = false
+            PlayerWindowRegistry.shared.setActive(model)
             if model.miniPlayer && !model.windowTransition { model.windowModes.restore(model) }
             if let view = model.videoView, model.session == nil { model.attach(view) }
             return
@@ -94,6 +95,7 @@ import AppKit
             closed = true
             resetTransientState()
             model.shutdown()
+            PlayerWindowRegistry.shared.unregister(model)
         case NSWindow.willCloseNotification:
             if resizingWindow === window { resetTransientState() }
         default: break

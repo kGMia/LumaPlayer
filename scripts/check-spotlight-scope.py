@@ -36,6 +36,7 @@ METHOD
 with tempfile.TemporaryDirectory(prefix='luma-spotlight-') as scratch:
     folder = Path(scratch)
     (folder / 'check.swift').write_text(fixture)
-    env = dict(os.environ, DEVELOPER_DIR='/Applications/Xcode.app/Contents/Developer')
+    env = dict(os.environ)
+    env.setdefault('DEVELOPER_DIR', '/Applications/Xcode.app/Contents/Developer')
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '6', '-parse-as-library', '-module-cache-path', str(folder / 'cache'), str(folder / 'check.swift'), '-o', str(folder / 'check')], env=env, check=True)
     subprocess.run([str(folder / 'check')], check=True)

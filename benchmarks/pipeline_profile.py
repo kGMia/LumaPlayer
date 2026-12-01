@@ -127,6 +127,46 @@ def effective_filters(record):
     return filters
 
 
+def native_playback_events(records):
+    """AVKit callbacks are separate from parked mpv/render measurements."""
+    sessions, seeks = {}, {}
+    def finite(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    for record in records:
+        native = record.get("native-playback")
+        if not isinstance(native, dict) or native.get("backend") != "avkit":
+            continue
+        opened = native.get("opened_monotonic_s")
+        if not finite(opened):
+            continue
+        session = sessions.setdefault(opened, {"overwritten": 0})
+        ready = native.get("ready_after_open_ms")
+        if finite(ready):
+            session["ready_ms"] = ready
+        overwritten = native.get("seek_history_overwritten", 0)
+        if isinstance(overwritten, int) and not isinstance(overwritten, bool) and overwritten >= 0:
+            session["overwritten"] = max(session["overwritten"], overwritten)
+        entries = native.get("seek_completions", [])
+        if not isinstance(entries, list):
+            continue
+        for event in entries:
+            if not isinstance(event, dict):
+                continue
+            token = event.get("token")
+            if not isinstance(token, int) or isinstance(token, bool) or token < 0:
+                continue
+            if not finite(event.get("elapsed_ms")) or not isinstance(event.get("precise"), bool) or not isinstance(event.get("finished"), bool):
+                continue
+            seeks[(opened, token)] = {k: event[k] for k in ("precise", "finished", "elapsed_ms")}
+    return {"sessions": len(sessions), "open_to_ready_ms": distribution([s["ready_ms"] for s in sessions.values() if "ready_ms" in s]),
+            "precise_seek_ms": distribution([s["elapsed_ms"] for s in seeks.values() if s["precise"] and s["finished"]]),
+            "preview_seek_ms": distribution([s["elapsed_ms"] for s in seeks.values() if not s["precise"] and s["finished"]]),
+            "observed_failed_completions": sum(not s["finished"] for s in seeks.values()),
+            "history_overwritten_counter": sum(s["overwritten"] for s in sessions.values()),
+            "first_presented_ms": None, "first_enhanced_ms": None,
+            "limits": "AVKit open-to-ready includes handoff seek; seek elapsed ends at callback delivery, not display presentation. Superseded requests are excluded. Bounded histories can omit events. No enhancement runs in this backend."}
+
+
 def media_switch_events(records):
     """Observed startup intervals; do not sum overlapping stages or infer display latency."""
     clocks = [r.get("monotonic_s") for r in records]
@@ -315,7 +355,11 @@ def rife_error_events(records):
 
 def describe_player_metrics(path):
     """Summarize a user-recorded --metrics file without launching or controlling a GUI."""
-    records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    all_records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    # mpv is parked during AVKit playback. Its decoder/filter counters must not
+    # be presented as measurements of the native backend.
+    records = [r for r in all_records if not (isinstance(r.get("native-playback"), dict)
+               and r["native-playback"].get("backend") == "avkit")]
     active = [r for r in records if r.get("playback-phase") == "playing"
               and r.get("media-loaded") and not r.get("seeking")
               and not r.get("enhancement-warming")]
@@ -422,7 +466,8 @@ def describe_player_metrics(path):
     return {
         "schema": 2,
         "scope": "player sampled telemetry; not physical display measurement",
-        "total_snapshots": len(records),
+        "total_snapshots": len(all_records),
+        "mpv_snapshots": len(records),
         "active_snapshots": len(active),
         "media_ids": media_ids,
         "decoder": {
@@ -468,6 +513,7 @@ def describe_player_metrics(path):
         **player_context(records),
         "render_slow_events": render_slow_events(records),
         "media_switches": media_switch_events(records),
+        "native_playback": native_playback_events(all_records),
         "process_cpu_percent": distribution([r.get("process-cpu-percent") for r in active]),
         "footprint_bytes": distribution([r.get("process-memory-bytes") for r in active]),
         "resident_bytes": distribution([r.get("process-resident-bytes") for r in active]),

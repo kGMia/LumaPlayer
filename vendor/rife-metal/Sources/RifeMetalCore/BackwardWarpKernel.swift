@@ -87,7 +87,9 @@ public final class BackwardWarpKernel {
 public final class ConversionKernels {
     public let accumulateFlowMask: MTLComputePipelineState
     public let blendToNV12: MTLComputePipelineState
+    public let blendToP010: MTLComputePipelineState
     public let nv12ToRGB: MTLComputePipelineState
+    public let p010ToRGB: MTLComputePipelineState
     public let bgraToRGB: MTLComputePipelineState
     public let rgbToBGRA: MTLComputePipelineState
     /// Split a [1,H,W,4] fp16 flow buffer into two RG16Float textures.
@@ -135,9 +137,13 @@ public final class ConversionKernels {
         }
         self.accumulateFlowMask = try device.makeComputePipelineState(function: accumulate)
         let nv12 = try Self.function("rifeNV12ToRGB", source: "NV12Input", library: library, device: device)
+        let p010 = try Self.function("rifeP010ToRGB", source: "NV12Input", library: library, device: device)
         let nv12Out = try Self.function("rifeBlendToNV12", source: "NV12Output", library: library, device: device)
+        let p010Out = try Self.function("rifeBlendToP010", source: "NV12Output", library: library, device: device)
         self.blendToNV12 = try device.makeComputePipelineState(function: nv12Out)
+        self.blendToP010 = try device.makeComputePipelineState(function: p010Out)
         self.nv12ToRGB = try device.makeComputePipelineState(function: nv12)
+        self.p010ToRGB = try device.makeComputePipelineState(function: p010)
         self.bgraToRGB = try device.makeComputePipelineState(function: f1)
         self.rgbToBGRA = try device.makeComputePipelineState(function: f2)
         self.flowSplit = try device.makeComputePipelineState(function: f3)

@@ -1,0 +1,2336 @@
+{
+  "date": "2026-11-19",
+  "hardware": "M5 Pro / 20 GPU cores / 48 GB",
+  "source_sha256": "19ca7cf861e2cc2272edb26be3bf52453dae7bc20527b89ea2b50e6474b25563",
+  "scope": "48-frame video-only prototype; Metal, CPU, CPU, Metal order; no display/audio/realtime validation. First pair uses fastMathEnabled=false; final pair uses equivalent mathMode=safe. Original report scope text in first pair predates conversion label fix; output_conversion identifies the actual path.",
+  "conversion_tests": {
+    "passed": 3,
+    "coverage": [
+      "BGRA order, clamping, quantization and reuse",
+      "NaN rejection and error reset",
+      "padded tensor strides"
+    ]
+  },
+  "runs": {
+    "metal": {
+      "measurement": {
+        "audio_included": false,
+        "backend": "pipersr-rgb-coreml-gpu",
+        "bounded_output_pool": 6,
+        "frames": 48,
+        "frames_detail": [
+          {
+            "append_ms": 5.502624990185723,
+            "decode_ms": 11.708541656844318,
+            "encoder_wait_ms": 0.0016666599549353123,
+            "inference_ms": 45.07845832267776,
+            "pack_color_ms": 6.295208324445412,
+            "processing_ms": 58.618583308998495,
+            "pts": 0,
+            "unpack_color_ms": 7.2449166618753225
+          },
+          {
+            "append_ms": 0.03837500116787851,
+            "decode_ms": 0.06704166298732162,
+            "encoder_wait_ms": 0.0015833356883376837,
+            "inference_ms": 32.488541677594185,
+            "pack_color_ms": 1.4643750037066638,
+            "processing_ms": 38.35566667839885,
+            "pts": 0.041666666666666664,
+            "unpack_color_ms": 4.402749997097999
+          },
+          {
+            "append_ms": 0.03479167935438454,
+            "decode_ms": 0.08979166159406304,
+            "encoder_wait_ms": 0.0007916823960840702,
+            "inference_ms": 32.51120835193433,
+            "pack_color_ms": 0.9976666478905827,
+            "processing_ms": 37.136875005671754,
+            "pts": 0.08333333333333333,
+            "unpack_color_ms": 3.628000005846843
+          },
+          {
+            "append_ms": 0.04116666968911886,
+            "decode_ms": 0.08616666309535503,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.33020834159106,
+            "pack_color_ms": 1.031208346830681,
+            "processing_ms": 37.34475001692772,
+            "pts": 0.125,
+            "unpack_color_ms": 3.983333328505978
+          },
+          {
+            "append_ms": 0.033708318369463086,
+            "decode_ms": 0.09025001781992614,
+            "encoder_wait_ms": 0.0010833318810909986,
+            "inference_ms": 31.32787498179823,
+            "pack_color_ms": 1.2305416748858988,
+            "processing_ms": 36.49587498512119,
+            "pts": 0.16666666666666666,
+            "unpack_color_ms": 3.93745832843706
+          },
+          {
+            "append_ms": 0.03500000457279384,
+            "decode_ms": 0.09054166730493307,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.4231666745618,
+            "pack_color_ms": 1.075458334526047,
+            "processing_ms": 37.45529166189954,
+            "pts": 0.20833333333333334,
+            "unpack_color_ms": 3.956666652811691
+          },
+          {
+            "append_ms": 0.03220833605155349,
+            "decode_ms": 0.07991664460860193,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 31.695083336671814,
+            "pack_color_ms": 1.1540833511389792,
+            "processing_ms": 37.16566666844301,
+            "pts": 0.25,
+            "unpack_color_ms": 4.316499980632216
+          },
+          {
+            "append_ms": 0.033249991247430444,
+            "decode_ms": 0.0761666742619127,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.56666666129604,
+            "pack_color_ms": 1.0032499849330634,
+            "processing_ms": 37.74508333299309,
+            "pts": 0.2916666666666667,
+            "unpack_color_ms": 4.175166686763987
+          },
+          {
+            "append_ms": 0.03245833795517683,
+            "decode_ms": 0.09399998816661537,
+            "encoder_wait_ms": 0.0007916823960840702,
+            "inference_ms": 31.826458318391815,
+            "pack_color_ms": 1.0926666727755219,
+            "processing_ms": 36.787083314266056,
+            "pts": 0.3333333333333333,
+            "unpack_color_ms": 3.867958323098719
+          },
+          {
+            "append_ms": 0.02954163937829435,
+            "decode_ms": 0.07670835475437343,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.59874999639578,
+            "pack_color_ms": 1.0887916723731905,
+            "processing_ms": 37.67495835199952,
+            "pts": 0.375,
+            "unpack_color_ms": 3.987416683230549
+          },
+          {
+            "append_ms": 0.03704166738316417,
+            "decode_ms": 0.07329165237024426,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.538624985842034,
+            "pack_color_ms": 0.9982500050682575,
+            "processing_ms": 36.33454168448225,
+            "pts": 0.4166666666666667,
+            "unpack_color_ms": 3.797666693571955
+          },
+          {
+            "append_ms": 0.034291675547137856,
+            "decode_ms": 0.07862498750910163,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.84304167027585,
+            "pack_color_ms": 1.069291669409722,
+            "processing_ms": 38.061041675973684,
+            "pts": 0.4583333333333333,
+            "unpack_color_ms": 4.148708336288109
+          },
+          {
+            "append_ms": 0.03541665500961244,
+            "decode_ms": 0.09754166239872575,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 31.78295833640732,
+            "pack_color_ms": 1.1450833408161998,
+            "processing_ms": 36.897208337904885,
+            "pts": 0.5,
+            "unpack_color_ms": 3.969166660681367
+          },
+          {
+            "append_ms": 0.0327916641253978,
+            "decode_ms": 0.07466666284017265,
+            "encoder_wait_ms": 0.0009583309292793274,
+            "inference_ms": 32.69362502032891,
+            "pack_color_ms": 1.0138333309441805,
+            "processing_ms": 37.77950000949204,
+            "pts": 0.5416666666666666,
+            "unpack_color_ms": 4.07204165821895
+          },
+          {
+            "append_ms": 0.035375007428228855,
+            "decode_ms": 0.0776666565798223,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.42029166338034,
+            "pack_color_ms": 0.9974583226721734,
+            "processing_ms": 36.84029166470282,
+            "pts": 0.5833333333333334,
+            "unpack_color_ms": 4.422541678650305
+          },
+          {
+            "append_ms": 0.033291667932644486,
+            "decode_ms": 0.07866666419431567,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.33183335396461,
+            "pack_color_ms": 1.1049166496377438,
+            "processing_ms": 37.5004583329428,
+            "pts": 0.625,
+            "unpack_color_ms": 4.063708329340443
+          },
+          {
+            "append_ms": 0.03066664794459939,
+            "decode_ms": 0.0813750084489584,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 31.9640000234358,
+            "pack_color_ms": 1.053583313478157,
+            "processing_ms": 36.94679166073911,
+            "pts": 0.6666666666666666,
+            "unpack_color_ms": 3.9292083238251507
+          },
+          {
+            "append_ms": 0.033499993151053786,
+            "decode_ms": 0.08170833461917937,
+            "encoder_wait_ms": 0.0006249756552278996,
+            "inference_ms": 32.3997083469294,
+            "pack_color_ms": 1.0332916572224349,
+            "processing_ms": 37.735708319814876,
+            "pts": 0.7083333333333334,
+            "unpack_color_ms": 4.30270831566304
+          },
+          {
+            "append_ms": 0.04179167444817722,
+            "decode_ms": 0.07662500138394535,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 31.53899998869747,
+            "pack_color_ms": 1.045750017510727,
+            "processing_ms": 36.59483333467506,
+            "pts": 0.75,
+            "unpack_color_ms": 4.010083328466862
+          },
+          {
+            "append_ms": 0.032083335099741817,
+            "decode_ms": 0.09187500108964741,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 32.29183334042318,
+            "pack_color_ms": 1.0471666464582086,
+            "processing_ms": 37.19174998695962,
+            "pts": 0.7916666666666666,
+            "unpack_color_ms": 3.852750000078231
+          },
+          {
+            "append_ms": 0.030499999411404133,
+            "decode_ms": 0.06466667400673032,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.4749999854248,
+            "pack_color_ms": 1.045000011799857,
+            "processing_ms": 37.602083320962265,
+            "pts": 0.8333333333333334,
+            "unpack_color_ms": 4.082083323737606
+          },
+          {
+            "append_ms": 0.030625000363215804,
+            "decode_ms": 0.07145831477828324,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 31.73095831880346,
+            "pack_color_ms": 1.0168333246838301,
+            "processing_ms": 36.54862497933209,
+            "pts": 0.875,
+            "unpack_color_ms": 3.8008333358448
+          },
+          {
+            "append_ms": 0.036999990697950125,
+            "decode_ms": 0.06779166869819164,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.80766666284762,
+            "pack_color_ms": 1.1025833373423666,
+            "processing_ms": 38.62612499506213,
+            "pts": 0.9166666666666666,
+            "unpack_color_ms": 4.715874994872138
+          },
+          {
+            "append_ms": 0.03333331551402807,
+            "decode_ms": 0.08741667261347175,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 32.67433334258385,
+            "pack_color_ms": 1.0470416746102273,
+            "processing_ms": 37.7814166713506,
+            "pts": 0.9583333333333334,
+            "unpack_color_ms": 4.060041654156521
+          },
+          {
+            "append_ms": 0.030041643185541034,
+            "decode_ms": 0.07641667616553605,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.134000008227304,
+            "pack_color_ms": 1.0722499864641577,
+            "processing_ms": 37.52995832473971,
+            "pts": 1,
+            "unpack_color_ms": 4.323708330048248
+          },
+          {
+            "append_ms": 0.034291675547137856,
+            "decode_ms": 0.06379166734404862,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.82508332631551,
+            "pack_color_ms": 1.046416669851169,
+            "processing_ms": 37.98120832652785,
+            "pts": 1.0416666666666667,
+            "unpack_color_ms": 4.109708330361173
+          },
+          {
+            "append_ms": 0.0332500203512609,
+            "decode_ms": 0.08337499457411468,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 31.709666654933244,
+            "pack_color_ms": 1.146041671745479,
+            "processing_ms": 36.74325000611134,
+            "pts": 1.0833333333333333,
+            "unpack_color_ms": 3.8875416794326156
+          },
+          {
+            "append_ms": 0.03145835944451392,
+            "decode_ms": 0.0790000194683671,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.18733333051205,
+            "pack_color_ms": 1.1365416867192835,
+            "processing_ms": 37.36270833178423,
+            "pts": 1.125,
+            "unpack_color_ms": 4.038833314552903
+          },
+          {
+            "append_ms": 0.030750001315027475,
+            "decode_ms": 0.06708333967253566,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 31.69858333421871,
+            "pack_color_ms": 1.043083320837468,
+            "processing_ms": 36.76687501138076,
+            "pts": 1.1666666666666667,
+            "unpack_color_ms": 4.025208356324583
+          },
+          {
+            "append_ms": 0.0425000034738332,
+            "decode_ms": 0.07574999472126365,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.506874995306134,
+            "pack_color_ms": 1.0655000223778188,
+            "processing_ms": 37.8506249981001,
+            "pts": 1.2083333333333333,
+            "unpack_color_ms": 4.278249980416149
+          },
+          {
+            "append_ms": 0.038791680708527565,
+            "decode_ms": 0.085416657384485,
+            "encoder_wait_ms": 0.0007499766070395708,
+            "inference_ms": 31.460041675018147,
+            "pack_color_ms": 1.0466666717547923,
+            "processing_ms": 36.96920833317563,
+            "pts": 1.25,
+            "unpack_color_ms": 4.46249998640269
+          },
+          {
+            "append_ms": 0.036124984035268426,
+            "decode_ms": 0.12583332136273384,
+            "encoder_wait_ms": 0.0009166542440652847,
+            "inference_ms": 32.35412499634549,
+            "pack_color_ms": 1.059500005794689,
+            "processing_ms": 37.729916657553986,
+            "pts": 1.2916666666666667,
+            "unpack_color_ms": 4.316291655413806
+          },
+          {
+            "append_ms": 0.03420835128054023,
+            "decode_ms": 0.05974998930469155,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.66154165612534,
+            "pack_color_ms": 1.03666668292135,
+            "processing_ms": 37.75008334196173,
+            "pts": 1.3333333333333333,
+            "unpack_color_ms": 4.05187500291504
+          },
+          {
+            "append_ms": 0.031166651751846075,
+            "decode_ms": 0.086499989265576,
+            "encoder_wait_ms": 0.0005416804924607277,
+            "inference_ms": 32.75895834667608,
+            "pack_color_ms": 0.9974999993573874,
+            "processing_ms": 37.778375000925735,
+            "pts": 1.375,
+            "unpack_color_ms": 4.021916654892266
+          },
+          {
+            "append_ms": 0.02937499084509909,
+            "decode_ms": 0.07158331573009491,
+            "encoder_wait_ms": 0.0009583309292793274,
+            "inference_ms": 32.184750016313046,
+            "pack_color_ms": 1.0175000061281025,
+            "processing_ms": 37.31687500840053,
+            "pts": 1.4166666666666667,
+            "unpack_color_ms": 4.114624985959381
+          },
+          {
+            "append_ms": 0.03245833795517683,
+            "decode_ms": 0.05699999746866524,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.468291668919846,
+            "pack_color_ms": 1.0132083261851221,
+            "processing_ms": 37.59249998256564,
+            "pts": 1.4583333333333333,
+            "unpack_color_ms": 4.110999987460673
+          },
+          {
+            "append_ms": 0.029458344215527177,
+            "decode_ms": 0.07241667481139302,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.59937498276122,
+            "pack_color_ms": 1.0903750080615282,
+            "processing_ms": 36.702666664496064,
+            "pts": 1.5,
+            "unpack_color_ms": 4.012916673673317
+          },
+          {
+            "append_ms": 0.03125000512227416,
+            "decode_ms": 0.06620833300985396,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.545499998377636,
+            "pack_color_ms": 1.0239166440442204,
+            "processing_ms": 37.633708328939974,
+            "pts": 1.5416666666666667,
+            "unpack_color_ms": 4.064291686518118
+          },
+          {
+            "append_ms": 0.032166659366339445,
+            "decode_ms": 0.07041665958240628,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 32.17333331122063,
+            "pack_color_ms": 1.027625025017187,
+            "processing_ms": 37.46112500084564,
+            "pts": 1.5833333333333333,
+            "unpack_color_ms": 4.260166664607823
+          },
+          {
+            "append_ms": 0.030833325581625104,
+            "decode_ms": 0.05216666613705456,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 33.0462499987334,
+            "pack_color_ms": 1.0657916718628258,
+            "processing_ms": 38.13337499741465,
+            "pts": 1.625,
+            "unpack_color_ms": 4.0213333268184215
+          },
+          {
+            "append_ms": 0.02804165706038475,
+            "decode_ms": 0.0757083180360496,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.10974999819882,
+            "pack_color_ms": 1.7697500006761402,
+            "processing_ms": 38.84266666136682,
+            "pts": 1.6666666666666667,
+            "unpack_color_ms": 4.963166662491858
+          },
+          {
+            "append_ms": 0.027416652301326394,
+            "decode_ms": 0.06508332444354892,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.46895835036412,
+            "pack_color_ms": 1.0079999919980764,
+            "processing_ms": 37.5344583299011,
+            "pts": 1.7083333333333333,
+            "unpack_color_ms": 4.057499987538904
+          },
+          {
+            "append_ms": 0.02904166467487812,
+            "decode_ms": 0.06745834252797067,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.295083336066455,
+            "pack_color_ms": 1.0582499962765723,
+            "processing_ms": 38.01020831451751,
+            "pts": 1.75,
+            "unpack_color_ms": 4.656874982174486
+          },
+          {
+            "append_ms": 0.03462500171735883,
+            "decode_ms": 0.06391666829586029,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.166833349037915,
+            "pack_color_ms": 1.0247500031255186,
+            "processing_ms": 37.062041665194556,
+            "pts": 1.7916666666666667,
+            "unpack_color_ms": 3.870458313031122
+          },
+          {
+            "append_ms": 0.039208331145346165,
+            "decode_ms": 0.07999999797903001,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.41737501230091,
+            "pack_color_ms": 1.0174166527576745,
+            "processing_ms": 36.996083334088326,
+            "pts": 1.8333333333333333,
+            "unpack_color_ms": 3.5612916690297425
+          },
+          {
+            "append_ms": 0.03333331551402807,
+            "decode_ms": 0.08466668077744544,
+            "encoder_wait_ms": 0.0007499766070395708,
+            "inference_ms": 32.6799166505225,
+            "pack_color_ms": 0.9946666832547635,
+            "processing_ms": 38.30100002232939,
+            "pts": 1.875,
+            "unpack_color_ms": 4.626416688552126
+          },
+          {
+            "append_ms": 0.030541676096618176,
+            "decode_ms": 0.062000006437301636,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 32.04024999286048,
+            "pack_color_ms": 1.0549166763667017,
+            "processing_ms": 37.35825000330806,
+            "pts": 1.9166666666666667,
+            "unpack_color_ms": 4.263083334080875
+          },
+          {
+            "append_ms": 0.03420832217670977,
+            "decode_ms": 0.07000000914558768,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.55670834914781,
+            "pack_color_ms": 1.0316666448488832,
+            "processing_ms": 37.57041666540317,
+            "pts": 1.9583333333333333,
+            "unpack_color_ms": 3.9820416714064777
+          }
+        ],
+        "fsrcnnx_cache_retries": 0,
+        "height": 720,
+        "output_conversion": "metal-upload",
+        "output_end_pts": 2,
+        "output_height": 1440,
+        "output_width": 2560,
+        "player_realtime": null,
+        "scope": "Sequential AVFoundation decode; FSRCNNX uses native NV12, PiperSR uses BGRA/BT709 to sRGB -> CPU RGB tensor packing -> Core ML GPU -> CPU unpack -> BT709 output pool -> H264 MOV. Video only, no display/audio/seek; not player realtime verification.",
+        "setup_ms": 211.6422500112094,
+        "source_fps": 24,
+        "stage_stats": {
+          "append_ms": {
+            "mean": 0.033324072137475014,
+            "p50": 0.033249991247430444,
+            "p95": 0.04116666968911886
+          },
+          "decode_ms": {
+            "mean": 0.0768592581152916,
+            "p50": 0.07641667616553605,
+            "p95": 0.09399998816661537
+          },
+          "encoder_wait_ms": {
+            "mean": 0.0006740725237048335,
+            "p50": 0.0006666523404419422,
+            "p95": 0.0009583309292793274
+          },
+          "inference_ms": {
+            "mean": 32.22910370419009,
+            "p50": 32.33020834159106,
+            "p95": 32.82508332631551
+          },
+          "pack_color_ms": {
+            "mean": 1.0720907419454306,
+            "p50": 1.0466666717547923,
+            "p95": 1.1540833511389792
+          },
+          "processing_ms": {
+            "mean": 37.424148147046154,
+            "p50": 37.5004583329428,
+            "p95": 38.30100002232939
+          },
+          "unpack_color_ms": {
+            "mean": 4.1229537009106325,
+            "p50": 4.060041654156521,
+            "p95": 4.656874982174486
+          }
+        },
+        "throughput_including_warmup_encode_fps": 25.858403602031117,
+        "wall_seconds_including_encoder_drain": 1.8562630833184812,
+        "warmup_frames_excluded_from_stage_stats": 3,
+        "width": 1280
+      },
+      "verification": {
+        "frame_count": 48,
+        "pts_match": true,
+        "stream": {
+          "width": 2560,
+          "height": 1440,
+          "color_space": "bt709",
+          "color_transfer": "bt709",
+          "color_primaries": "bt709",
+          "disposition": {
+            "default": 1,
+            "dub": 0,
+            "original": 0,
+            "comment": 0,
+            "lyrics": 0,
+            "karaoke": 0,
+            "forced": 0,
+            "hearing_impaired": 0,
+            "visual_impaired": 0,
+            "clean_effects": 0,
+            "attached_pic": 0,
+            "timed_thumbnails": 0,
+            "non_diegetic": 0,
+            "captions": 0,
+            "descriptions": 0,
+            "metadata": 0,
+            "dependent": 0,
+            "still_image": 0,
+            "multilayer": 0
+          },
+          "tags": {
+            "creation_time": "2026-11-19T02:20:04.000000Z",
+            "language": "und",
+            "handler_name": "Core Media Video",
+            "vendor_id": "[0][0][0][0]",
+            "encoder": "H.264"
+          }
+        }
+      }
+    },
+    "cpu": {
+      "measurement": {
+        "audio_included": false,
+        "backend": "pipersr-rgb-coreml-gpu",
+        "bounded_output_pool": 6,
+        "frames": 48,
+        "frames_detail": [
+          {
+            "append_ms": 4.695583338616416,
+            "decode_ms": 13.657125004101545,
+            "encoder_wait_ms": 0.0012916570995002985,
+            "inference_ms": 37.07291668979451,
+            "pack_color_ms": 4.788874997757375,
+            "processing_ms": 53.35441668285057,
+            "pts": 0,
+            "unpack_color_ms": 11.492624995298684
+          },
+          {
+            "append_ms": 0.0479166628792882,
+            "decode_ms": 0.08566665928810835,
+            "encoder_wait_ms": 0.0014583347365260124,
+            "inference_ms": 32.58337499573827,
+            "pack_color_ms": 1.3371666718740016,
+            "processing_ms": 42.28320831316523,
+            "pts": 0.041666666666666664,
+            "unpack_color_ms": 8.362666645552963
+          },
+          {
+            "append_ms": 0.036666664527729154,
+            "decode_ms": 0.12991667608730495,
+            "encoder_wait_ms": 0.0008750066626816988,
+            "inference_ms": 32.35595833393745,
+            "pack_color_ms": 1.0647083399817348,
+            "processing_ms": 41.69425001600757,
+            "pts": 0.08333333333333333,
+            "unpack_color_ms": 8.273583342088386
+          },
+          {
+            "append_ms": 0.05579166463576257,
+            "decode_ms": 0.08841668022796512,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.78208334813826,
+            "pack_color_ms": 1.0484583326615393,
+            "processing_ms": 42.61249999399297,
+            "pts": 0.125,
+            "unpack_color_ms": 8.781958313193172
+          },
+          {
+            "append_ms": 0.03662501694634557,
+            "decode_ms": 0.12404166045598686,
+            "encoder_wait_ms": 0.0007916532922536135,
+            "inference_ms": 32.74637498543598,
+            "pack_color_ms": 1.0456250165589154,
+            "processing_ms": 42.04695834778249,
+            "pts": 0.16666666666666666,
+            "unpack_color_ms": 8.2549583457876
+          },
+          {
+            "append_ms": 0.037999998312443495,
+            "decode_ms": 0.091916648671031,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.38145835348405,
+            "pack_color_ms": 1.0812499967869371,
+            "processing_ms": 42.15333334286697,
+            "pts": 0.20833333333333334,
+            "unpack_color_ms": 8.690624992595986
+          },
+          {
+            "append_ms": 0.035250006476417184,
+            "decode_ms": 0.09758333908393979,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.45699999388307,
+            "pack_color_ms": 1.1292500130366534,
+            "processing_ms": 42.19574999297038,
+            "pts": 0.25,
+            "unpack_color_ms": 8.60949998605065
+          },
+          {
+            "append_ms": 0.034916651202365756,
+            "decode_ms": 0.0871666707098484,
+            "encoder_wait_ms": 0.0008333590812981129,
+            "inference_ms": 31.133374985074624,
+            "pack_color_ms": 1.0656249942258,
+            "processing_ms": 40.82054164609872,
+            "pts": 0.2916666666666667,
+            "unpack_color_ms": 8.621541666798294
+          },
+          {
+            "append_ms": 0.041416671592742205,
+            "decode_ms": 0.08991669164970517,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 32.47016665409319,
+            "pack_color_ms": 1.0419583413749933,
+            "processing_ms": 41.92058331682347,
+            "pts": 0.3333333333333333,
+            "unpack_color_ms": 8.408458321355283
+          },
+          {
+            "append_ms": 0.03395832027308643,
+            "decode_ms": 0.07604167331010103,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.55400000489317,
+            "pack_color_ms": 1.071833336027339,
+            "processing_ms": 42.11300000315532,
+            "pts": 0.375,
+            "unpack_color_ms": 8.487166662234813
+          },
+          {
+            "append_ms": 0.037999998312443495,
+            "decode_ms": 0.07083333912305534,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.00375000596978,
+            "pack_color_ms": 1.057333342032507,
+            "processing_ms": 41.49950001738034,
+            "pts": 0.4166666666666667,
+            "unpack_color_ms": 8.438416669378057
+          },
+          {
+            "append_ms": 0.03612501313909888,
+            "decode_ms": 0.07775000995025039,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.19083332805894,
+            "pack_color_ms": 1.0374583362136036,
+            "processing_ms": 41.74183332361281,
+            "pts": 0.4583333333333333,
+            "unpack_color_ms": 8.513541659340262
+          },
+          {
+            "append_ms": 0.033166666980832815,
+            "decode_ms": 0.09533332195132971,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 32.80429166625254,
+            "pack_color_ms": 1.0719166893977672,
+            "processing_ms": 42.43216666509397,
+            "pts": 0.5,
+            "unpack_color_ms": 8.555958309443668
+          },
+          {
+            "append_ms": 0.04570832243189216,
+            "decode_ms": 0.07691665086895227,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.95133332721889,
+            "pack_color_ms": 1.5599166799802333,
+            "processing_ms": 43.06191668729298,
+            "pts": 0.5416666666666666,
+            "unpack_color_ms": 8.550666680093855
+          },
+          {
+            "append_ms": 0.03958333400078118,
+            "decode_ms": 0.0759583490435034,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 31.58062501461245,
+            "pack_color_ms": 1.136916660470888,
+            "processing_ms": 41.68525000568479,
+            "pts": 0.5833333333333334,
+            "unpack_color_ms": 8.967708330601454
+          },
+          {
+            "append_ms": 0.03600001218728721,
+            "decode_ms": 0.07862498750910163,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.89437500643544,
+            "pack_color_ms": 1.057708344887942,
+            "processing_ms": 42.22195834154263,
+            "pts": 0.625,
+            "unpack_color_ms": 8.26987499021925
+          },
+          {
+            "append_ms": 0.03408335032872856,
+            "decode_ms": 0.07716665277257562,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 33.8612083287444,
+            "pack_color_ms": 1.1696666770149022,
+            "processing_ms": 43.215458339545876,
+            "pts": 0.6666666666666666,
+            "unpack_color_ms": 8.184583333786577
+          },
+          {
+            "append_ms": 0.034791650250554085,
+            "decode_ms": 0.06908332579769194,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 33.07758332812227,
+            "pack_color_ms": 1.0539583454374224,
+            "processing_ms": 42.53862501354888,
+            "pts": 0.7083333333333334,
+            "unpack_color_ms": 8.407083339989185
+          },
+          {
+            "append_ms": 0.034041673643514514,
+            "decode_ms": 0.07229167385958135,
+            "encoder_wait_ms": 0.0005416804924607277,
+            "inference_ms": 33.056916669011116,
+            "pack_color_ms": 1.064250012859702,
+            "processing_ms": 42.83241668599658,
+            "pts": 0.75,
+            "unpack_color_ms": 8.711250004125759
+          },
+          {
+            "append_ms": 0.0340833212248981,
+            "decode_ms": 0.0754999928176403,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.859583337791264,
+            "pack_color_ms": 1.0651250195223838,
+            "processing_ms": 41.564208338968456,
+            "pts": 0.7916666666666666,
+            "unpack_color_ms": 8.639499981654808
+          },
+          {
+            "append_ms": 0.034583325032144785,
+            "decode_ms": 0.07245835149660707,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 33.01287500653416,
+            "pack_color_ms": 1.073583320248872,
+            "processing_ms": 42.702958337031305,
+            "pts": 0.8333333333333334,
+            "unpack_color_ms": 8.616500010248274
+          },
+          {
+            "append_ms": 0.03520832979120314,
+            "decode_ms": 0.07804168853908777,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 31.727124995086342,
+            "pack_color_ms": 1.0885416704695672,
+            "processing_ms": 41.610333340941,
+            "pts": 0.875,
+            "unpack_color_ms": 8.794666675385088
+          },
+          {
+            "append_ms": 0.03795832162722945,
+            "decode_ms": 0.07604167331010103,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 31.869791651843116,
+            "pack_color_ms": 1.0977083293255419,
+            "processing_ms": 41.59383333171718,
+            "pts": 0.9166666666666666,
+            "unpack_color_ms": 8.62633335054852
+          },
+          {
+            "append_ms": 0.036166689824312925,
+            "decode_ms": 0.07891666609793901,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.21191666671075,
+            "pack_color_ms": 1.2604166695382446,
+            "processing_ms": 42.167416686424986,
+            "pts": 0.9583333333333334,
+            "unpack_color_ms": 8.695083350175992
+          },
+          {
+            "append_ms": 0.046583329094573855,
+            "decode_ms": 0.06270833546295762,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.29545833892189,
+            "pack_color_ms": 1.1778749758377671,
+            "processing_ms": 43.23041666066274,
+            "pts": 1,
+            "unpack_color_ms": 9.757083345903084
+          },
+          {
+            "append_ms": 0.037999998312443495,
+            "decode_ms": 0.078541663242504,
+            "encoder_wait_ms": 0.001166685251519084,
+            "inference_ms": 31.007666664663702,
+            "pack_color_ms": 1.1986666650045663,
+            "processing_ms": 41.63520835572854,
+            "pts": 1.0416666666666667,
+            "unpack_color_ms": 9.428875026060268
+          },
+          {
+            "append_ms": 0.03333334461785853,
+            "decode_ms": 0.06820831913501024,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.235916685545817,
+            "pack_color_ms": 1.0844999924302101,
+            "processing_ms": 41.242041683290154,
+            "pts": 1.0833333333333333,
+            "unpack_color_ms": 8.921625005314127
+          },
+          {
+            "append_ms": 0.03641666262410581,
+            "decode_ms": 0.07249999907799065,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 32.66733331838623,
+            "pack_color_ms": 1.095250016078353,
+            "processing_ms": 42.31491667451337,
+            "pts": 1.125,
+            "unpack_color_ms": 8.55233334004879
+          },
+          {
+            "append_ms": 0.033499993151053786,
+            "decode_ms": 0.07812498370185494,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 32.50533333630301,
+            "pack_color_ms": 1.0502083459869027,
+            "processing_ms": 42.17537501244806,
+            "pts": 1.1666666666666667,
+            "unpack_color_ms": 8.619833330158144
+          },
+          {
+            "append_ms": 0.03350002225488424,
+            "decode_ms": 0.06708333967253566,
+            "encoder_wait_ms": 0.0006249756552278996,
+            "inference_ms": 32.534750003833324,
+            "pack_color_ms": 1.052208332112059,
+            "processing_ms": 41.86954165925272,
+            "pts": 1.2083333333333333,
+            "unpack_color_ms": 8.282583323307335
+          },
+          {
+            "append_ms": 0.03199998172931373,
+            "decode_ms": 0.07341668242588639,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 32.368541666073725,
+            "pack_color_ms": 1.0476666793692857,
+            "processing_ms": 41.57349999877624,
+            "pts": 1.25,
+            "unpack_color_ms": 8.157291653333232
+          },
+          {
+            "append_ms": 0.0321249826811254,
+            "decode_ms": 0.06945832865312696,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.46820831554942,
+            "pack_color_ms": 1.0343750182073563,
+            "processing_ms": 42.06325000268407,
+            "pts": 1.2916666666666667,
+            "unpack_color_ms": 8.560666668927297
+          },
+          {
+            "append_ms": 0.035708333598449826,
+            "decode_ms": 0.07370833191089332,
+            "encoder_wait_ms": 0.00045832712203264236,
+            "inference_ms": 33.55904167983681,
+            "pack_color_ms": 1.0800416639540344,
+            "processing_ms": 43.5472916578874,
+            "pts": 1.3333333333333333,
+            "unpack_color_ms": 8.908208314096555
+          },
+          {
+            "append_ms": 0.03529168316163123,
+            "decode_ms": 0.08729167166166008,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.64858332113363,
+            "pack_color_ms": 1.0466666717547923,
+            "processing_ms": 42.329999996582046,
+            "pts": 1.375,
+            "unpack_color_ms": 8.634750003693625
+          },
+          {
+            "append_ms": 0.03445835318416357,
+            "decode_ms": 0.08312499267049134,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.75820832257159,
+            "pack_color_ms": 1.0495000169612467,
+            "processing_ms": 41.49837500881404,
+            "pts": 1.4166666666666667,
+            "unpack_color_ms": 8.6906666692812
+          },
+          {
+            "append_ms": 0.03708334406837821,
+            "decode_ms": 0.07700000423938036,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.420125004136935,
+            "pack_color_ms": 1.07216666219756,
+            "processing_ms": 42.07599998335354,
+            "pts": 1.4583333333333333,
+            "unpack_color_ms": 8.583708317019045
+          },
+          {
+            "append_ms": 0.032499985536560416,
+            "decode_ms": 0.08366667316295207,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.623791670426726,
+            "pack_color_ms": 1.060124981449917,
+            "processing_ms": 41.06174997286871,
+            "pts": 1.5,
+            "unpack_color_ms": 8.377833320992067
+          },
+          {
+            "append_ms": 0.032249983632937074,
+            "decode_ms": 0.0781250128056854,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 32.79829167877324,
+            "pack_color_ms": 1.064833311829716,
+            "processing_ms": 42.303291644202545,
+            "pts": 1.5416666666666667,
+            "unpack_color_ms": 8.44016665359959
+          },
+          {
+            "append_ms": 0.03554168506525457,
+            "decode_ms": 0.075291667599231,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 31.78799999295734,
+            "pack_color_ms": 1.0641250119078904,
+            "processing_ms": 41.31195833906531,
+            "pts": 1.5833333333333333,
+            "unpack_color_ms": 8.459833334200084
+          },
+          {
+            "append_ms": 0.03254166222177446,
+            "decode_ms": 0.08566665928810835,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 31.853708322159946,
+            "pack_color_ms": 1.0512916778679937,
+            "processing_ms": 41.398208326427266,
+            "pts": 1.625,
+            "unpack_color_ms": 8.493208326399326
+          },
+          {
+            "append_ms": 0.030499999411404133,
+            "decode_ms": 0.07829166133888066,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.9012499821838,
+            "pack_color_ms": 1.0917083418462425,
+            "processing_ms": 41.41962499124929,
+            "pts": 1.6666666666666667,
+            "unpack_color_ms": 8.426666667219251
+          },
+          {
+            "append_ms": 0.035500008380040526,
+            "decode_ms": 0.08212501415982842,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 32.02266665175557,
+            "pack_color_ms": 1.0699583508539945,
+            "processing_ms": 41.49404168128967,
+            "pts": 1.7083333333333333,
+            "unpack_color_ms": 8.401416678680107
+          },
+          {
+            "append_ms": 0.034791650250554085,
+            "decode_ms": 0.07433333666995168,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.73912499914877,
+            "pack_color_ms": 1.120583328884095,
+            "processing_ms": 41.544375009834766,
+            "pts": 1.75,
+            "unpack_color_ms": 8.6846666818019
+          },
+          {
+            "append_ms": 0.03749999450519681,
+            "decode_ms": 0.07025001104921103,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.79708334594034,
+            "pack_color_ms": 1.0871249833144248,
+            "processing_ms": 42.570291669107974,
+            "pts": 1.7916666666666667,
+            "unpack_color_ms": 8.686083339853212
+          },
+          {
+            "append_ms": 0.0325833389069885,
+            "decode_ms": 0.08083332795649767,
+            "encoder_wait_ms": 0.0007083581294864416,
+            "inference_ms": 32.35500000300817,
+            "pack_color_ms": 1.170958305010572,
+            "processing_ms": 42.42066666483879,
+            "pts": 1.8333333333333333,
+            "unpack_color_ms": 8.894708356820047
+          },
+          {
+            "append_ms": 0.04470834392122924,
+            "decode_ms": 0.0578333274461329,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.569083337672055,
+            "pack_color_ms": 1.6427499940618873,
+            "processing_ms": 42.19737500534393,
+            "pts": 1.875,
+            "unpack_color_ms": 8.985541673609987
+          },
+          {
+            "append_ms": 0.03233333700336516,
+            "decode_ms": 0.0725416757632047,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.753416667925194,
+            "pack_color_ms": 1.1489999887999147,
+            "processing_ms": 42.050624993862584,
+            "pts": 1.9166666666666667,
+            "unpack_color_ms": 9.148208337137476
+          },
+          {
+            "append_ms": 0.035041681258007884,
+            "decode_ms": 0.07700000423938036,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.75958333304152,
+            "pack_color_ms": 1.06412498280406,
+            "processing_ms": 41.40562500106171,
+            "pts": 1.9583333333333333,
+            "unpack_color_ms": 8.581916685216129
+          }
+        ],
+        "fsrcnnx_cache_retries": 0,
+        "height": 720,
+        "output_conversion": "cpu-vimage",
+        "output_end_pts": 2,
+        "output_height": 1440,
+        "output_width": 2560,
+        "player_realtime": null,
+        "scope": "Sequential AVFoundation decode; FSRCNNX uses native NV12, PiperSR uses BGRA/BT709 to sRGB -> CPU RGB tensor packing -> Core ML GPU -> CPU unpack -> BT709 output pool -> H264 MOV. Video only, no display/audio/seek; not player realtime verification.",
+        "setup_ms": 87.39954166230746,
+        "source_fps": 24,
+        "stage_stats": {
+          "append_ms": {
+            "mean": 0.03620555637300842,
+            "p50": 0.03520832979120314,
+            "p95": 0.04570832243189216
+          },
+          "decode_ms": {
+            "mean": 0.07860277934620778,
+            "p50": 0.07700000423938036,
+            "p95": 0.09533332195132971
+          },
+          "encoder_wait_ms": {
+            "mean": 0.0006518553062859508,
+            "p50": 0.0006250047590583563,
+            "p95": 0.0008333299774676561
+          },
+          "inference_ms": {
+            "mean": 32.2901518510965,
+            "p50": 32.368541666073725,
+            "p95": 33.07758332812227
+          },
+          "pack_color_ms": {
+            "mean": 1.1089824094799243,
+            "p50": 1.071833336027339,
+            "p95": 1.2604166695382446
+          },
+          "processing_ms": {
+            "mean": 42.03253981670261,
+            "p50": 42.06325000268407,
+            "p95": 43.215458339545876
+          },
+          "unpack_color_ms": {
+            "mean": 8.633405556126187,
+            "p50": 8.60949998605065,
+            "p95": 9.148208337137476
+          }
+        },
+        "throughput_including_warmup_encode_fps": 23.223898439722618,
+        "wall_seconds_including_encoder_drain": 2.0668364583398215,
+        "warmup_frames_excluded_from_stage_stats": 3,
+        "width": 1280
+      },
+      "verification": {
+        "frame_count": 48,
+        "pts_match": true,
+        "stream": {
+          "width": 2560,
+          "height": 1440,
+          "color_space": "bt709",
+          "color_transfer": "bt709",
+          "color_primaries": "bt709",
+          "disposition": {
+            "default": 1,
+            "dub": 0,
+            "original": 0,
+            "comment": 0,
+            "lyrics": 0,
+            "karaoke": 0,
+            "forced": 0,
+            "hearing_impaired": 0,
+            "visual_impaired": 0,
+            "clean_effects": 0,
+            "attached_pic": 0,
+            "timed_thumbnails": 0,
+            "non_diegetic": 0,
+            "captions": 0,
+            "descriptions": 0,
+            "metadata": 0,
+            "dependent": 0,
+            "still_image": 0,
+            "multilayer": 0
+          },
+          "tags": {
+            "creation_time": "2026-11-19T02:20:06.000000Z",
+            "language": "und",
+            "handler_name": "Core Media Video",
+            "vendor_id": "[0][0][0][0]",
+            "encoder": "H.264"
+          }
+        }
+      }
+    },
+    "cpu-b": {
+      "measurement": {
+        "audio_included": false,
+        "backend": "pipersr-rgb-coreml-gpu",
+        "bounded_output_pool": 6,
+        "frames": 48,
+        "frames_detail": [
+          {
+            "append_ms": 4.584125010296702,
+            "decode_ms": 8.976833312772214,
+            "encoder_wait_ms": 0.0018333084881305695,
+            "inference_ms": 44.32200000155717,
+            "pack_color_ms": 7.646666665095836,
+            "processing_ms": 63.25979167013429,
+            "pts": 0,
+            "unpack_color_ms": 11.291125003481284
+          },
+          {
+            "append_ms": 0.04245832678861916,
+            "decode_ms": 0.08633331162855029,
+            "encoder_wait_ms": 0.0012499804142862558,
+            "inference_ms": 31.28162500797771,
+            "pack_color_ms": 1.581416669068858,
+            "processing_ms": 41.60820835386403,
+            "pts": 0.041666666666666664,
+            "unpack_color_ms": 8.745166676817462
+          },
+          {
+            "append_ms": 0.03520832979120314,
+            "decode_ms": 0.08620833978056908,
+            "encoder_wait_ms": 0.0007499766070395708,
+            "inference_ms": 31.62533332942985,
+            "pack_color_ms": 1.1038333468604833,
+            "processing_ms": 41.245166677981615,
+            "pts": 0.08333333333333333,
+            "unpack_color_ms": 8.516000001691282
+          },
+          {
+            "append_ms": 0.04562499816529453,
+            "decode_ms": 0.08858332876116037,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 32.573374977800995,
+            "pack_color_ms": 1.0389999952167273,
+            "processing_ms": 42.13616665219888,
+            "pts": 0.125,
+            "unpack_color_ms": 8.523791679181159
+          },
+          {
+            "append_ms": 0.0422916782554239,
+            "decode_ms": 0.13533333549275994,
+            "encoder_wait_ms": 0.0009583309292793274,
+            "inference_ms": 31.222458346746862,
+            "pack_color_ms": 1.0954999888781458,
+            "processing_ms": 41.0824166610837,
+            "pts": 0.16666666666666666,
+            "unpack_color_ms": 8.76445832545869
+          },
+          {
+            "append_ms": 0.038124999264255166,
+            "decode_ms": 0.09129164391197264,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 32.776041654869914,
+            "pack_color_ms": 1.056541659636423,
+            "processing_ms": 42.815249995328486,
+            "pts": 0.20833333333333334,
+            "unpack_color_ms": 8.982666680822149
+          },
+          {
+            "append_ms": 0.04099999205209315,
+            "decode_ms": 0.09633332956582308,
+            "encoder_wait_ms": 0.0008749775588512421,
+            "inference_ms": 31.727791647426784,
+            "pack_color_ms": 1.7187916673719883,
+            "processing_ms": 42.04245831351727,
+            "pts": 0.25,
+            "unpack_color_ms": 8.5958749987185
+          },
+          {
+            "append_ms": 0.033833348425105214,
+            "decode_ms": 0.07525002001784742,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.64324999670498,
+            "pack_color_ms": 1.0800833406392485,
+            "processing_ms": 41.21179168578237,
+            "pts": 0.2916666666666667,
+            "unpack_color_ms": 8.488458348438144
+          },
+          {
+            "append_ms": 0.03912497777491808,
+            "decode_ms": 0.0914999982342124,
+            "encoder_wait_ms": 0.0004999747034162283,
+            "inference_ms": 31.713249976746738,
+            "pack_color_ms": 1.87462501344271,
+            "processing_ms": 42.49583333148621,
+            "pts": 0.3333333333333333,
+            "unpack_color_ms": 8.907958341296762
+          },
+          {
+            "append_ms": 0.036666664527729154,
+            "decode_ms": 0.09545832290314138,
+            "encoder_wait_ms": 0.0007916532922536135,
+            "inference_ms": 31.67808332364075,
+            "pack_color_ms": 1.118833344662562,
+            "processing_ms": 41.93562499131076,
+            "pts": 0.375,
+            "unpack_color_ms": 9.13870832300745
+          },
+          {
+            "append_ms": 0.036124984035268426,
+            "decode_ms": 0.07629164610989392,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 31.34275000775233,
+            "pack_color_ms": 1.0762083111330867,
+            "processing_ms": 41.660166665678844,
+            "pts": 0.4166666666666667,
+            "unpack_color_ms": 9.241208346793428
+          },
+          {
+            "append_ms": 0.03649998689070344,
+            "decode_ms": 0.07116666529327631,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 31.329500023275614,
+            "pack_color_ms": 1.0577083157841116,
+            "processing_ms": 41.33016665582545,
+            "pts": 0.4583333333333333,
+            "unpack_color_ms": 8.942958316765726
+          },
+          {
+            "append_ms": 0.036999990697950125,
+            "decode_ms": 0.09745833813212812,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 31.829333340283483,
+            "pack_color_ms": 1.073541643563658,
+            "processing_ms": 42.13958332547918,
+            "pts": 0.5,
+            "unpack_color_ms": 9.236708341632038
+          },
+          {
+            "append_ms": 0.03541665500961244,
+            "decode_ms": 0.06837499677203596,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.06083333841525,
+            "pack_color_ms": 1.0678750113584101,
+            "processing_ms": 41.039041680051014,
+            "pts": 0.5416666666666666,
+            "unpack_color_ms": 8.910333330277354
+          },
+          {
+            "append_ms": 0.039000005926936865,
+            "decode_ms": 0.0819999841041863,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 32.184749987209216,
+            "pack_color_ms": 1.1169166828040034,
+            "processing_ms": 42.1805833466351,
+            "pts": 0.5833333333333334,
+            "unpack_color_ms": 8.878916676621884
+          },
+          {
+            "append_ms": 0.03600001218728721,
+            "decode_ms": 0.0862916640471667,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.237708335742354,
+            "pack_color_ms": 1.1088333558291197,
+            "processing_ms": 41.750041680643335,
+            "pts": 0.625,
+            "unpack_color_ms": 8.403499989071861
+          },
+          {
+            "append_ms": 0.03441667649894953,
+            "decode_ms": 0.0832916412036866,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 31.955249985912815,
+            "pack_color_ms": 1.1349999986123294,
+            "processing_ms": 41.81949998019263,
+            "pts": 0.6666666666666666,
+            "unpack_color_ms": 8.729249995667487
+          },
+          {
+            "append_ms": 0.0340833212248981,
+            "decode_ms": 0.07133331382647157,
+            "encoder_wait_ms": 0.0007499766070395708,
+            "inference_ms": 32.25162500166334,
+            "pack_color_ms": 1.0614166676532477,
+            "processing_ms": 41.421791655011475,
+            "pts": 0.7083333333333334,
+            "unpack_color_ms": 8.108749985694885
+          },
+          {
+            "append_ms": 0.0317083322443068,
+            "decode_ms": 0.07762500899843872,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.264749985188246,
+            "pack_color_ms": 1.2139583413954824,
+            "processing_ms": 41.5389166737441,
+            "pts": 0.75,
+            "unpack_color_ms": 8.06020834716037
+          },
+          {
+            "append_ms": 0.03541665500961244,
+            "decode_ms": 0.0765833246987313,
+            "encoder_wait_ms": 0.0004583562258630991,
+            "inference_ms": 32.22245833603665,
+            "pack_color_ms": 1.066750002792105,
+            "processing_ms": 41.37587497825734,
+            "pts": 0.7916666666666666,
+            "unpack_color_ms": 8.086666639428586
+          },
+          {
+            "append_ms": 0.036583340261131525,
+            "decode_ms": 0.08208333747461438,
+            "encoder_wait_ms": 0.0005416804924607277,
+            "inference_ms": 32.596750010270625,
+            "pack_color_ms": 1.0650833137333393,
+            "processing_ms": 41.99845832772553,
+            "pts": 0.8333333333333334,
+            "unpack_color_ms": 8.336625003721565
+          },
+          {
+            "append_ms": 0.0349583278875798,
+            "decode_ms": 0.08895833161659539,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 32.59595832787454,
+            "pack_color_ms": 1.0572083410806954,
+            "processing_ms": 41.708125005243346,
+            "pts": 0.875,
+            "unpack_color_ms": 8.05495833628811
+          },
+          {
+            "append_ms": 0.03433332312852144,
+            "decode_ms": 0.07695835665799677,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 32.3836249881424,
+            "pack_color_ms": 1.038374990457669,
+            "processing_ms": 41.62412497680634,
+            "pts": 0.9166666666666666,
+            "unpack_color_ms": 8.202124998206273
+          },
+          {
+            "append_ms": 0.03808335168287158,
+            "decode_ms": 0.07820833707228303,
+            "encoder_wait_ms": 0.00045832712203264236,
+            "inference_ms": 32.74941665586084,
+            "pack_color_ms": 1.037333335261792,
+            "processing_ms": 41.821999999228865,
+            "pts": 0.9583333333333334,
+            "unpack_color_ms": 8.035250008106232
+          },
+          {
+            "append_ms": 0.033166666980832815,
+            "decode_ms": 0.10049997945316136,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 33.622791641391814,
+            "pack_color_ms": 1.1307500244583935,
+            "processing_ms": 43.69433334795758,
+            "pts": 1,
+            "unpack_color_ms": 8.940791682107374
+          },
+          {
+            "append_ms": 0.033458316465839744,
+            "decode_ms": 0.08074997458606958,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 33.09137502219528,
+            "pack_color_ms": 1.0747916530817747,
+            "processing_ms": 42.697166674770415,
+            "pts": 1.0416666666666667,
+            "unpack_color_ms": 8.53099999949336
+          },
+          {
+            "append_ms": 0.03274998744018376,
+            "decode_ms": 0.07966667180880904,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 32.43733334238641,
+            "pack_color_ms": 1.0602499824017286,
+            "processing_ms": 42.0625833212398,
+            "pts": 1.0833333333333333,
+            "unpack_color_ms": 8.564999996451661
+          },
+          {
+            "append_ms": 0.03287498839199543,
+            "decode_ms": 0.07562502287328243,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.30091667501256,
+            "pack_color_ms": 1.0686666646506637,
+            "processing_ms": 41.73937501036562,
+            "pts": 1.125,
+            "unpack_color_ms": 8.369791670702398
+          },
+          {
+            "append_ms": 0.039958307752385736,
+            "decode_ms": 0.0815833336673677,
+            "encoder_wait_ms": 0.0006249756552278996,
+            "inference_ms": 31.972166674677283,
+            "pack_color_ms": 1.0303749877493829,
+            "processing_ms": 41.73033332335763,
+            "pts": 1.1666666666666667,
+            "unpack_color_ms": 8.727791660930961
+          },
+          {
+            "append_ms": 0.0340833212248981,
+            "decode_ms": 0.08141665603034198,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 31.867541663814336,
+            "pack_color_ms": 1.1702500050887465,
+            "processing_ms": 41.61925002699718,
+            "pts": 1.2083333333333333,
+            "unpack_color_ms": 8.581458358094096
+          },
+          {
+            "append_ms": 0.03491668030619621,
+            "decode_ms": 0.07833330892026424,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.791250017704442,
+            "pack_color_ms": 1.0364999761804938,
+            "processing_ms": 41.4747083268594,
+            "pts": 1.25,
+            "unpack_color_ms": 8.646958332974464
+          },
+          {
+            "append_ms": 0.03520832979120314,
+            "decode_ms": 0.07391668623313308,
+            "encoder_wait_ms": 0.0007916532922536135,
+            "inference_ms": 31.833083339734003,
+            "pack_color_ms": 1.0549583239480853,
+            "processing_ms": 41.50066667352803,
+            "pts": 1.2916666666666667,
+            "unpack_color_ms": 8.612625009845942
+          },
+          {
+            "append_ms": 0.03274998744018376,
+            "decode_ms": 0.08508333121426404,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.72862499579787,
+            "pack_color_ms": 1.0900416527874768,
+            "processing_ms": 42.35254166997038,
+            "pts": 1.3333333333333333,
+            "unpack_color_ms": 8.533875021385029
+          },
+          {
+            "append_ms": 0.03979165921919048,
+            "decode_ms": 0.07229167385958135,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 33.1810416537337,
+            "pack_color_ms": 1.6060416819527745,
+            "processing_ms": 43.39312500087544,
+            "pts": 1.375,
+            "unpack_color_ms": 8.606041665188968
+          },
+          {
+            "append_ms": 0.040541664930060506,
+            "decode_ms": 0.07374997949227691,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 31.427541689481586,
+            "pack_color_ms": 1.0513333254493773,
+            "processing_ms": 41.61316665704362,
+            "pts": 1.4166666666666667,
+            "unpack_color_ms": 9.134291642112657
+          },
+          {
+            "append_ms": 0.038541649701073766,
+            "decode_ms": 0.0709999876562506,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.122249987674877,
+            "pack_color_ms": 1.1312499991618097,
+            "processing_ms": 41.650416649645194,
+            "pts": 1.4583333333333333,
+            "unpack_color_ms": 9.396916662808508
+          },
+          {
+            "append_ms": 0.03541665500961244,
+            "decode_ms": 0.07162499241530895,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.779375003883615,
+            "pack_color_ms": 1.0975833283737302,
+            "processing_ms": 42.00487499474548,
+            "pts": 1.5,
+            "unpack_color_ms": 8.127916662488133
+          },
+          {
+            "append_ms": 0.03308331361040473,
+            "decode_ms": 0.07483334047719836,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 32.28870831662789,
+            "pack_color_ms": 1.1428333236835897,
+            "processing_ms": 41.531916649546474,
+            "pts": 1.5416666666666667,
+            "unpack_color_ms": 8.100375009234995
+          },
+          {
+            "append_ms": 0.035583332646638155,
+            "decode_ms": 0.08154168608598411,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.263458328088745,
+            "pack_color_ms": 1.054708322044462,
+            "processing_ms": 41.82258332730271,
+            "pts": 1.5833333333333333,
+            "unpack_color_ms": 8.504416677169502
+          },
+          {
+            "append_ms": 0.03358334652148187,
+            "decode_ms": 0.07237499812617898,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.1468333422672,
+            "pack_color_ms": 1.1062916601076722,
+            "processing_ms": 41.53841666993685,
+            "pts": 1.625,
+            "unpack_color_ms": 8.285291667561978
+          },
+          {
+            "append_ms": 0.03358334652148187,
+            "decode_ms": 0.08191665983758867,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 32.72754166391678,
+            "pack_color_ms": 1.0542499949224293,
+            "processing_ms": 41.63054167293012,
+            "pts": 1.6666666666666667,
+            "unpack_color_ms": 7.8487500140909106
+          },
+          {
+            "append_ms": 0.03374999505467713,
+            "decode_ms": 0.0709999876562506,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 33.38095833896659,
+            "pack_color_ms": 1.1259583407081664,
+            "processing_ms": 43.4312500001397,
+            "pts": 1.7083333333333333,
+            "unpack_color_ms": 8.924333320464939
+          },
+          {
+            "append_ms": 0.03395832027308643,
+            "decode_ms": 0.07033333531580865,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.552999997278675,
+            "pack_color_ms": 1.043166674207896,
+            "processing_ms": 42.207416670862585,
+            "pts": 1.75,
+            "unpack_color_ms": 8.611249999376014
+          },
+          {
+            "append_ms": 0.04212500061839819,
+            "decode_ms": 0.065166677813977,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.469041674630716,
+            "pack_color_ms": 1.0695833479985595,
+            "processing_ms": 42.47704168665223,
+            "pts": 1.7916666666666667,
+            "unpack_color_ms": 8.938416664022952
+          },
+          {
+            "append_ms": 0.03300001844763756,
+            "decode_ms": 0.09145832154899836,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.58304164046422,
+            "pack_color_ms": 1.0478333570063114,
+            "processing_ms": 42.086666682735085,
+            "pts": 1.8333333333333333,
+            "unpack_color_ms": 8.455791685264558
+          },
+          {
+            "append_ms": 0.032708310754969716,
+            "decode_ms": 0.08079165127128363,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 32.62541667209007,
+            "pack_color_ms": 1.073583320248872,
+            "processing_ms": 42.202374985208735,
+            "pts": 1.875,
+            "unpack_color_ms": 8.503374992869794
+          },
+          {
+            "append_ms": 0.03729166928678751,
+            "decode_ms": 0.07158331573009491,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 31.425499997567385,
+            "pack_color_ms": 1.0378750157542527,
+            "processing_ms": 41.16095835343003,
+            "pts": 1.9166666666666667,
+            "unpack_color_ms": 8.697583340108395
+          },
+          {
+            "append_ms": 0.035666656913235784,
+            "decode_ms": 0.07558334618806839,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.98529167659581,
+            "pack_color_ms": 1.068874989869073,
+            "processing_ms": 43.05183331598528,
+            "pts": 1.9583333333333333,
+            "unpack_color_ms": 8.997666649520397
+          }
+        ],
+        "fsrcnnx_cache_retries": 0,
+        "height": 720,
+        "output_conversion": "cpu-vimage",
+        "output_end_pts": 2,
+        "output_height": 1440,
+        "output_width": 2560,
+        "player_realtime": null,
+        "scope": "Sequential AVFoundation decode; FSRCNNX uses native NV12, PiperSR uses BGRA/BT709 to sRGB -> CPU RGB tensor packing -> Core ML GPU -> selected output conversion -> BT709 output pool -> H264 MOV. Video only, no display/audio/seek; not player realtime verification.",
+        "setup_ms": 101.57233334030025,
+        "source_fps": 24,
+        "stage_stats": {
+          "append_ms": {
+            "mean": 0.03609073658784231,
+            "p50": 0.03541665500961244,
+            "p95": 0.04212500061839819
+          },
+          "decode_ms": {
+            "mean": 0.08116666318124367,
+            "p50": 0.07833330892026424,
+            "p95": 0.09745833813212812
+          },
+          "encoder_wait_ms": {
+            "mean": 0.0006333329818314976,
+            "p50": 0.0006249756552278996,
+            "p95": 0.0008333299774676561
+          },
+          "inference_ms": {
+            "mean": 32.22095648007881,
+            "p50": 32.263458328088745,
+            "p95": 33.1810416537337
+          },
+          "pack_color_ms": {
+            "mean": 1.1241629616253905,
+            "p50": 1.0695833479985595,
+            "p95": 1.6060416819527745
+          },
+          "processing_ms": {
+            "mean": 41.951143517184796,
+            "p50": 41.81949998019263,
+            "p95": 43.39312500087544
+          },
+          "unpack_color_ms": {
+            "mean": 8.606024075480592,
+            "p50": 8.5958749987185,
+            "p95": 9.236708341632038
+          }
+        },
+        "throughput_including_warmup_encode_fps": 23.223090380300228,
+        "wall_seconds_including_encoder_drain": 2.066908374981722,
+        "warmup_frames_excluded_from_stage_stats": 3,
+        "width": 1280
+      },
+      "verification": {
+        "frame_count": 48,
+        "pts_match": true,
+        "stream": {
+          "width": 2560,
+          "height": 1440,
+          "color_space": "bt709",
+          "color_transfer": "bt709",
+          "color_primaries": "bt709",
+          "disposition": {
+            "default": 1,
+            "dub": 0,
+            "original": 0,
+            "comment": 0,
+            "lyrics": 0,
+            "karaoke": 0,
+            "forced": 0,
+            "hearing_impaired": 0,
+            "visual_impaired": 0,
+            "clean_effects": 0,
+            "attached_pic": 0,
+            "timed_thumbnails": 0,
+            "non_diegetic": 0,
+            "captions": 0,
+            "descriptions": 0,
+            "metadata": 0,
+            "dependent": 0,
+            "still_image": 0,
+            "multilayer": 0
+          },
+          "tags": {
+            "creation_time": "2026-11-19T02:20:40.000000Z",
+            "language": "und",
+            "handler_name": "Core Media Video",
+            "vendor_id": "[0][0][0][0]",
+            "encoder": "H.264"
+          }
+        }
+      }
+    },
+    "metal-b": {
+      "measurement": {
+        "audio_included": false,
+        "backend": "pipersr-rgb-coreml-gpu",
+        "bounded_output_pool": 6,
+        "frames": 48,
+        "frames_detail": [
+          {
+            "append_ms": 4.695416690083221,
+            "decode_ms": 9.103916672756895,
+            "encoder_wait_ms": 0.0014583347365260124,
+            "inference_ms": 44.870874990010634,
+            "pack_color_ms": 6.177416682476178,
+            "processing_ms": 57.982541678939015,
+            "pts": 0,
+            "unpack_color_ms": 6.934250006452203
+          },
+          {
+            "append_ms": 0.03899997682310641,
+            "decode_ms": 0.08920833352021873,
+            "encoder_wait_ms": 0.001541659003123641,
+            "inference_ms": 32.54954167641699,
+            "pack_color_ms": 1.215875003254041,
+            "processing_ms": 37.8514583571814,
+            "pts": 0.041666666666666664,
+            "unpack_color_ms": 4.086041677510366
+          },
+          {
+            "append_ms": 0.037124991649761796,
+            "decode_ms": 0.08812500163912773,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 31.547208345727995,
+            "pack_color_ms": 1.0840416653081775,
+            "processing_ms": 37.23162499954924,
+            "pts": 0.08333333333333333,
+            "unpack_color_ms": 4.600374988513067
+          },
+          {
+            "append_ms": 0.03341666888445616,
+            "decode_ms": 0.0996666494756937,
+            "encoder_wait_ms": 0.0010833318810909986,
+            "inference_ms": 32.469249999849126,
+            "pack_color_ms": 1.118875021347776,
+            "processing_ms": 37.74779167724773,
+            "pts": 0.125,
+            "unpack_color_ms": 4.159666656050831
+          },
+          {
+            "append_ms": 0.032958341762423515,
+            "decode_ms": 0.09087499347515404,
+            "encoder_wait_ms": 0.0007500057108700275,
+            "inference_ms": 31.629166653146967,
+            "pack_color_ms": 1.047166675562039,
+            "processing_ms": 37.08375000860542,
+            "pts": 0.16666666666666666,
+            "unpack_color_ms": 4.407416679896414
+          },
+          {
+            "append_ms": 0.03295831265859306,
+            "decode_ms": 0.08079165127128363,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 32.45458332821727,
+            "pack_color_ms": 1.0082499939016998,
+            "processing_ms": 37.411416647955775,
+            "pts": 0.20833333333333334,
+            "unpack_color_ms": 3.9485833258368075
+          },
+          {
+            "append_ms": 0.032166659366339445,
+            "decode_ms": 0.08104165317490697,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 31.592458341037855,
+            "pack_color_ms": 1.0368333314545453,
+            "processing_ms": 36.51970834471285,
+            "pts": 0.25,
+            "unpack_color_ms": 3.8904166722204536
+          },
+          {
+            "append_ms": 0.032625015592202544,
+            "decode_ms": 0.08341667125932872,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.330166664905846,
+            "pack_color_ms": 1.051458326401189,
+            "processing_ms": 37.74612498818897,
+            "pts": 0.2916666666666667,
+            "unpack_color_ms": 4.364499996881932
+          },
+          {
+            "append_ms": 0.03479167935438454,
+            "decode_ms": 0.08904168498702347,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.85395832406357,
+            "pack_color_ms": 1.0523750097490847,
+            "processing_ms": 37.02108334982768,
+            "pts": 0.3333333333333333,
+            "unpack_color_ms": 4.114750016015023
+          },
+          {
+            "append_ms": 0.02983334707096219,
+            "decode_ms": 0.06399999256245792,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.2955833398737,
+            "pack_color_ms": 1.1224999907426536,
+            "processing_ms": 37.742458313005045,
+            "pts": 0.375,
+            "unpack_color_ms": 4.32437498238869
+          },
+          {
+            "append_ms": 0.031958334147930145,
+            "decode_ms": 0.07033333531580865,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 31.899249996058643,
+            "pack_color_ms": 1.046708319336176,
+            "processing_ms": 37.180958315730095,
+            "pts": 0.4166666666666667,
+            "unpack_color_ms": 4.235000000335276
+          },
+          {
+            "append_ms": 0.03354166983626783,
+            "decode_ms": 0.06654165918007493,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 30.919083335902542,
+            "pack_color_ms": 1.017416681861505,
+            "processing_ms": 36.086708336370066,
+            "pts": 0.4583333333333333,
+            "unpack_color_ms": 4.150208318606019
+          },
+          {
+            "append_ms": 0.033249991247430444,
+            "decode_ms": 0.06679166108369827,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.61899997596629,
+            "pack_color_ms": 1.0200833494309336,
+            "processing_ms": 38.54500001762062,
+            "pts": 0.5,
+            "unpack_color_ms": 4.9059166922234
+          },
+          {
+            "append_ms": 0.03166665555909276,
+            "decode_ms": 0.06933332770131528,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.6211666688323,
+            "pack_color_ms": 1.047541678417474,
+            "processing_ms": 37.726916663814336,
+            "pts": 0.5416666666666666,
+            "unpack_color_ms": 4.05820831656456
+          },
+          {
+            "append_ms": 0.03620833740569651,
+            "decode_ms": 0.07520831422880292,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 31.788708351086825,
+            "pack_color_ms": 1.1284583306405693,
+            "processing_ms": 36.88295834581368,
+            "pts": 0.5833333333333334,
+            "unpack_color_ms": 3.9657916640862823
+          },
+          {
+            "append_ms": 0.04149999585933983,
+            "decode_ms": 0.06649998249486089,
+            "encoder_wait_ms": 0.0007083290256559849,
+            "inference_ms": 32.59966665063985,
+            "pack_color_ms": 1.0210000036749989,
+            "processing_ms": 37.686041672714055,
+            "pts": 0.625,
+            "unpack_color_ms": 4.065375018399209
+          },
+          {
+            "append_ms": 0.03166665555909276,
+            "decode_ms": 0.0668749853502959,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 33.47650001524016,
+            "pack_color_ms": 1.0802083415910602,
+            "processing_ms": 38.778916670707986,
+            "pts": 0.6666666666666666,
+            "unpack_color_ms": 4.222208313876763
+          },
+          {
+            "append_ms": 0.040416663978248835,
+            "decode_ms": 0.06833332008682191,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.93470834614709,
+            "pack_color_ms": 1.0723333398345858,
+            "processing_ms": 39.007208339171484,
+            "pts": 0.7083333333333334,
+            "unpack_color_ms": 5.000166653189808
+          },
+          {
+            "append_ms": 0.035166682209819555,
+            "decode_ms": 0.07154166814871132,
+            "encoder_wait_ms": 0.0007916823960840702,
+            "inference_ms": 31.03616667794995,
+            "pack_color_ms": 1.1935416550841182,
+            "processing_ms": 36.631249997299165,
+            "pts": 0.75,
+            "unpack_color_ms": 4.401541664265096
+          },
+          {
+            "append_ms": 0.0358333345502615,
+            "decode_ms": 0.056125019909814,
+            "encoder_wait_ms": 0.0006249756552278996,
+            "inference_ms": 31.816708331461996,
+            "pack_color_ms": 1.1310833506286144,
+            "processing_ms": 37.01675002230331,
+            "pts": 0.7916666666666666,
+            "unpack_color_ms": 4.068958340212703
+          },
+          {
+            "append_ms": 0.03070835373364389,
+            "decode_ms": 0.08462500409223139,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 31.622499984223396,
+            "pack_color_ms": 1.121750014135614,
+            "processing_ms": 36.633708339650184,
+            "pts": 0.8333333333333334,
+            "unpack_color_ms": 3.8894583412911743
+          },
+          {
+            "append_ms": 0.0317083322443068,
+            "decode_ms": 0.07316668052226305,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 32.3822500067763,
+            "pack_color_ms": 1.012458320474252,
+            "processing_ms": 37.36437499173917,
+            "pts": 0.875,
+            "unpack_color_ms": 3.9696666644886136
+          },
+          {
+            "append_ms": 0.03487500362098217,
+            "decode_ms": 0.07533334428444505,
+            "encoder_wait_ms": 0.0006666523404419422,
+            "inference_ms": 31.62566665560007,
+            "pack_color_ms": 1.0872916609514505,
+            "processing_ms": 36.783958319574594,
+            "pts": 0.9166666666666666,
+            "unpack_color_ms": 4.071000003023073
+          },
+          {
+            "append_ms": 0.030750001315027475,
+            "decode_ms": 0.07300000288523734,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.86395833129063,
+            "pack_color_ms": 1.037708338117227,
+            "processing_ms": 37.89083333685994,
+            "pts": 0.9583333333333334,
+            "unpack_color_ms": 3.989166667452082
+          },
+          {
+            "append_ms": 0.03266666317358613,
+            "decode_ms": 0.06962500629015267,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 31.750416674185544,
+            "pack_color_ms": 1.0541249939706177,
+            "processing_ms": 36.81191668147221,
+            "pts": 1,
+            "unpack_color_ms": 4.00737501331605
+          },
+          {
+            "append_ms": 0.032416690373793244,
+            "decode_ms": 0.06629165727645159,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.496916654054075,
+            "pack_color_ms": 1.0705416789278388,
+            "processing_ms": 37.59087499929592,
+            "pts": 1.0416666666666667,
+            "unpack_color_ms": 4.023416666314006
+          },
+          {
+            "append_ms": 0.03054164699278772,
+            "decode_ms": 0.07449998520314693,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.723833322757855,
+            "pack_color_ms": 1.051500003086403,
+            "processing_ms": 36.8096666643396,
+            "pts": 1.0833333333333333,
+            "unpack_color_ms": 4.034333338495344
+          },
+          {
+            "append_ms": 0.031041650800034404,
+            "decode_ms": 0.05775000317953527,
+            "encoder_wait_ms": 0.000541651388630271,
+            "inference_ms": 32.697541668312624,
+            "pack_color_ms": 1.0672500065993518,
+            "processing_ms": 37.8340833412949,
+            "pts": 1.125,
+            "unpack_color_ms": 4.069291666382924
+          },
+          {
+            "append_ms": 0.034249998861923814,
+            "decode_ms": 0.06808331818319857,
+            "encoder_wait_ms": 0.0005833571776747704,
+            "inference_ms": 31.51425000396557,
+            "pack_color_ms": 1.0424583160784096,
+            "processing_ms": 36.49595833849162,
+            "pts": 1.1666666666666667,
+            "unpack_color_ms": 3.9392500184476376
+          },
+          {
+            "append_ms": 0.030750001315027475,
+            "decode_ms": 0.07241667481139302,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.979166659060866,
+            "pack_color_ms": 1.0141250095330179,
+            "processing_ms": 38.04574999958277,
+            "pts": 1.2083333333333333,
+            "unpack_color_ms": 4.052458330988884
+          },
+          {
+            "append_ms": 0.0312916818074882,
+            "decode_ms": 0.06791666965000331,
+            "encoder_wait_ms": 0.0007916823960840702,
+            "inference_ms": 31.776166666531935,
+            "pack_color_ms": 1.0525000107008964,
+            "processing_ms": 36.81287501240149,
+            "pts": 1.25,
+            "unpack_color_ms": 3.9842083351686597
+          },
+          {
+            "append_ms": 0.030208320822566748,
+            "decode_ms": 0.06266665877774358,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.4818333319854,
+            "pack_color_ms": 1.0291249782312661,
+            "processing_ms": 37.20479164621793,
+            "pts": 1.2916666666666667,
+            "unpack_color_ms": 3.693833336001262
+          },
+          {
+            "append_ms": 0.028083333745598793,
+            "decode_ms": 0.07558334618806839,
+            "encoder_wait_ms": 0.0005416804924607277,
+            "inference_ms": 32.66179165802896,
+            "pack_color_ms": 1.0752083326224238,
+            "processing_ms": 37.70700001041405,
+            "pts": 1.3333333333333333,
+            "unpack_color_ms": 3.970000019762665
+          },
+          {
+            "append_ms": 0.03137500607408583,
+            "decode_ms": 0.07325000478886068,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 32.1807500149589,
+            "pack_color_ms": 1.0270416678395122,
+            "processing_ms": 37.68537499126978,
+            "pts": 1.375,
+            "unpack_color_ms": 4.477583308471367
+          },
+          {
+            "append_ms": 0.033291667932644486,
+            "decode_ms": 0.07412501145154238,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.696291669504717,
+            "pack_color_ms": 1.0595833300612867,
+            "processing_ms": 36.688416672404855,
+            "pts": 1.4166666666666667,
+            "unpack_color_ms": 3.932541672838852
+          },
+          {
+            "append_ms": 0.03145833034068346,
+            "decode_ms": 0.07558331708423793,
+            "encoder_wait_ms": 0.0007916532922536135,
+            "inference_ms": 32.79425000073388,
+            "pack_color_ms": 1.149291667388752,
+            "processing_ms": 38.2276666641701,
+            "pts": 1.4583333333333333,
+            "unpack_color_ms": 4.284124996047467
+          },
+          {
+            "append_ms": 0.029416667530313134,
+            "decode_ms": 0.07366668432950974,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 31.690291682025418,
+            "pack_color_ms": 1.0516666516195983,
+            "processing_ms": 36.857416649581864,
+            "pts": 1.5,
+            "unpack_color_ms": 4.1154583159368485
+          },
+          {
+            "append_ms": 0.030333350878208876,
+            "decode_ms": 0.07891666609793901,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.42991666775197,
+            "pack_color_ms": 1.0417916637379676,
+            "processing_ms": 37.82550001051277,
+            "pts": 1.5416666666666667,
+            "unpack_color_ms": 4.353791679022834
+          },
+          {
+            "append_ms": 0.0338749960064888,
+            "decode_ms": 0.06916665006428957,
+            "encoder_wait_ms": 0.0005416804924607277,
+            "inference_ms": 31.758499972056597,
+            "pack_color_ms": 1.0360833548475057,
+            "processing_ms": 36.68483335059136,
+            "pts": 1.5833333333333333,
+            "unpack_color_ms": 3.8902500236872584
+          },
+          {
+            "append_ms": 0.02824998227879405,
+            "decode_ms": 0.07929166895337403,
+            "encoder_wait_ms": 0.0005833280738443136,
+            "inference_ms": 32.27816667640582,
+            "pack_color_ms": 1.0664166475180537,
+            "processing_ms": 37.01874997932464,
+            "pts": 1.625,
+            "unpack_color_ms": 3.674166655400768
+          },
+          {
+            "append_ms": 0.0325833389069885,
+            "decode_ms": 0.06620833300985396,
+            "encoder_wait_ms": 0.0004583562258630991,
+            "inference_ms": 32.56616665748879,
+            "pack_color_ms": 1.0182500118389726,
+            "processing_ms": 38.0775416851975,
+            "pts": 1.6666666666666667,
+            "unpack_color_ms": 4.493125015869737
+          },
+          {
+            "append_ms": 0.0323750136885792,
+            "decode_ms": 0.06849999772384763,
+            "encoder_wait_ms": 0.0008333299774676561,
+            "inference_ms": 32.49537499505095,
+            "pack_color_ms": 1.0187083389610052,
+            "processing_ms": 37.77879165136255,
+            "pts": 1.7083333333333333,
+            "unpack_color_ms": 4.264708317350596
+          },
+          {
+            "append_ms": 0.031958334147930145,
+            "decode_ms": 0.07391665712930262,
+            "encoder_wait_ms": 0.000500003807246685,
+            "inference_ms": 31.705625005997717,
+            "pack_color_ms": 1.056166656780988,
+            "processing_ms": 37.46999998111278,
+            "pts": 1.75,
+            "unpack_color_ms": 4.708208318334073
+          },
+          {
+            "append_ms": 0.034041673643514514,
+            "decode_ms": 0.07445833762176335,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 32.507208350580186,
+            "pack_color_ms": 1.1834583128802478,
+            "processing_ms": 38.095708325272426,
+            "pts": 1.7916666666666667,
+            "unpack_color_ms": 4.4050416618119925
+          },
+          {
+            "append_ms": 0.03312501939944923,
+            "decode_ms": 0.06900000153109431,
+            "encoder_wait_ms": 0.0006250047590583563,
+            "inference_ms": 33.47241668961942,
+            "pack_color_ms": 1.06637499993667,
+            "processing_ms": 38.62012500758283,
+            "pts": 1.8333333333333333,
+            "unpack_color_ms": 4.081333318026736
+          },
+          {
+            "append_ms": 0.03229168942198157,
+            "decode_ms": 0.0772500061430037,
+            "encoder_wait_ms": 0.0005416804924607277,
+            "inference_ms": 34.18104167212732,
+            "pack_color_ms": 1.2644583184737712,
+            "processing_ms": 39.976333326194435,
+            "pts": 1.875,
+            "unpack_color_ms": 4.530833335593343
+          },
+          {
+            "append_ms": 0.034583325032144785,
+            "decode_ms": 0.08379167411476374,
+            "encoder_wait_ms": 0.000666681444272399,
+            "inference_ms": 33.809499989729375,
+            "pack_color_ms": 1.0430416732560843,
+            "processing_ms": 38.89812499983236,
+            "pts": 1.9166666666666667,
+            "unpack_color_ms": 4.045583336846903
+          },
+          {
+            "append_ms": 0.033958349376916885,
+            "decode_ms": 0.05541666178032756,
+            "encoder_wait_ms": 0.0004999747034162283,
+            "inference_ms": 33.14970832434483,
+            "pack_color_ms": 1.6837916627991945,
+            "processing_ms": 39.44166665314697,
+            "pts": 1.9583333333333333,
+            "unpack_color_ms": 4.608166666002944
+          }
+        ],
+        "fsrcnnx_cache_retries": 0,
+        "height": 720,
+        "output_conversion": "metal-upload",
+        "output_end_pts": 2,
+        "output_height": 1440,
+        "output_width": 2560,
+        "player_realtime": null,
+        "scope": "Sequential AVFoundation decode; FSRCNNX uses native NV12, PiperSR uses BGRA/BT709 to sRGB -> CPU RGB tensor packing -> Core ML GPU -> selected output conversion -> BT709 output pool -> H264 MOV. Video only, no display/audio/seek; not player realtime verification.",
+        "setup_ms": 419.2225000006147,
+        "source_fps": 24,
+        "stage_stats": {
+          "append_ms": {
+            "mean": 0.03271481707795627,
+            "p50": 0.032416690373793244,
+            "p95": 0.03620833740569651
+          },
+          "decode_ms": {
+            "mean": 0.07288703539719184,
+            "p50": 0.07300000288523734,
+            "p95": 0.08904168498702347
+          },
+          "encoder_wait_ms": {
+            "mean": 0.0006296303278456131,
+            "p50": 0.0006250047590583563,
+            "p95": 0.0008333299774676561
+          },
+          "inference_ms": {
+            "mean": 32.302836110789535,
+            "p50": 32.3822500067763,
+            "p95": 33.47650001524016
+          },
+          "pack_color_ms": {
+            "mean": 1.081733333800609,
+            "p50": 1.0523750097490847,
+            "p95": 1.1935416550841182
+          },
+          "processing_ms": {
+            "mean": 37.558824074221775,
+            "p50": 37.59087499929592,
+            "p95": 39.007208339171484
+          },
+          "unpack_color_ms": {
+            "mean": 4.17425462963163,
+            "p50": 4.071000003023073,
+            "p95": 4.708208318334073
+          }
+        },
+        "throughput_including_warmup_encode_fps": 25.85673380801383,
+        "wall_seconds_including_encoder_drain": 1.8563829583581537,
+        "warmup_frames_excluded_from_stage_stats": 3,
+        "width": 1280
+      },
+      "verification": {
+        "frame_count": 48,
+        "pts_match": true,
+        "stream": {
+          "width": 2560,
+          "height": 1440,
+          "color_space": "bt709",
+          "color_transfer": "bt709",
+          "color_primaries": "bt709",
+          "disposition": {
+            "default": 1,
+            "dub": 0,
+            "original": 0,
+            "comment": 0,
+            "lyrics": 0,
+            "karaoke": 0,
+            "forced": 0,
+            "hearing_impaired": 0,
+            "visual_impaired": 0,
+            "clean_effects": 0,
+            "attached_pic": 0,
+            "timed_thumbnails": 0,
+            "non_diegetic": 0,
+            "captions": 0,
+            "descriptions": 0,
+            "metadata": 0,
+            "dependent": 0,
+            "still_image": 0,
+            "multilayer": 0
+          },
+          "tags": {
+            "creation_time": "2026-11-19T02:20:42.000000Z",
+            "language": "und",
+            "handler_name": "Core Media Video",
+            "vendor_id": "[0][0][0][0]",
+            "encoder": "H.264"
+          }
+        }
+      }
+    }
+  }
+}

@@ -5,6 +5,7 @@ struct NetworkMediaSheet: View {
     @ObservedObject var model: PlayerModel
     var initialServerID: UUID? = nil
     @State private var oneDriveBrowser = false
+    @State private var mediaServerBrowser = false
     private let servers = NetworkServerStore.shared
     @Environment(\.openWindow) private var openWindow
     @State private var serverID: UUID?
@@ -15,6 +16,9 @@ struct NetworkMediaSheet: View {
     @State private var address = "https://"
     @State private var username = ""
     @State private var password = ""
+    @State private var referer = ""
+    @State private var userAgent = ""
+    @State private var showStreamOptions = false
     @State private var append = false
     @State private var items: [WebDAVItem] = []
     @State private var folder: URL?
@@ -35,6 +39,7 @@ struct NetworkMediaSheet: View {
             HStack {
                 Label("Open Network", systemImage: "network").font(.title2.bold())
                 Spacer()
+                Button("Jellyfin / Emby / Plex…", systemImage: "play.tv") { mediaServerBrowser = true }
                 Button("OneDrive…", systemImage: "cloud") { oneDriveBrowser = true }
             }
             HStack {
@@ -51,15 +56,34 @@ struct NetworkMediaSheet: View {
                     .textInputBorderShape(.roundedRectangle)
                 Button(serverID == nil ? String(localized: "Save Server") : String(localized: "Save Changes"), systemImage: "key") { saveServer() }
             }.disabled(busy)
-            TextField("Media URL or WebDAV folder URL", text: $address)
-                .textInputBorderShape(.roundedRectangle)
-                .disabled(busy)
+            HStack(spacing: 6) {
+                TextField("Media, stream, or web page URL (HTTP/HLS/RTSP/RTMP/WebDAV)", text: $address)
+                    .textInputBorderShape(.roundedRectangle)
+                    .onSubmit { playAddress() }
+                Button("Paste", systemImage: "doc.on.clipboard") {
+                    if let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                        address = raw
+                    }
+                }
+                .help("Paste URL from Clipboard")
+            }.disabled(busy)
             HStack {
                 TextField("Username (optional)", text: $username)
                     .textInputBorderShape(.roundedRectangle)
                 SecureField("Password", text: $password)
                     .textInputBorderShape(.roundedRectangle)
             }.disabled(busy)
+            DisclosureGroup("Advanced Stream Options", isExpanded: $showStreamOptions) {
+                VStack(spacing: 8) {
+                    TextField("Referer (optional)", text: $referer)
+                        .textInputBorderShape(.roundedRectangle)
+                    TextField("User-Agent (optional)", text: $userAgent)
+                        .textInputBorderShape(.roundedRectangle)
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption)
+            .disabled(busy)
             HStack {
                 Toggle("Add to play queue", isOn: $append)
                 Spacer()
@@ -68,7 +92,7 @@ struct NetworkMediaSheet: View {
                     .buttonStyle(.borderedProminent)
             }
             Toggle("Add Media from the Same Folder", isOn: $model.autoQueueFolder)
-            Text("Save Server remembers this connection in macOS Keychain. WebDAV supports Basic authentication; media redirects are resolved without sending credentials to other hosts. Authenticated playlists are not supported.")
+            Text("Supports direct media, HLS/DASH playlists, RTSP/RTMP/SRT/UDP/MMS streams, WebDAV folders, and video web pages (when yt-dlp is installed). Save Server remembers WebDAV credentials in macOS Keychain.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if address.lowercased().hasPrefix("http://") || address.lowercased().hasPrefix("dav://") {
                 Label("HTTP sends credentials and media without encryption. Use HTTPS when available.", systemImage: "lock.open")
@@ -101,6 +125,7 @@ struct NetworkMediaSheet: View {
         }
         .padding(22).frame(width: 610)
         .sheet(isPresented: $oneDriveBrowser) { OneDriveBrowser(model: model) }
+        .sheet(isPresented: $mediaServerBrowser) { MediaServerBrowserSheet(model: model) }
         .onAppear {
             guard !appeared else { return }; appeared = true
             if let id = initialServerID ?? servers.lastSelected, servers.servers.contains(where: { $0.id == id }) { loadServer(id) }
@@ -151,10 +176,18 @@ struct NetworkMediaSheet: View {
         }
         task?.cancel(); let id = UUID(); ticket = id
         let user = username, secret = password, shouldAppend = append
-        busy = true; operation = "Connecting to media…"; message = ""
+        let ref = referer, ua = userAgent
+        busy = true; operation = "Resolving stream…"; message = ""
         task = Task {
             do {
-                let request = try await NetworkPlaybackResolver.prepare(url, username: user, password: secret, fileName: fileName)
+                let request = try await NetworkPlaybackResolver.prepare(
+                    url,
+                    username: user,
+                    password: secret,
+                    fileName: fileName,
+                    referer: ref,
+                    userAgent: ua
+                )
                 guard !Task.isCancelled, ticket == id else { return }
                 busy = false
                 openWindow(id: "player")
@@ -170,6 +203,7 @@ struct NetworkMediaSheet: View {
     private func newConnection() {
         task?.cancel(); retry.reset(); ticket = UUID(); busy = false
         serverID = nil; serverName = ""; address = "https://"; username = ""; password = ""
+        referer = ""; userAgent = ""
         items = []; folder = nil; listingCredentials = nil; message = ""
         listingKey = nil; connectionKey = nil; connectionAuth = nil; connectionURL = nil; selection = []
     }
@@ -317,6 +351,515 @@ struct NetworkServerSettings: View {
             }.font(.caption).foregroundStyle(.secondary)
             if !message.isEmpty { Section { Text(message).textSelection(.enabled) } }
         }.formStyle(.grouped)
+        .scrollEdgeEffectStyle(.soft, for: .top)
         .sheet(isPresented: $showingBrowser) { NetworkMediaSheet(model: model, initialServerID: selected) }
+    }
+}
+
+// MARK: - Native macOS SMB / Network Volume Discovery (Zero-Dependency)
+
+struct MountedNetworkVolume: Identifiable, Equatable, Sendable {
+    var id: String { url.path }
+    let name: String
+    let url: URL
+
+    static func discover() -> [MountedNetworkVolume] {
+        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsLocalKey]
+        guard let urls = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: keys,
+            options: [.skipHiddenVolumes]
+        ) else { return [] }
+        return urls.compactMap { url in
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)),
+                  vals.volumeIsLocal == false else { return nil }
+            let name = vals.volumeName ?? url.lastPathComponent
+            return MountedNetworkVolume(name: name, url: url)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    @MainActor static func openSystemSMBMount(_ rawAddress: String) -> Bool {
+        var trimmed = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if !trimmed.contains("://") { trimmed = "smb://" + trimmed }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              ["smb", "cifs", "afp", "nfs"].contains(scheme),
+              !(url.host ?? "").isEmpty else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+}
+
+// MARK: - Lightweight Jellyfin / Emby / Plex REST Client
+
+enum MediaServerKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case jellyfin, emby, plex
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .jellyfin: return "Jellyfin"
+        case .emby: return "Emby"
+        case .plex: return "Plex"
+        }
+    }
+    var defaultPlaceholder: String {
+        switch self {
+        case .jellyfin: return "https://jellyfin.local:8096"
+        case .emby: return "https://emby.local:8096"
+        case .plex: return "https://plex.local:32400"
+        }
+    }
+}
+
+struct SavedMediaServer: Codable, Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    var kind: MediaServerKind
+    var host: String
+}
+
+struct MediaServerCredentials: Equatable, Sendable {
+    var kind: MediaServerKind
+    var baseURL: String
+    var token: String
+    var userID: String
+    var username: String
+}
+
+@MainActor @Observable final class MediaServerStore {
+    static let shared = MediaServerStore()
+    private(set) var servers: [SavedMediaServer]
+    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private let keychain = NetworkServerKeychain(service: "io.iive.player.media-servers.v1")
+    @ObservationIgnored private let key = "mediaServers.v1"
+
+    init() {
+        servers = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([SavedMediaServer].self, from: $0) } ?? []
+    }
+
+    func credentials(for id: UUID) throws -> MediaServerCredentials {
+        let raw = try keychain.read(id)
+        let parts = raw.username.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        let kind = parts.first.flatMap(MediaServerKind.init(rawValue:)) ?? .jellyfin
+        let userID = parts.count > 1 ? parts[1] : ""
+        let username = parts.count > 2 ? parts[2] : ""
+        return MediaServerCredentials(kind: kind, baseURL: raw.address, token: raw.password, userID: userID, username: username)
+    }
+
+    @discardableResult
+    func save(id: UUID?, name: String, credentials: MediaServerCredentials) throws -> UUID {
+        let parsed = try MediaServerAPI.normalizeBaseURL(credentials.baseURL)
+        let serverID = id ?? UUID()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = trimmed.isEmpty ? "\(credentials.kind.title) · \(parsed.host ?? "Server")" : String(trimmed.prefix(80))
+        let record = SavedMediaServer(id: serverID, name: display, kind: credentials.kind, host: parsed.host ?? "")
+        let packedUser = "\(credentials.kind.rawValue)|\(credentials.userID)|\(credentials.username)"
+        let stored = NetworkServerCredentials(address: parsed.absoluteString, username: packedUser, password: credentials.token)
+        try keychain.write(stored, id: serverID)
+        var updated = servers
+        if let idx = updated.firstIndex(where: { $0.id == serverID }) { updated[idx] = record }
+        else { updated.append(record) }
+        defaults.set(try JSONEncoder().encode(updated), forKey: key)
+        servers = updated
+        return serverID
+    }
+
+    func remove(_ id: UUID) {
+        try? keychain.delete(id)
+        let updated = servers.filter { $0.id != id }
+        if let data = try? JSONEncoder().encode(updated) { defaults.set(data, forKey: key) }
+        servers = updated
+    }
+}
+
+struct MediaServerItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let isContainer: Bool
+    let durationSeconds: Double?
+    let streamURL: URL?
+    let containerKey: String
+}
+
+enum MediaServerAPI {
+    static func normalizeBaseURL(_ raw: String) throws -> URL {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
+        if !text.contains("://") { text = "http://" + text }
+        guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              !(url.host ?? "").isEmpty else {
+            throw NetworkMediaError.invalid("Enter a valid HTTP/HTTPS server URL.")
+        }
+        return url
+    }
+
+    private static func makeSession() -> URLSession {
+        URLSession(configuration: NetworkRequestPolicy.configuration(remaining: 20))
+    }
+
+    private static func mediaBrowserHeader(token: String = "") -> String {
+        var header = "MediaBrowser Client=\"LumaPlayer\", Device=\"Mac\", DeviceId=\"lumaplayer-mac\", Version=\"0.4\""
+        if !token.isEmpty { header += ", Token=\"\(token)\"" }
+        return header
+    }
+
+    static func resolveJellyfinUserID(baseURL: URL, token: String) async throws -> String {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: baseURL.appendingPathComponent("Users"))
+        req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+        req.setValue(mediaBrowserHeader(token: token), forHTTPHeaderField: "X-Emby-Authorization")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw NetworkMediaError.invalid("No response from server.") }
+        guard (200...299).contains(http.statusCode) else { throw NetworkMediaError.http(http.statusCode) }
+        guard let users = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let firstID = users.first?["Id"] as? String else {
+            throw NetworkMediaError.invalid("No user found. Check your API Key permissions.")
+        }
+        return firstID
+    }
+
+    static func fetchJellyfinItems(baseURL: URL, userID: String, token: String, parentID: String?) async throws -> [MediaServerItem] {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let url: URL
+        if let parentID, !parentID.isEmpty {
+            var comps = URLComponents(url: baseURL.appendingPathComponent("Users/\(userID)/Items"), resolvingAgainstBaseURL: false)!
+            comps.queryItems = [
+                URLQueryItem(name: "ParentId", value: parentID),
+                URLQueryItem(name: "SortBy", value: "IsFolder,SortName"),
+                URLQueryItem(name: "SortOrder", value: "Ascending"),
+                URLQueryItem(name: "Fields", value: "MediaSources,RunTimeTicks,ProductionYear")
+            ]
+            url = comps.url!
+        } else {
+            url = baseURL.appendingPathComponent("Users/\(userID)/Views")
+        }
+        var req = URLRequest(url: url)
+        req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+        req.setValue(mediaBrowserHeader(token: token), forHTTPHeaderField: "X-Emby-Authorization")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw NetworkMediaError.invalid("No response from server.") }
+        guard (200...299).contains(http.statusCode) else { throw NetworkMediaError.http(http.statusCode) }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawItems = root["Items"] as? [[String: Any]] else { return [] }
+        return rawItems.compactMap { item -> MediaServerItem? in
+            guard let id = item["Id"] as? String, let name = item["Name"] as? String else { return nil }
+            let type = (item["Type"] as? String) ?? ""
+            let isFolder = (item["IsFolder"] as? Bool) ?? ["CollectionFolder", "Folder", "Series", "Season", "BoxSet", "UserView"].contains(type)
+            let ticks = (item["RunTimeTicks"] as? NSNumber)?.doubleValue
+            let duration = ticks.map { $0 / 10_000_000.0 }
+            let year = (item["ProductionYear"] as? Int).map(String.init) ?? ""
+            var subParts: [String] = []
+            if !year.isEmpty { subParts.append(year) }
+            if let ep = item["IndexNumber"] as? Int {
+                if let season = item["ParentIndexNumber"] as? Int { subParts.append(String(format: "S%02dE%02d", season, ep)) }
+                else { subParts.append("E\(ep)") }
+            }
+            if !isFolder, let duration, duration > 0 { subParts.append(formatDuration(duration)) }
+            else if isFolder, !type.isEmpty { subParts.append(type) }
+
+            var streamURL: URL? = nil
+            if !isFolder {
+                var comps = URLComponents(url: baseURL.appendingPathComponent("Videos/\(id)/stream"), resolvingAgainstBaseURL: false)
+                comps?.queryItems = [
+                    URLQueryItem(name: "static", value: "true"),
+                    URLQueryItem(name: "api_key", value: token)
+                ]
+                streamURL = comps?.url
+            }
+            return MediaServerItem(id: id, title: name, subtitle: subParts.joined(separator: " · "), isContainer: isFolder, durationSeconds: duration, streamURL: streamURL, containerKey: id)
+        }
+    }
+
+    static func fetchPlexItems(baseURL: URL, token: String, containerPath: String?) async throws -> [MediaServerItem] {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let path = (containerPath?.isEmpty == false) ? containerPath! : "/library/sections"
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw NetworkMediaError.invalid("Invalid Plex server URL.")
+        }
+        comps.path = path.hasPrefix("/") ? path : ("/" + path)
+        comps.queryItems = [URLQueryItem(name: "X-Plex-Token", value: token)]
+        guard let url = comps.url else { throw NetworkMediaError.invalid("Unable to build Plex request URL.") }
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw NetworkMediaError.invalid("No response from server.") }
+        guard (200...299).contains(http.statusCode) else { throw NetworkMediaError.http(http.statusCode) }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mc = root["MediaContainer"] as? [String: Any] else { return [] }
+
+        var results: [MediaServerItem] = []
+        if let dirs = mc["Directory"] as? [[String: Any]] {
+            for dir in dirs {
+                guard let key = dir["key"] as? String, let title = dir["title"] as? String else { continue }
+                let nextPath = (path == "/library/sections") ? "/library/sections/\(key)/all" : (key.hasPrefix("/") ? key : "\(path)/\(key)")
+                results.append(MediaServerItem(id: nextPath, title: title, subtitle: (dir["type"] as? String)?.capitalized ?? "Folder", isContainer: true, durationSeconds: nil, streamURL: nil, containerKey: nextPath))
+            }
+        }
+        if let videos = mc["Metadata"] as? [[String: Any]] {
+            for entry in videos {
+                guard let title = entry["title"] as? String else { continue }
+                let type = (entry["type"] as? String) ?? ""
+                let key = (entry["key"] as? String) ?? ""
+                let isContainer = ["show", "season", "artist", "album"].contains(type)
+                let duration = (entry["duration"] as? NSNumber).map { $0.doubleValue / 1000.0 }
+                let year = (entry["year"] as? Int).map(String.init) ?? ""
+                var subParts: [String] = []
+                if !year.isEmpty { subParts.append(year) }
+                if let idx = entry["index"] as? Int {
+                    if let parentIdx = entry["parentIndex"] as? Int { subParts.append(String(format: "S%02dE%02d", parentIdx, idx)) }
+                    else if type == "season" { subParts.append("Season \(idx)") }
+                    else { subParts.append("E\(idx)") }
+                }
+                if let duration, duration > 0 { subParts.append(formatDuration(duration)) }
+                var streamURL: URL? = nil
+                if !isContainer,
+                   let mediaList = entry["Media"] as? [[String: Any]],
+                   let parts = mediaList.first?["Part"] as? [[String: Any]],
+                   let partKey = parts.first?["key"] as? String {
+                    var streamComps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+                    streamComps?.path = partKey.hasPrefix("/") ? partKey : ("/" + partKey)
+                    streamComps?.queryItems = [URLQueryItem(name: "X-Plex-Token", value: token)]
+                    streamURL = streamComps?.url
+                }
+                results.append(MediaServerItem(id: (entry["ratingKey"] as? String) ?? key, title: title, subtitle: subParts.joined(separator: " · "), isContainer: isContainer, durationSeconds: duration, streamURL: streamURL, containerKey: key))
+            }
+        }
+        return results
+    }
+
+    private static func formatDuration(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        return h > 0 ? String(format: "%dh %02dm", h, m) : String(format: "%dm", m)
+    }
+}
+
+struct MediaServerBrowserSheet: View {
+    @ObservedObject var model: PlayerModel
+    private let store = MediaServerStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
+
+    @State private var selectedID: UUID? = nil
+    @State private var serverName = ""
+    @State private var kind: MediaServerKind = .jellyfin
+    @State private var baseURLText = "https://"
+    @State private var apiToken = ""
+    @State private var resolvedUserID = ""
+
+    @State private var items: [MediaServerItem] = []
+    @State private var stack: [(title: String, key: String?)] = []
+    @State private var searchQuery = ""
+    @State private var busy = false
+    @State private var statusMessage = ""
+    @State private var showConnectionForm = true
+
+    private var filteredItems: [MediaServerItem] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return items }
+        return items.filter { $0.title.localizedStandardContains(q) || $0.subtitle.localizedStandardContains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Media Server (Jellyfin / Emby / Plex)", systemImage: "play.tv")
+                    .font(.title3.bold())
+                Spacer()
+                if !items.isEmpty {
+                    Button(showConnectionForm ? "Hide Connection" : "Connection") { showConnectionForm.toggle() }
+                        .controlSize(.small)
+                }
+            }
+
+            if showConnectionForm {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Picker("Saved", selection: Binding(
+                            get: { selectedID?.uuidString ?? "" },
+                            set: { val in
+                                if let id = UUID(uuidString: val) { loadSavedServer(id) } else { resetForm() }
+                            }
+                        )) {
+                            Text("New Connection").tag("")
+                            ForEach(store.servers) { Text($0.name).tag($0.id.uuidString) }
+                        }
+                        Picker("Type", selection: $kind) {
+                            ForEach(MediaServerKind.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+                    HStack(spacing: 8) {
+                        TextField("Name (optional)", text: $serverName).frame(width: 140)
+                        TextField(kind.defaultPlaceholder, text: $baseURLText).onSubmit { connectAndBrowse() }
+                    }.textFieldStyle(.roundedBorder)
+                    SecureField(kind == .plex ? "X-Plex-Token" : "API Key (generated in server dashboard)", text: $apiToken)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { connectAndBrowse() }
+                    HStack(spacing: 8) {
+                        Button("Connect & Browse", systemImage: "arrow.right.circle.fill") { connectAndBrowse() }
+                            .buttonStyle(.borderedProminent).disabled(busy)
+                        Button("Save to Keychain", systemImage: "key") { saveCurrentServer() }
+                            .disabled(busy || apiToken.isEmpty)
+                        if let selectedID {
+                            Button("Delete", role: .destructive) { store.remove(selectedID); resetForm() }.disabled(busy)
+                        }
+                        Spacer()
+                        if busy { ProgressView().controlSize(.small) }
+                    }
+                }
+                .padding(10)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            if !stack.isEmpty || !items.isEmpty {
+                HStack(spacing: 8) {
+                    Button("Back", systemImage: "chevron.left") { goBack() }
+                        .disabled(busy || stack.count <= 1).controlSize(.small)
+                    Text(stack.map(\.title).joined(separator: " / "))
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.head)
+                    Spacer()
+                    TextField("Filter", text: $searchQuery)
+                        .textFieldStyle(.roundedBorder).controlSize(.small).frame(width: 150)
+                }
+                List(filteredItems) { item in
+                    HStack(spacing: 10) {
+                        Image(systemName: item.isContainer ? "folder.fill" : "film")
+                            .foregroundStyle(item.isContainer ? Color.accentColor : Color.secondary)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title).font(.callout).lineLimit(1)
+                            if !item.subtitle.isEmpty {
+                                Text(item.subtitle).font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        if item.isContainer {
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        } else if item.streamURL != nil {
+                            Button { play(item, append: true) } label: { Image(systemName: "text.badge.plus") }
+                                .buttonStyle(.borderless).help("Add to Play Queue")
+                            Button { play(item, append: false) } label: { Image(systemName: "play.fill") }
+                                .buttonStyle(.borderedProminent).controlSize(.small).help("Play Direct Stream")
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { if item.isContainer { openContainer(item) } else { play(item, append: false) } }
+                    .onTapGesture(count: 1) { if item.isContainer { openContainer(item) } }
+                }
+                .listStyle(.inset)
+                .frame(minHeight: 240, maxHeight: 360)
+            }
+
+            if !statusMessage.isEmpty {
+                Text(statusMessage).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            HStack { Spacer(); Button("Close") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }
+        .padding(18).frame(width: 600)
+        .onAppear { if selectedID == nil, let first = store.servers.first { loadSavedServer(first.id) } }
+    }
+
+    private func resetForm() {
+        selectedID = nil; serverName = ""; baseURLText = "https://"; apiToken = ""; resolvedUserID = ""
+        items = []; stack = []; statusMessage = ""; showConnectionForm = true
+    }
+
+    private func loadSavedServer(_ id: UUID) {
+        guard let meta = store.servers.first(where: { $0.id == id }) else { return }
+        selectedID = id; serverName = meta.name; kind = meta.kind
+        do {
+            let creds = try store.credentials(for: id)
+            baseURLText = creds.baseURL; apiToken = creds.token; resolvedUserID = creds.userID
+            statusMessage = "Loaded \(meta.name). Click Connect & Browse to open libraries."
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    private func saveCurrentServer() {
+        do {
+            let creds = MediaServerCredentials(kind: kind, baseURL: baseURLText, token: apiToken, userID: resolvedUserID, username: "")
+            selectedID = try store.save(id: selectedID, name: serverName, credentials: creds)
+            statusMessage = "Server credentials saved in macOS Keychain."
+        } catch { statusMessage = error.localizedDescription }
+    }
+
+    private func connectAndBrowse() {
+        busy = true; statusMessage = "Connecting to \(kind.title)…"
+        let currentKind = kind, rawURL = baseURLText
+        let token = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingUID = resolvedUserID.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            do {
+                let baseURL = try MediaServerAPI.normalizeBaseURL(rawURL)
+                guard !token.isEmpty else {
+                    throw NetworkMediaError.invalid(currentKind == .plex ? "Enter your X-Plex-Token." : "Enter your API Key.")
+                }
+                if currentKind == .plex {
+                    let fetched = try await MediaServerAPI.fetchPlexItems(baseURL: baseURL, token: token, containerPath: nil)
+                    await MainActor.run {
+                        items = fetched; stack = [(title: serverName.isEmpty ? "Plex" : serverName, key: nil)]
+                        busy = false; showConnectionForm = fetched.isEmpty
+                        statusMessage = fetched.isEmpty ? "No libraries found." : "Loaded \(fetched.count) libraries."
+                    }
+                } else {
+                    let uid = existingUID.isEmpty ? try await MediaServerAPI.resolveJellyfinUserID(baseURL: baseURL, token: token) : existingUID
+                    let fetched = try await MediaServerAPI.fetchJellyfinItems(baseURL: baseURL, userID: uid, token: token, parentID: nil)
+                    await MainActor.run {
+                        resolvedUserID = uid; items = fetched
+                        stack = [(title: serverName.isEmpty ? currentKind.title : serverName, key: nil)]
+                        busy = false; showConnectionForm = fetched.isEmpty
+                        statusMessage = fetched.isEmpty ? "No libraries found." : "Loaded \(fetched.count) libraries."
+                    }
+                }
+            } catch {
+                await MainActor.run { busy = false; statusMessage = NetworkMediaError.message(for: error) }
+            }
+        }
+    }
+
+    private func openContainer(_ item: MediaServerItem) { fetchDirectory(title: item.title, key: item.containerKey, push: true) }
+
+    private func goBack() {
+        guard stack.count > 1 else { return }
+        stack.removeLast()
+        if let top = stack.last { fetchDirectory(title: top.title, key: top.key, push: false) }
+    }
+
+    private func fetchDirectory(title: String, key: String?, push: Bool) {
+        busy = true; searchQuery = ""
+        let currentKind = kind, rawURL = baseURLText, token = apiToken, uid = resolvedUserID
+        Task {
+            do {
+                let baseURL = try MediaServerAPI.normalizeBaseURL(rawURL)
+                let fetched = (currentKind == .plex)
+                    ? try await MediaServerAPI.fetchPlexItems(baseURL: baseURL, token: token, containerPath: key)
+                    : try await MediaServerAPI.fetchJellyfinItems(baseURL: baseURL, userID: uid, token: token, parentID: key)
+                await MainActor.run {
+                    items = fetched; if push { stack.append((title: title, key: key)) }
+                    busy = false; statusMessage = "\(fetched.count) items"
+                }
+            } catch {
+                await MainActor.run { busy = false; statusMessage = NetworkMediaError.message(for: error) }
+            }
+        }
+    }
+
+    private func play(_ item: MediaServerItem, append: Bool) {
+        guard let url = item.streamURL else { return }
+        do {
+            let request = try NetworkMediaRequest(url: url, titleOverride: item.title)
+            openWindow(id: "player")
+            model.openNetwork(request, append: append)
+            if append { statusMessage = "Added to queue: \(item.title)" } else { dismiss() }
+        } catch { statusMessage = error.localizedDescription }
     }
 }

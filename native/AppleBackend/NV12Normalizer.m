@@ -4,80 +4,79 @@
 #import "IIVEApple.h"
 #include "NV12NormalizeLibrary.h"
 
-static NSString *const kIIVENV12NormalizeShaderSource =
-@"#include <metal_stdlib>\n"
-"using namespace metal;\n"
-"kernel void normalizeNV12(texture2d<float, access::read> y [[texture(0)]],\n"
-"                          texture2d<float, access::sample> uv [[texture(1)]],\n"
-"                          texture2d<float, access::write> outY [[texture(2)]],\n"
-"                          texture2d<float, access::write> outUV [[texture(3)]],\n"
-"                          constant uint3 &options [[buffer(0)]],\n"
-"                          uint2 p [[thread_position_in_grid]]) {\n"
-"    if (p.x >= outY.get_width() || p.y >= outY.get_height()) return;\n"
-"    bool fullRange = options.x != 0;\n"
-"    bool leftChroma = options.y != 0;\n"
-"    bool tenBit = options.z != 0;\n"
-"    float luma = y.read(p).r;\n"
-"    if (tenBit) {\n"
-"        if (fullRange) {\n"
-"            float code10 = luma * (65535.0f / 64.0f);\n"
-"            luma = (16.0f + (code10 / 1023.0f) * 219.0f) / 255.0f;\n"
-"        } else {\n"
-"            luma = luma * (257.0f / 256.0f);\n"
-"        }\n"
-"    } else if (fullRange) {\n"
-"        luma = (16.0f + luma * 219.0f) / 255.0f;\n"
-"    }\n"
-"    outY.write(float4(clamp(luma, 0.0f, 1.0f), 0, 0, 1), p);\n"
-"    if (p.x < outUV.get_width() && p.y < outUV.get_height()) {\n"
-"        constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-"        float2 offset = float2(leftChroma ? 0.25f : 0.0f, 0);\n"
-"        float2 at = (float2(p) + 0.5f + offset) / float2(uv.get_width(), uv.get_height());\n"
-"        float2 chroma = uv.sample(linearClamp, at).rg;\n"
-"        if (tenBit) {\n"
-"            if (fullRange) {\n"
-"                float2 code10 = chroma * (65535.0f / 64.0f);\n"
-"                chroma = (128.0f + (code10 - 512.0f) * (224.0f / 1023.0f)) / 255.0f;\n"
-"            } else {\n"
-"                chroma = chroma * (257.0f / 256.0f);\n"
-"            }\n"
-"        } else if (fullRange) {\n"
-"            chroma = (128.0f + (chroma * 255.0f - 128.0f) * (224.0f / 255.0f)) / 255.0f;\n"
-"        }\n"
-"        outUV.write(float4(clamp(chroma, 0.0f, 1.0f), 0, 1), p);\n"
-"    }\n"
-"}\n";
+#include "NV12NormalizeSource.h"
 
 @interface IIVENormalizer : NSObject
 @property id<MTLDevice> device;
 @property id<MTLCommandQueue> queue;
 @property id<MTLComputePipelineState> pipeline;
 @property CVMetalTextureCacheRef textures;
+@property uint64_t frameCount;
 @end
 @implementation IIVENormalizer
-- (void)dealloc { if (_textures) CFRelease(_textures); }
+- (void)dealloc {
+    if (_textures) {
+        CVMetalTextureCacheFlush(_textures, 0);
+        CFRelease(_textures);
+    }
+}
 @end
+
+static id<MTLComputePipelineState> cachedNormalizePipeline(id<MTLDevice> device) {
+    static NSLock *cacheLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ cacheLock = [NSLock new]; });
+    static uint64_t cachedRegistryID = 0;
+    static id<MTLComputePipelineState> cachedPipeline = nil;
+    [cacheLock lock];
+    if (cachedPipeline && cachedRegistryID == device.registryID) {
+        id<MTLComputePipelineState> result = cachedPipeline;
+        [cacheLock unlock];
+        return result;
+    }
+    [cacheLock unlock];
+
+    // Prefer the build-time library; runtime fallback comes from the same .metal file.
+    dispatch_data_t bytes = dispatch_data_create(iive_nv12_library, sizeof(iive_nv12_library), NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    id<MTLLibrary> library = [device newLibraryWithData:bytes error:nil];
+    if (!library) {
+        library = [device newLibraryWithSource:[NSString stringWithUTF8String:iive_nv12_source] options:nil error:nil];
+    }
+    id<MTLFunction> function = [library newFunctionWithName:@"normalizeNV12"];
+    if (!function) return nil;
+    id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:nil];
+    if (!pipeline) return nil;
+
+    [cacheLock lock];
+    cachedRegistryID = device.registryID;
+    cachedPipeline = pipeline;
+    [cacheLock unlock];
+    return pipeline;
+}
+
+static void propagateAttachmentOrDefault(CVPixelBufferRef source, CVPixelBufferRef destination, CFStringRef key, CFStringRef fallback) {
+    CFTypeRef value = CVBufferCopyAttachment(source, key, NULL);
+    CVBufferSetAttachment(destination, key, value ? value : fallback, kCVAttachmentMode_ShouldPropagate);
+    if (value) CFRelease(value);
+}
 
 void *iive_nv12_create(void) { @autoreleasepool {
     IIVENormalizer *engine=[IIVENormalizer new];
     engine.device=MTLCreateSystemDefaultDevice();
     if(!engine.device)return NULL;
     engine.queue=[engine.device newCommandQueue];
-    id<MTLLibrary> library=[engine.device newLibraryWithSource:kIIVENV12NormalizeShaderSource options:nil error:nil];
-    if(!library) {
-        dispatch_data_t bytes=dispatch_data_create(iive_nv12_library,sizeof(iive_nv12_library),NULL,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        library=[engine.device newLibraryWithData:bytes error:nil];
-    }
-    id<MTLFunction> function=[library newFunctionWithName:@"normalizeNV12"];
-    if(!function || !engine.queue)return NULL;
-    engine.pipeline=[engine.device newComputePipelineStateWithFunction:function error:nil];
+    engine.pipeline=cachedNormalizePipeline(engine.device);
     CVMetalTextureCacheRef textures=NULL;
-    if(!engine.pipeline || CVMetalTextureCacheCreate(NULL,NULL,engine.device,NULL,&textures)!=kCVReturnSuccess)return NULL;
+    if(!engine.queue || !engine.pipeline || CVMetalTextureCacheCreate(NULL,NULL,engine.device,NULL,&textures)!=kCVReturnSuccess)return NULL;
     engine.textures=textures;
     return (__bridge_retained void *)engine;
 }}
 
-bool iive_nv12_normalize(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma) { @autoreleasepool {
+bool iive_nv12_normalize(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma) {
+    return iive_nv12_normalize_matrix(handle,source,destination,fullRange,leftChroma,false);
+}
+
+bool iive_nv12_normalize_matrix(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma,bool bt601Matrix) { @autoreleasepool {
     if(!handle || !source || !destination || source==destination)return false;
     IIVENormalizer *engine=(__bridge IIVENormalizer *)handle;
     size_t w=CVPixelBufferGetWidth(source),h=CVPixelBufferGetHeight(source);
@@ -90,6 +89,10 @@ bool iive_nv12_normalize(void *handle,CVPixelBufferRef source,CVPixelBufferRef d
        CVPixelBufferGetWidth(destination)!=w || CVPixelBufferGetHeight(destination)!=h ||
        CVPixelBufferGetPlaneCount(source)!=2 || CVPixelBufferGetPlaneCount(destination)!=2 ||
        !CVPixelBufferGetIOSurface(source) || !CVPixelBufferGetIOSurface(destination))return false;
+    engine.frameCount++;
+    if((engine.frameCount & 63) == 0) {
+        CVMetalTextureCacheFlush(engine.textures, 0);
+    }
     CVMetalTextureRef refs[4]={0};
     id<MTLTexture> textures[4];
     bool ok=true;
@@ -114,10 +117,10 @@ bool iive_nv12_normalize(void *handle,CVPixelBufferRef source,CVPixelBufferRef d
         id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
         if(!command || !encoder)ok=false;
         else {
-            command.label=@"IIVE NV12/P010 range/chroma normalization";
+            command.label=bt601Matrix?@"IIVE NV12/P010 BT.601->BT.709 normalization":@"IIVE NV12/P010 range/chroma normalization";
             [encoder setComputePipelineState:engine.pipeline];
             for(int i=0;i<4;i++)[encoder setTexture:textures[i] atIndex:i];
-            uint32_t options[4]={fullRange?1u:0u,leftChroma?1u:0u,tenBit?1u:0u,0u};
+            uint32_t options[4]={fullRange?1u:0u,leftChroma?1u:0u,tenBit?1u:0u,bt601Matrix?1u:0u};
             [encoder setBytes:options length:sizeof(options) atIndex:0];
             NSUInteger x=engine.pipeline.threadExecutionWidth;
             NSUInteger y=MIN(8,engine.pipeline.maxTotalThreadsPerThreadgroup/x);
@@ -130,9 +133,10 @@ bool iive_nv12_normalize(void *handle,CVPixelBufferRef source,CVPixelBufferRef d
     for(int i=0;i<4;i++)if(refs[i])CFRelease(refs[i]);
     if(ok) {
         CVBufferSetAttachment(destination,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(destination,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
-        CVBufferSetAttachment(destination,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+        propagateAttachmentOrDefault(source,destination,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2);
+        propagateAttachmentOrDefault(source,destination,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2);
         CVBufferSetAttachment(destination,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(destination,kCVImageBufferChromaLocationBottomFieldKey,kCVImageBufferChromaLocation_Center,kCVAttachmentMode_ShouldPropagate);
     }
     return ok;
 }}

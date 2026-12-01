@@ -6,10 +6,10 @@ import RifeMetal
 
 @main
 struct RifeMetalCLI: ParsableCommand {
-    static var configuration = CommandConfiguration(
+    static var configuration: CommandConfiguration { CommandConfiguration(
         commandName: "rife-metal",
         abstract: "Native Apple Silicon RIFE frame interpolation."
-    )
+    ) }
 
     @Option(name: [.customShort("0")], help: "First input image (png/jpeg/heic).")
     var firstFrame: String

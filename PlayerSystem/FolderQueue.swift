@@ -2,10 +2,10 @@
 import Foundation
 
 enum FolderMedia {
-    static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "aiff", "aif", "ogg", "opus", "wma", "alac", "m4b", "mka", "oga", "aifc", "caf", "ape", "wv", "dsf", "dff", "ac3", "dts"]
-    static let subtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "sami", "ttml", "dfxp", "lrc"]
+    static let audioExtensions: Set<String> = ["mp3", "m4a", "aac", "flac", "wav", "aiff", "aif", "ogg", "opus", "wma", "alac", "m4b", "m4r", "mka", "oga", "aifc", "caf", "ape", "wv", "dsf", "dff", "ac3", "eac3", "dts", "thd", "mp2", "tta", "spx", "amr"]
+    static let subtitleExtensions: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "sami", "ttml", "dfxp", "lrc", "sbv"]
     // Container recognition is not a guarantee that every stream can be decoded.
-    static let extensions: Set<String> = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "mts", "m2ts", "vob", "ogv", "wmv", "flv", "3gp", "mxf", "mp3", "m4a", "aac", "flac", "wav", "aiff", "aif", "ogg", "opus", "wma", "alac", "m4b", "mka", "oga", "aifc", "caf", "ape", "wv", "dsf", "dff", "ac3", "dts"]
+    static let extensions: Set<String> = Set(["mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "m2v", "ts", "mts", "m2ts", "vob", "ogv", "ogm", "wmv", "asf", "flv", "f4v", "3gp", "3g2", "mxf", "rmvb", "rm", "divx", "dv", "wtv"]).union(audioExtensions)
 
     static func isSubtitle(_ url: URL) -> Bool {
         subtitleExtensions.contains(url.pathExtension.lowercased())
@@ -69,7 +69,7 @@ enum FolderMedia {
         let lowerStem = stem.lowercased()
         let baseDir = stdVideo.deletingLastPathComponent()
         var searchDirs: [URL] = [baseDir]
-        for subDirName in ["Subs", "Subtitles", "subs", "subtitles"] {
+        for subDirName in ["Subs", "Subtitles", "Subtitle", "Sub", "subs", "subtitles", "subtitle", "sub", "字幕"] {
             let candidate = baseDir.appendingPathComponent(subDirName, isDirectory: true)
             if (try? candidate.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                 searchDirs.append(candidate)

@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import SwiftUI
+
+extension PlayerModel {
+    var effectiveDecoderOption: String {
+        switch decoder {
+        case "auto": return "auto"
+        case "videotoolbox-copy": return "videotoolbox-copy"
+        default: return "no"
+        }
+    }
+    var decoderExplanation: String {
+        let active = snapshot["hwdec-current"] as? String ?? "N/A"
+        return "Requested: \(effectiveDecoderOption) · Active: \(active)"
+    }
+    func applyDecoder() {
+        guard session != nil, lastDecoderOption != effectiveDecoderOption else { return }
+        lastDecoderOption = effectiveDecoderOption
+        command(["set", "hwdec", lastDecoderOption])
+    }
+    func setPictureValue(_ key: String, _ value: Double) {
+        UserDefaults.standard.set(value, forKey: key)
+        command(["set", key, String(value)])
+    }
+    func applyPictureSettings() {
+        command(["set", "video-rotate", String(rotation)])
+        for (key, value) in [("brightness", brightness), ("contrast", contrast), ("saturation", saturation), ("gamma", gamma), ("hue", hue)] { command(["set", key, String(value)]) }
+        applyColorProfile()
+    }
+    func applyLook(_ name: String) {
+        brightness = 0; contrast = 0; saturation = 0; gamma = 0; hue = 0
+        switch name {
+        case "vivid": contrast = 8; saturation = 12
+        case "soft": contrast = -8; saturation = -5
+        case "mono": saturation = -100
+        default: break
+        }
+    }
+    func chooseColorProfile() {
+        fileDialogs.importFiles(title: "Choose RGB ICC Profile") { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error): self.colorProfileStatus = "Could not open profile: " + error.localizedDescription
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task { @MainActor [weak self] in
+                    let data = await Task.detached(priority: .utility) { () -> Data? in
+                        let access = url.startAccessingSecurityScopedResource()
+                        defer { if access { url.stopAccessingSecurityScopedResource() } }
+                        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 16 * 1024 * 1024 else { return nil }
+                        return try? Data(contentsOf: url)
+                    }.value
+                    guard let self else { return }
+                    guard let data, NSColorSpace(iccProfileData: data)?.colorSpaceModel == .rgb else {
+                        self.colorProfileStatus = "Invalid or unsupported RGB ICC profile (maximum 16 MB)."; return
+                    }
+                    // Keep a validated copy independent of the original file's lifetime.
+                    UserDefaults.standard.set(data, forKey: "customICCData")
+                    UserDefaults.standard.set(url.lastPathComponent, forKey: "customICCName")
+                    self.colorProfile = "custom"
+                }
+            }
+        }
+    }
+
+    func applyColorProfile() {
+        colorProfileTask?.cancel()
+        guard let view = videoView, let session else { return }
+        let mode = colorProfile
+        let screen = view.window?.screen ?? window?.screen ?? NSScreen.main
+        let toneMap = ["bt.2390", "mobius", "hable", "reinhard"].contains(mpvToneMapping) ? mpvToneMapping : "bt.2390"
+
+        let rawHeadroom = displayEDRHeadroom
+        let effectiveHeadroom = max(1.05, 1.0 + (rawHeadroom - 1.0) * mpvEDRHeadroomScale)
+        let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && view.supportsExtendedDynamicRangeSurface()
+        if wantsEDR {
+            let peakNits = Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded())))
+            let transferRaw = (source["gamma"] as? String ?? "").lowercased()
+            let hdrTag = isDolbyVision ? "Dolby Vision" : (["hlg", "arib-std-b67"].contains(transferRaw) ? "HLG" : "HDR10")
+            view.setEDRHeadroom(effectiveHeadroom, targetPeakNits: Double(peakNits))
+            view.setExtendedDynamicRangeEnabled(true)
+            if !mpvEDRActive { mpvEDRActive = true }
+            if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
+            colorProfileStatus = "Configuring Metal EDR output…"
+            colorProfileTask = Task { [weak self, weak view, weak session] in
+                guard let self, let view, let session, !Task.isCancelled else { return }
+                let iccAccepted = await view.setICCProfileData(nil)
+                guard !Task.isCancelled, self.videoView === view else { return }
+                let commands = [
+                    ["set", "icc-profile-auto", "no"],
+                    ["set", "target-prim", "display-p3"],
+                    ["set", "target-trc", "linear"],
+                    ["set", "target-peak", String(peakNits)],
+                    ["set", "tone-mapping", toneMap],
+                    ["set", "hdr-compute-peak", "no"],
+                    ["set", "gamut-mapping-mode", "desaturate"]
+                ]
+                let accepted = await session.configureColorOutput(commands)
+                guard !Task.isCancelled, self.videoView === view else { return }
+                guard iccAccepted && accepted else {
+                    view.setExtendedDynamicRangeEnabled(false)
+                    self.mpvEDRActive = false
+                    self.mpvEDRPeakNits = 203
+                    self.colorProfileStatus = "Unable to configure Metal EDR · falling back to SDR tone mapping"
+                    return
+                }
+                self.colorProfileStatus = String(format: "Metal EDR (%@) · Display P3 Linear · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+            }
+            return
+        }
+
+        view.setExtendedDynamicRangeEnabled(false)
+        if mpvEDRActive { mpvEDRActive = false }
+        if mpvEDRPeakNits != 203 { mpvEDRPeakNits = 203 }
+
+        let data: Data?
+        let label: String
+        switch mode {
+        case "display": data = screen?.colorSpace?.iccProfileData; label = "Current Display ICC"
+        case "srgb": data = NSColorSpace.sRGB.iccProfileData; label = "sRGB ICC"
+        case "p3": data = NSColorSpace.displayP3.iccProfileData; label = "Display P3 ICC"
+        case "custom": data = UserDefaults.standard.data(forKey: "customICCData"); label = UserDefaults.standard.string(forKey: "customICCName") ?? "Custom ICC"
+        default: data = nil; label = "Automatic · source metadata"
+        }
+        let missingProfile = mode != "auto" && data == nil
+        colorProfileStatus = "Configuring output color…"
+        colorProfileTask = Task { [weak self, weak view, weak session] in
+            guard let self, let view, let session, !Task.isCancelled else { return }
+            let iccAccepted = await view.setICCProfileData(data)
+            guard !Task.isCancelled, self.videoView === view else { return }
+            let commands = [
+                ["set", "icc-profile-auto", data != nil ? "yes" : "no"],
+                ["set", "target-prim", "auto"],
+                ["set", "target-trc", "auto"],
+                ["set", "target-peak", "auto"],
+                ["set", "tone-mapping", toneMap],
+                ["set", "hdr-compute-peak", "no"],
+                ["set", "gamut-mapping-mode", "desaturate"]
+            ]
+            let accepted = await session.configureColorOutput(commands)
+            guard !Task.isCancelled, self.videoView === view else { return }
+            guard iccAccepted && accepted else {
+                self.colorProfileStatus = "Unable to apply output profile · playback continues with available SDR configuration"
+                return
+            }
+            self.colorProfileStatus = missingProfile ? "Unavailable ICC · using automatic source metadata"
+                : mode == "auto" ? label : "Configured · \(label)"
+        }
+    }
+    var processCPU: String {
+        number("process-cpu-percent").map { String(format: "%.1f%%", $0) } ?? "N/A"
+    }
+    func memoryDescription(_ key: String) -> String {
+        guard let value = number(key), value.isFinite, value >= 0 else { return "N/A" }
+        return ByteCountFormatter.string(fromByteCount: Int64(min(value, Double(Int64.max / 2))), countStyle: .memory)
+    }
+}
+
+struct DecoderSettings: View {
+    @ObservedObject var model: PlayerModel
+    var body: some View {
+        SystemPlaybackNotice(model: model)
+        Picker("Decoder", selection: $model.decoder) {
+            Label("Software", systemImage: "cpu").tag("no")
+            Label("Auto · Hardware Enabled", systemImage: "bolt.circle").tag("auto")
+            Label("Hardware · Copy", systemImage: "square.on.square").tag("videotoolbox-copy")
+        }
+        .disabled(model.systemHDRActive)
+        Text(model.decoderExplanation).font(.caption).foregroundStyle(.secondary)
+        Text("Changes apply to the current video and are saved. Auto shares VideoToolbox IOSurfaces only when color metadata and centered chroma match the model input; other supported frames are converted. Unsupported hardware formats fall back automatically; changing modes may briefly interrupt decoding.")
+            .font(.caption).foregroundStyle(.secondary)
+    }
+}
+struct PictureSettings: View {
+    @ObservedObject var model: PlayerModel
+    var body: some View {
+        SystemPlaybackNotice(model: model)
+        Group {
+        Toggle("Dolby Vision RPU Mapping · Experimental", isOn: $model.dolbyVisionMapping)
+        Text("Applies available per-frame Dolby Vision metadata before SDR tone mapping. No EDR output or full enhancement-layer reconstruction. Turn off only to compare a compatible base layer; Profile 5 requires RPU mapping for correct colors.")
+            .font(.caption).foregroundStyle(.secondary)
+        Picker("Rotation · Added to File Orientation", selection: $model.rotation) {
+            Text("0°").tag(0); Text("90° Clockwise").tag(90); Text("180°").tag(180); Text("270° Clockwise").tag(270)
+        }
+        VideoGeometryControls(model: model)
+        Text("Aspect ratio stretches the picture; center crop removes edges at the display stage. Both reset when opening media and leave the original file untouched. Crop uses the final frame size, including super resolution.")
+            .font(.caption).foregroundStyle(.secondary)
+        Text("Deinterlacing runs before enhancement and is saved. Auto follows source frame flags, which can be incorrect. Auto/On bypasses AI interpolation to avoid processing doubled field cadence; SR remains available. VideoToolbox NV12/P010 frames use Metal YADIF when available. Other inputs use CPU BWDIF and may require a hardware-frame transfer.")
+            .font(.caption).foregroundStyle(.secondary)
+        HStack {
+            Text("Looks")
+            Spacer()
+            Button("Neutral") { model.applyLook("neutral") }
+            Button("Vivid") { model.applyLook("vivid") }
+            Button("Soft") { model.applyLook("soft") }
+            Button("Mono") { model.applyLook("mono") }
+        }
+        adjustment("Brightness", "sun.max", $model.brightness)
+        adjustment("Contrast", "circle.lefthalf.filled", $model.contrast)
+        adjustment("Saturation", "drop.halffull", $model.saturation)
+        adjustment("Gamma", "circle.righthalf.filled", $model.gamma)
+        adjustment("Hue", "paintpalette", $model.hue)
+        Text("Display adjustments are non-destructive and saved. Looks replace these five adjustments. Rotation may bypass native enhancement on unsupported orientations.").font(.caption).foregroundStyle(.secondary)
+        Picker("Output Color Profile", selection: $model.colorProfile) {
+            Text("Automatic · Source Metadata").tag("auto")
+            Text("Current Display ICC").tag("display")
+            Text("sRGB ICC").tag("srgb")
+            Text("Display P3 ICC").tag("p3")
+            if UserDefaults.standard.data(forKey: "customICCData") != nil { Text("Custom ICC").tag("custom") }
+        }
+        Button("Load RGB ICC Profile…", systemImage: "doc.badge.plus") { model.chooseColorProfile() }
+        }.disabled(model.systemHDRActive)
+        LabeledContent("HDR Output", value: model.systemHDRActive
+                       ? model.systemHDRPlayback.status
+                       : (model.mpvEDRActive ? String(localized: "mpv EDR · \(model.mpvEDRPeakNits) nits") : String(localized: "SDR Tone Mapping")))
+        Toggle("Enable mpv EDR output on HDR displays", isOn: $model.mpvEDREnabled)
+            .disabled(model.systemHDRActive)
+        if model.mpvEDREnabled && !model.systemHDRActive {
+            LabeledContent {
+                HStack {
+                    Slider(value: $model.mpvEDRHeadroomScale, in: 0.5...1.0, step: 0.05)
+                    Text(String(format: "%.0f%%", model.mpvEDRHeadroomScale * 100))
+                        .monospacedDigit()
+                        .frame(width: 42)
+                }
+            } label: {
+                Label("EDR Highlight Headroom Cap", systemImage: "sun.max.trianglebadge.exclamationmark")
+            }
+        }
+        Picker("HDR Tone Mapping", selection: $model.mpvToneMapping) {
+            Text("BT.2390 (Recommended)").tag("bt.2390")
+            Text("Mobius").tag("mobius")
+            Text("Hable").tag("hable")
+            Text("Reinhard").tag("reinhard")
+        }
+        .disabled(model.systemHDRActive)
+        Toggle("Use system HDR playback automatically", isOn: $model.automaticSystemHDR)
+        if model.systemHDRActive {
+            Button("Return to mpv playback", systemImage: "arrow.uturn.backward") { model.systemHDRPlayback.close() }
+        } else {
+            Button("Use system HDR playback", systemImage: "play.rectangle") { model.openSystemHDRPlayback() }
+                .disabled(!model.loaded || !model.hasMotionVideo || !model.path.hasPrefix("/"))
+        }
+        Text("Supported local HDR MP4 and MOV files play in this window using AVKit. Other HDR containers (such as MKV/WebM) use mpv 16-bit float EDR output on HDR displays with dynamic peak matching.")
+            .font(.caption).foregroundStyle(.secondary)
+        Text(model.colorProfileStatus).font(.caption).foregroundStyle(.secondary)
+        Text("ICC describes the output display, not the source. Choose a profile matching your display; sRGB/P3 are manual overrides, not HDR upgrades. Existing HDR enhancement restrictions still apply.").font(.caption).foregroundStyle(.secondary)
+    }
+    private func adjustment(_ title: LocalizedStringKey, _ symbol: String, _ value: Binding<Double>) -> some View {
+        LabeledContent { HStack {
+            Slider(value: value, in: -100...100, step: 1).accessibilityLabel(title)
+            Text(String(format: "%+.0f", value.wrappedValue)).monospacedDigit().frame(width: 40)
+        } } label: { Label(title, systemImage: symbol) }
+    }
+}
+

@@ -8,12 +8,15 @@
 #import "MPVEventPolicy.h"
 #import "MPVQueueNext.h"
 #import <VideoToolbox/VideoToolbox.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <mpv/client.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <libproc.h>
 #include <unistd.h>
 #include <stdatomic.h>
+#include <dlfcn.h>
 static id object(mpv_node *node) {
     switch(node->format) {
         case MPV_FORMAT_STRING:return @(node->u.string);
@@ -68,6 +71,7 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     double _requestedResumePosition, _confirmedResumePosition;
     BOOL _mediaStarted, _mediaOpening;
     NSFileHandle *_metrics;
+    NSDictionary *_nativePlaybackMetrics;
     NSString *_metricsPath;
     NSInteger _metricsSamples;
     BOOL _closed, _fileLoaded, _networkPrivacy;
@@ -109,6 +113,7 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     NSDictionary<NSString *, NSString *> *_trackPreferences;
     BOOL _audioDeviceFailed;
     NSString *_cropRatio;
+    NSArray<NSString *> *_audioFilters;
 }
 - (instancetype)initWithView:(VideoView *)view {
     if(!(self=[super init]))return nil;
@@ -123,7 +128,48 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     // Use the OS-supplied certificate bundle; certificate verification stays on.
     if([NSBundle.mainBundle URLForResource:@"RuntimeDependencies" withExtension:@"json"])
         mpv_set_option_string(_mpv,"tls-ca-file","/etc/ssl/cert.pem");
-    for(NSArray *pair in @[@[@"config",@"no"],@[@"audio-display",@"no"],@[@"tone-mapping",@"bt.2390"],@[@"vo",@"libmpv"],@[@"hwdec",@"no"],@[@"idle",@"yes"],@[@"keep-open",@"yes"],@[@"terminal",@"no"],@[@"volume",@"50"]])mpv_set_option_string(_mpv,[pair[0] UTF8String],[pair[1] UTF8String]);
+    for(NSArray *pair in @[
+        @[@"config",@"no"],
+        @[@"audio-display",@"no"],
+        @[@"vo",@"libmpv"],
+        @[@"hwdec",@"no"],
+        @[@"hwdec-codecs",@"all"],
+        @[@"idle",@"yes"],
+        @[@"keep-open",@"yes"],
+        @[@"terminal",@"no"],
+        @[@"volume",@"50"],
+        // High-precision rendering & scaling (active whenever AI SR is off/bypassed or downscaling 4K+)
+        @[@"scale",@"spline36"],
+        @[@"cscale",@"spline36"],
+        @[@"dscale",@"mitchell"],
+        @[@"correct-downscaling",@"yes"],
+        @[@"linear-downscaling",@"yes"],
+        @[@"sigmoid-upscaling",@"yes"],
+        @[@"fbo-format",@"rgba16f"],
+        @[@"dither-depth",@"auto"],
+        // Static mastering-peak HDR tone mapping (avoids vo_gpu dynamic peak overexposure)
+        @[@"tone-mapping",@"bt.2390"],
+        @[@"hdr-compute-peak",@"no"],
+        @[@"gamut-mapping-mode",@"desaturate"],
+        // Standard PNG screenshots use tone-mapped 8-bit Display P3 / sRGB output;
+        // Export HDR Image temporarily enables 16-bit software capture with BT.2100 tags.
+        @[@"screenshot-high-bit-depth",@"no"],
+        @[@"screenshot-tag-colorspace",@"no"],
+        @[@"screenshot-png-compression",@"4"],
+        // Native multi-channel Spatial Audio (AVSampleBufferAudioRenderer) with CoreAudio fallback
+        @[@"ao",@"avfoundation,coreaudio"],
+        @[@"avfoundation-spatial-audio",@"multichannel"],
+        @[@"audio-pitch-correction",@"yes"],
+        @[@"audio-channels",@"auto"],
+        // Subtitle charset auto-detection, ASS embedded fonts & seek preroll
+        @[@"sub-codepage",@"auto"],
+        @[@"sub-fix-timing",@"yes"],
+        @[@"embeddedfonts",@"yes"],
+        @[@"demuxer-mkv-subtitle-preroll",@"yes"],
+        // Accurate seeking across containers
+        @[@"hr-seek",@"yes"],
+        @[@"hr-seek-framedrop",@"yes"]
+    ]) mpv_set_option_string(_mpv,[pair[0] UTF8String],[pair[1] UTF8String]);
     NSArray *args=NSProcessInfo.processInfo.arguments;
     NSUInteger ipc=[args indexOfObject:@"--ipc"];
     if(ipc!=NSNotFound&&ipc+1<args.count)mpv_set_option_string(_mpv,"input-ipc-server",[args[ipc+1] UTF8String]);
@@ -170,9 +216,18 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
 - (void)applyPreferredAudioDevice {
     id list=[self property:@"audio-device-list"];
     if(![list isKindOfClass:NSArray.class])return;
+    NSString *matched=nil;
     BOOL available=[_preferredAudioDevice isEqual:@"auto"];
-    for(NSDictionary *entry in list)if([entry[@"name"] isEqual:_preferredAudioDevice])available=YES;
-    NSString *effective=available && !_audioDeviceFailed?_preferredAudioDevice:@"auto";
+    if(available)matched=@"auto";
+    NSRange slash=[_preferredAudioDevice rangeOfString:@"/"];
+    NSString *savedUID=slash.location!=NSNotFound?[_preferredAudioDevice substringFromIndex:slash.location+1]:nil;
+    for(NSDictionary *entry in list) {
+        NSString *name=entry[@"name"];
+        if(![name isKindOfClass:NSString.class])continue;
+        if([name isEqual:_preferredAudioDevice]){available=YES;matched=name;break;}
+        if(!matched && savedUID.length && [name hasSuffix:[@"/" stringByAppendingString:savedUID]]){available=YES;matched=name;}
+    }
+    NSString *effective=available && !_audioDeviceFailed?(matched?:_preferredAudioDevice):@"auto";
     _audioOutputStatus=_audioDeviceFailed?@"Saved device could not open · configured for System Default.":
         (available?@"":@"Saved device unavailable · configured for System Default.");
     if(![[self property:@"audio-device"] isEqual:effective]) {
@@ -180,6 +235,29 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
         if(result<0)_audioOutputStatus=@"Unable to change audio output. Select System Default or reopen the media.";
     }
     _observed[@"audio-device-list"]=list;
+}
+- (void)setNativeSpatialAudioMode:(NSString *)mode {
+    if(_closed)return;
+    NSString *clean=([mode isEqualToString:@"off"] || [mode isEqualToString:@"all"])?mode:@"multichannel";
+    dispatch_async(_queue,^{
+        if(!self->_mpv)return;
+        BOOL useAVF=![clean isEqualToString:@"off"];
+        if(useAVF) {
+            mpv_set_property_string(self->_mpv,"avfoundation-spatial-audio",clean.UTF8String);
+            mpv_set_property_string(self->_mpv,"ao","avfoundation,coreaudio");
+            mpv_set_property_string(self->_mpv,"audio-channels","auto");
+        } else {
+            mpv_set_property_string(self->_mpv,"ao","coreaudio");
+            mpv_set_property_string(self->_mpv,"audio-channels","auto-safe");
+        }
+        if(self->_fileLoaded) {
+            [self send:@[@"ao-reload"]];
+        }
+        self->_observed[@"current-ao"]=[self property:@"current-ao"];
+        self->_observed[@"audio-out-params"]=[self property:@"audio-out-params"];
+        [self applyPreferredAudioDevice];
+        [self poll];
+    });
 }
 - (void)selectPreferredAudioDevice:(NSString *)device {
     if(_closed)return;
@@ -297,7 +375,8 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     if (![[self property:@"path"] isEqual:_splitPath]) return NO;
     id filters=[self property:@"vf"];
     if ([filters isKindOfClass:NSArray.class]) for (NSDictionary *filter in filters) {
-        if ([filter[@"label"] isEqual:@"iive-sr"] && [filter[@"name"] isEqual:@"iive-fsrcnnx"]) {
+        if ([filter[@"label"] isEqual:@"iive-sr"] &&
+            ([filter[@"name"] isEqual:@"iive-fsrcnnx"] || [filter[@"name"] isEqual:@"iive-apple"])) {
             id metadata=[self property:@"vf-metadata/iive-sr"];
             id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
             if ([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005) return NO;
@@ -424,6 +503,40 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
         // this request ID together with the fresh playback clock and seek state.
     });
 }
+static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
+    if (!path.length || !colorSpaceName) return NO;
+    NSURL *srcURL = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)srcURL, NULL);
+    if (!src) return NO;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)@{(id)kCGImageSourceShouldCacheImmediately: @YES});
+    CFRelease(src);
+    if (!img) return NO;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(colorSpaceName);
+    CGImageRef tagged = cs ? CGImageCreateCopyWithColorSpace(img, cs) : NULL;
+    if (cs) CFRelease(cs);
+    CGImageRef outImg = tagged ?: img;
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"luma-tag-%@.png", NSUUID.UUID.UUIDString]];
+    NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+    BOOL ok = NO;
+    CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)tmpURL, CFSTR("public.png"), 1, NULL);
+    if (dst) {
+        CGImageDestinationAddImage(dst, outImg, NULL);
+        ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+    }
+    if (tagged) CGImageRelease(tagged);
+    CGImageRelease(img);
+    if (ok) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm replaceItemAtURL:srcURL withItemAtURL:tmpURL backupItemName:nil options:0 resultingItemURL:nil error:nil]) {
+            [fm removeItemAtURL:srcURL error:nil];
+            ok = [fm moveItemAtURL:tmpURL toURL:srcURL error:nil];
+        }
+    } else {
+        [[NSFileManager defaultManager] removeItemAtURL:tmpURL error:nil];
+    }
+    return ok;
+}
 - (void)saveSourceFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable))completion {
     [self saveFrameTo:destination expectedPath:path includeOverlays:NO completion:completion];
 }
@@ -435,11 +548,147 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
         NSString *error = nil;
         if (!self->_mpv || ![[self property:@"path"] isEqual:path]) {
             error = @"The video changed before the frame could be captured.";
-        } else {
-            int result = [self send:@[@"screenshot-to-file", destination, overlays ? @"window" : @"video"]];
-            if (result < 0) error = [NSString stringWithUTF8String:mpv_error_string(result)];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+            return;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        // When Native Metal EDR is active, mpv renders into a linear-light FBO (target-trc=linear,
+        // target-peak=250..1600). gl_video_screenshot allocates an integer UNORM texture [0, 1] and
+        // re-renders with active target-* options, which hard-clips linear EDR values > 1.0 and
+        // darkens the [0, 1] range. Temporarily switch to Display P3 / sRGB tone-mapped output for
+        // standard PNG capture, then immediately restore the live EDR properties.
+        id rawTrc = [self property:@"target-trc"];
+        id rawPrim = [self property:@"target-prim"];
+        id rawPeak = [self property:@"target-peak"];
+        NSString *savedTrc = [rawTrc isKindOfClass:NSString.class] ? (NSString *)rawTrc : @"auto";
+        NSString *savedPrim = [rawPrim isKindOfClass:NSString.class] ? (NSString *)rawPrim : @"auto";
+        NSString *savedPeak = (rawPeak && rawPeak != NSNull.null) ? [rawPeak description] : @"auto";
+        BOOL isLinearEDR = [savedTrc isEqualToString:@"linear"];
+
+        mpv_set_property_string(self->_mpv, "screenshot-sw", "no");
+        mpv_set_property_string(self->_mpv, "screenshot-high-bit-depth", "no");
+        mpv_set_property_string(self->_mpv, "screenshot-tag-colorspace", "no");
+        if (isLinearEDR) {
+            mpv_set_property_string(self->_mpv, "target-prim", "display-p3");
+            mpv_set_property_string(self->_mpv, "target-trc", "srgb");
+            mpv_set_property_string(self->_mpv, "target-peak", "auto");
+        }
+
+        int result = [self send:@[@"screenshot-to-file", destination, overlays ? @"window" : @"video"]];
+
+        if (isLinearEDR) {
+            mpv_set_property_string(self->_mpv, "target-prim", savedPrim.UTF8String);
+            mpv_set_property_string(self->_mpv, "target-trc", savedTrc.UTF8String);
+            mpv_set_property_string(self->_mpv, "target-peak", savedPeak.UTF8String);
+        }
+
+        if (result < 0) {
+            error = [NSString stringWithUTF8String:mpv_error_string(result)];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+            return;
+        }
+        BOOL isPNG = [[destination.pathExtension lowercaseString] isEqualToString:@"png"];
+        if (isLinearEDR && isPNG) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                retagPNGWithColorSpace(destination, kCGColorSpaceDisplayP3);
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+            });
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+        }
+    });
+}
+- (void)saveHDRFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable))completion {
+    dispatch_async(_queue, ^{
+        NSString *error = nil;
+        if (!self->_mpv || ![[self property:@"path"] isEqual:path]) {
+            error = @"The video changed before the HDR frame could be captured.";
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+            return;
+        }
+        // Use screenshot-sw=yes to bypass gl_video_screenshot's linear EDR FBO and capture
+        // the unclipped 16-bit source PQ/HLG video frame via vo_get_current_frame.
+        mpv_set_property_string(self->_mpv, "screenshot-format", "png");
+        mpv_set_property_string(self->_mpv, "screenshot-sw", "yes");
+        mpv_set_property_string(self->_mpv, "screenshot-high-bit-depth", "yes");
+        mpv_set_property_string(self->_mpv, "screenshot-tag-colorspace", "yes");
+
+        NSDictionary *vp = [self property:@"video-params"];
+        NSString *gamma = ([vp isKindOfClass:NSDictionary.class] && [vp[@"gamma"] isKindOfClass:NSString.class])
+            ? [vp[@"gamma"] lowercaseString] : @"";
+        BOOL isHLG = [gamma isEqualToString:@"hlg"] || [gamma isEqualToString:@"arib-std-b67"];
+        BOOL isPQ = [gamma isEqualToString:@"pq"] || [gamma isEqualToString:@"smpte2084"];
+        BOOL wantHEIC = [[destination.pathExtension lowercaseString] isEqualToString:@"heic"] ||
+                        [[destination.pathExtension lowercaseString] isEqualToString:@"heif"];
+        NSString *capturePath = wantHEIC
+            ? [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"luma-hdr-%@.png", NSUUID.UUID.UUIDString]]
+            : destination;
+
+        int result = [self send:@[@"screenshot-to-file", capturePath, @"video"]];
+
+        // Always restore standard screenshot defaults immediately.
+        mpv_set_property_string(self->_mpv, "screenshot-sw", "no");
+        mpv_set_property_string(self->_mpv, "screenshot-high-bit-depth", "no");
+        mpv_set_property_string(self->_mpv, "screenshot-tag-colorspace", "no");
+
+        if (result < 0) {
+            error = [NSString stringWithUTF8String:mpv_error_string(result)];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+            return;
+        }
+        CFStringRef hdrCSName = isHLG ? kCGColorSpaceITUR_2100_HLG : (isPQ ? kCGColorSpaceITUR_2100_PQ : NULL);
+        if (!wantHEIC) {
+            if (hdrCSName) {
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    retagPNGWithColorSpace(destination, hdrCSName);
+                    dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+                });
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+            }
+            return;
+        }
+        // Re-encode 16-bit HDR PNG to 10-bit HDR HEIC preserving ITU-R BT.2100 PQ/HLG.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *encodeError = nil;
+            NSURL *srcURL = [NSURL fileURLWithPath:capturePath];
+            NSURL *dstURL = [NSURL fileURLWithPath:destination];
+            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)srcURL, NULL);
+            CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)@{(id)kCGImageSourceShouldCacheImmediately: @YES}) : NULL;
+            if (img) {
+                CGImageRef hdrImg = NULL;
+                CGColorSpaceRef existingCS = CGImageGetColorSpace(img);
+                BOOL needsHDRTag = (!existingCS || !CGColorSpaceUsesITUR_2100TF(existingCS));
+                if (needsHDRTag && hdrCSName) {
+                    CGColorSpaceRef hdrCS = CGColorSpaceCreateWithName(hdrCSName);
+                    if (hdrCS) {
+                        hdrImg = CGImageCreateCopyWithColorSpace(img, hdrCS);
+                        CFRelease(hdrCS);
+                    }
+                }
+                CGImageRef finalImg = hdrImg ?: img;
+                CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)dstURL, CFSTR("public.heic"), 1, NULL);
+                if (dst) {
+                    NSDictionary *opts = @{
+                        (id)kCGImageDestinationLossyCompressionQuality: @0.95,
+                        (id)kCGImageDestinationPreserveGainMap: @YES
+                    };
+                    CGImageDestinationAddImage(dst, finalImg, (__bridge CFDictionaryRef)opts);
+                    if (!CGImageDestinationFinalize(dst)) {
+                        encodeError = @"Failed to encode 10-bit HDR HEIC image.";
+                    }
+                    CFRelease(dst);
+                } else {
+                    encodeError = @"Unable to create HDR HEIC destination.";
+                }
+                if (hdrImg) CGImageRelease(hdrImg);
+                CGImageRelease(img);
+            } else {
+                encodeError = @"Unable to read captured 16-bit HDR frame.";
+            }
+            if (src) CFRelease(src);
+            [[NSFileManager defaultManager] removeItemAtURL:srcURL error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(encodeError); });
+        });
     });
 }
 - (void)cancelWarmupForFileChange {
@@ -705,6 +954,26 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     NSDictionary *copy=[state copy];
     dispatch_async(_queue,^{ self->_rifePerformanceState=copy; });
 }
+- (void)applyAudioFilters:(NSArray<NSString *> *)filters {
+    if(_closed)return;
+    NSArray<NSString *> *copy=[filters copy]?:@[];
+    dispatch_async(_queue,^{
+        if(!self->_mpv)return;
+        if([self->_audioFilters isEqual:copy])return;
+        id current=[self property:@"af"];
+        if([current isKindOfClass:NSArray.class])for(NSDictionary *item in current) {
+            NSString *label=item[@"label"];
+            if([label isKindOfClass:NSString.class]&&[label hasPrefix:@"iive-audio"]) {
+                [self send:@[@"af",@"remove",[@"@" stringByAppendingString:label]]];
+            }
+        }
+        for(NSString *filter in copy) {
+            [self send:@[@"af",@"add",filter]];
+        }
+        self->_audioFilters=copy;
+        self->_observed[@"af"]=[self property:@"af"];
+    });
+}
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(NSString *)shader {
     if(_closed)return;
     dispatch_async(_queue,^{
@@ -788,6 +1057,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
 - (NSDictionary *)sanitizedMetricsRecordFromSnapshot:(NSDictionary *)s {
     NSMutableDictionary *rec = [NSMutableDictionary dictionary];
     rec[@"metrics-schema"] = s[@"metrics-schema"] ?: @2;
+    if (s[@"native-playback"]) rec[@"native-playback"] = s[@"native-playback"];
     rec[@"performance-sample"] = s[@"performance-sample"] ?: @NO;
     rec[@"media-id"] = anonymizedMediaID(s[@"path"]);
     for (NSString *k in @[@"seekable",@"paused-for-cache",@"network-reconnecting",@"network-retry-attempt",@"cache-buffering-state",@"demuxer-cache-duration",@"monotonic_s",@"playback-phase",@"media-loaded",@"media-switch-timing",@"media-switch-history-overwritten",@"pause",@"engine-paused",@"enhancement-warming",@"seeking",@"eof-reached",@"speed",@"time-pos",@"duration",@"hwdec",@"hwdec-current",@"video-codec",@"container-fps",@"estimated-vf-fps",@"frame-drop-count",@"decoder-frame-drop-count",@"avsync",@"video-bitrate",@"audio-bitrate",@"osd-dimensions",@"viewport-width",@"viewport-height",@"vo-passes",@"iive-rife",@"iive-fi",@"iive-sr",@"render-timing",@"render-callback-fps",@"display-fps",@"iive-scrub-seeks",@"iive-split-refresh-seeks",@"iive-seek-coalesced",@"iive-seek-queue-ms",@"iive-seek-command-ms",@"process-cpu-percent",@"process-memory-bytes",@"process-peak-sampled-footprint-bytes",@"process-resident-bytes",@"process-gpu-percent",@"apple-fi-supported",@"apple-sr-scales"])
@@ -976,7 +1246,26 @@ static NSArray *sanitizedFilterList(id rawVF) {
                     else if([text containsString:@"connection reset"] || [text containsString:@"error reading packet"])
                         _pendingNetworkError=@"The connection was interrupted while reading. Restore the connection, then retry.";
                 } else {
-                    _error=[NSString stringWithFormat:@"%s: %s",log->prefix,log->text];
+                    NSString *prefix = log->prefix ? [@(log->prefix) lowercaseString] : @"";
+                    NSString *text = log->text ? [@(log->text) lowercaseString] : @"";
+                    // VideoToolbox / FFmpeg can emit recoverable per-frame decode errors
+                    // during seeks, filter graph rebuilds, or minor bitstream glitches while
+                    // playback continues cleanly. Only surface fatal failures (END_FILE_REASON_ERROR)
+                    // or non-transient errors.
+                    BOOL transientDecodeError = ([prefix hasPrefix:@"ffmpeg/video"] || [prefix isEqualToString:@"vd"]) &&
+                        ([text containsString:@"hardware accelerator failed to decode"] ||
+                         [text containsString:@"failed to decode picture"] ||
+                         [text containsString:@"hwaccel initialisation returned error"] ||
+                         [text containsString:@"no frame!"] ||
+                         [text containsString:@"videotoolbox"] ||
+                         [text containsString:@"vtdec"] ||
+                         [text containsString:@"missing reference picture"] ||
+                         [text containsString:@"invalid nal unit"] ||
+                         [text containsString:@"non-existing pps"] ||
+                         [text containsString:@"error while decoding mb"]);
+                    if (!transientDecodeError) {
+                        _error=[NSString stringWithFormat:@"%s: %s",log->prefix,log->text];
+                    }
                 }
             }
         } else if(e->event_id==MPV_EVENT_PROPERTY_CHANGE) {
@@ -1007,6 +1296,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
             if(_fileLoaded || _warmState!=IIVEWarmIdle)_eventSnapshotNeeded=YES;
             if(_fileLoaded) {
                 _mediaStarted=YES;
+                _error=nil;
                 iive_switch_first(&_switchTiming.restart,NSProcessInfo.processInfo.systemUptime,_switchTiming.start);
             }
         } else if(e->event_id==MPV_EVENT_START_FILE || e->event_id==MPV_EVENT_END_FILE) {
@@ -1184,13 +1474,22 @@ static NSArray *sanitizedFilterList(id rawVF) {
     NSSize viewport=[_view pixelSize];s[@"viewport-width"]=@(viewport.width);s[@"viewport-height"]=@(viewport.height);
     double luminance=[_view presentationLuminance];s[@"presentation-luminance"]=isfinite(luminance)?@(luminance):NSNull.null;
     double speed=[s[@"speed"] isKindOfClass:NSNumber.class]?[s[@"speed"] doubleValue]:1;
-    if(speed!=_lastSpeed) {id filters=s[@"vf"];if([filters isKindOfClass:NSArray.class])for(NSDictionary *f in filters){NSString *label=f[@"label"];if([label isKindOfClass:NSString.class]&&[label hasPrefix:@"iive-"])[self send:@[@"vf-command",label,@"speed",@(speed).stringValue]];}_lastSpeed=speed;}
+    if(speed!=_lastSpeed) {
+        id filters=s[@"vf"];
+        if([filters isKindOfClass:NSArray.class])for(NSDictionary *f in filters){
+            NSString *label=f[@"label"];
+            if([label isKindOfClass:NSString.class] && [@[@"iive-rife",@"iive-fi",@"iive-sr"] containsObject:label])
+                [self send:@[@"vf-command",label,@"speed",@(speed).stringValue]];
+        }
+        _lastSpeed=speed;
+    }
     uint64_t renders=[_view renderCount];double now=NSProcessInfo.processInfo.systemUptime;
     s[@"render-timing"]=[_view renderTiming];
     s[@"rife-performance-policy"]=_rifePerformanceState?:NSNull.null;
     s[@"iive-rife-tier-commands"]=@(_rifeTierCommands);
     s[@"iive-filter-rebuild-seeks"]=@(_filterRebuildSeeks);
     s[@"metrics-schema"]=@2;
+    if (_nativePlaybackMetrics) s[@"native-playback"]=_nativePlaybackMetrics;
     s[@"render-callback-fps"]=_lastTime?@((renders-_lastRenders)/(now-_lastTime)):NSNull.null;
     s[@"monotonic_s"]=@(now);s[@"display-fps"]=NSNull.null;s[@"error"]=_error?:@"";
     _lastTime=now;_lastRenders=renders;
@@ -1200,7 +1499,17 @@ static NSArray *sanitizedFilterList(id rawVF) {
     if(!_srScales || w!=_capWidth || h!=_capHeight) {
         _capWidth=w;_capHeight=h;
         _srScales=(w>0&&h>0)?[VTLowLatencySuperResolutionScalerConfiguration supportedScaleFactorsForFrameWidth:w frameHeight:h]:@[];
-        _fiSupported=w>0 && h>0 && [VTLowLatencyFrameInterpolationConfiguration isSupported] && MAX(w,h)<=[VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1] && (int64_t)w*h<=[VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];
+        BOOL lowLatencyOK = NO;
+        if (@available(macOS 26.0, *)) {
+            lowLatencyOK = [VTLowLatencyFrameInterpolationConfiguration isSupported] &&
+                MAX(w,h)<=[VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1] &&
+                (int64_t)w*h<=[VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];
+        }
+        BOOL frcOK = NO;
+        if (@available(macOS 15.4, *)) {
+            frcOK = [VTFrameRateConversionConfiguration isSupported] && w<=8192 && h<=4320;
+        }
+        _fiSupported=w>0 && h>0 && (lowLatencyOK || frcOK);
     }
     s[@"apple-sr-scales"]=_srScales?:@[];s[@"apple-fi-supported"]=@(_fiSupported);
     if(_warmState!=IIVEWarmIdle) {
@@ -1208,6 +1517,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
         for(NSString *f in _filters) {
             NSString *label=[[f componentsSeparatedByString:@":"] firstObject];
             if([label hasPrefix:@"@"])label=[label substringFromIndex:1];
+            if(![@[@"iive-rife",@"iive-fi",@"iive-sr"] containsObject:label])continue;
             id meta=s[label];
             if(![meta isKindOfClass:NSDictionary.class] || !meta[@"state"] ||
                [@[@"warming",@"seek-preroll"] containsObject:meta[@"state"]])ready=NO;
@@ -1296,6 +1606,10 @@ static NSArray *sanitizedFilterList(id rawVF) {
         }
     });
 }
+- (void)setNativePlaybackMetrics:(NSDictionary *)metrics {
+    NSDictionary *snapshot=[metrics copy];
+    dispatch_async(_queue, ^{ self->_nativePlaybackMetrics=snapshot; });
+}
 - (nullable NSString *)activeMetricsPath {
     __block NSString *path=nil; if(_closed)return nil;
     dispatch_sync(_queue,^{ path=[self->_metricsPath copy]; }); return path;
@@ -1324,6 +1638,28 @@ static NSArray *sanitizedFilterList(id rawVF) {
         [self closeMetricsOnQueue]; [self poll];
         dispatch_async(dispatch_get_main_queue(),^{ completion(count,saved); });
     });
+}
+- (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality {
+    [self prewarmAppleFIWithWidth:width height:height factor:factor quality:quality is10Bit:NO];
+}
+- (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality is10Bit:(BOOL)is10Bit {
+    if (_closed) return;
+    typedef void (*PrewarmHDRFn)(int, int, int, int, int);
+    static PrewarmHDRFn fnHDR = NULL;
+    typedef void (*PrewarmFn)(int, int, int, int);
+    static PrewarmFn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fnHDR = (PrewarmHDRFn)dlsym(RTLD_DEFAULT, "iive_apple_prewarm_fi_hdr");
+        fn = (PrewarmFn)dlsym(RTLD_DEFAULT, "iive_apple_prewarm_fi");
+    });
+    int q = [quality isEqualToString:@"quality"] ? 2 : ([quality isEqualToString:@"normal"] ? 1 : 0);
+    int m = factor == 4 ? 4 : 2;
+    if (fnHDR) {
+        fnHDR(width, height, m, q, is10Bit ? 1 : 0);
+    } else if (fn && !is10Bit) {
+        fn(width, height, m, q);
+    }
 }
 - (void)shutdown {
     if(_closed)return;_closed=YES;self.onSnapshot=nil;self.onResolveNetwork=nil;

@@ -13,6 +13,7 @@ public final class RifeStream: @unchecked Sendable {
     public private(set) var lastTiming: (gpuSpanMS: Double, cpuWaitMS: Double)?
     private var paddedInputBuffer: CVPixelBuffer?
     private var nv12OutputPool: CVPixelBufferPool?
+    private var nv12OutputPoolIs10Bit: Bool = false
 
     public let width: Int
     public let height: Int
@@ -77,7 +78,9 @@ public final class RifeStream: @unchecked Sendable {
             throw RifeError.dimensionMismatch
         }
         let fmt = CVPixelBufferGetPixelFormatType(frame)
-        let allowed: Set<OSType> = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+        let isP010 = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        let isYUV = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) || isP010
+        let allowed: Set<OSType> = [kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange]
         guard allowed.contains(fmt) else {
             throw RifeError.unsupportedPixelFormat(fmt)
         }
@@ -89,7 +92,7 @@ public final class RifeStream: @unchecked Sendable {
             // Pad input if needed.
             let needsPad = (paddedW != width) || (paddedH != height)
             let paddedFrame: CVPixelBuffer
-            if needsPad && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            if needsPad && !isYUV {
                 paddedFrame = try paddedInput(frame)
             } else {
                 paddedFrame = frame
@@ -113,15 +116,17 @@ public final class RifeStream: @unchecked Sendable {
                 }
             }
 
-            if outputNV12 && nv12OutputPool == nil {
-                nv12OutputPool = try NV12Output.makePool(width: width, height: height)
+            let useYUVOut = outputNV12 || isP010
+            if useYUVOut && (nv12OutputPool == nil || nv12OutputPoolIs10Bit != isP010) {
+                nv12OutputPool = try NV12Output.makePool(width: width, height: height, is10Bit: isP010)
+                nv12OutputPoolIs10Bit = isP010
             }
-            // NV12 packing crops on GPU; legacy BGRA retains its existing output behavior.
+            // NV12/P010 packing crops on GPU; legacy BGRA retains its existing output behavior.
             var outBuffers: [CVPixelBuffer] = []
             for _ in timesteps {
                 let outBuf: CVPixelBuffer
-                if outputNV12, let pool = nv12OutputPool {
-                    outBuf = try NV12Output.allocate(pool)
+                if useYUVOut, let pool = nv12OutputPool {
+                    outBuf = try NV12Output.allocate(pool, is10Bit: isP010)
                 } else {
                     outBuf = try PixelBufferConvert.makeOutputPixelBuffer(width: paddedW, height: paddedH)
                 }
@@ -236,12 +241,16 @@ public final class RifeStream: @unchecked Sendable {
 
     /// Drop cached previous-frame state. Next push goes through the
     /// first-frame path. Cache buffers are retained for reuse.
-    public func reset(releasingUnusedResources: Bool = false) {
+    public func reset(releasingUnusedResources: Bool = false, keepingInputStaging: Bool = false) {
         queue.sync {
             lastTiming = nil
             hasCachedPrev = false
-            paddedInputBuffer = nil
             if releasingUnusedResources {
+                // A soft reset (e.g. scene cut) reuses the serial stream's input
+                // staging surface. Only explicit resource release drops it.
+                // Interactive seeks invalidate temporal state but can reuse this
+                // single, fixed-size surface. Idle output caches still get trimmed.
+                if !keepingInputStaging { paddedInputBuffer = nil }
                 // Free only idle surfaces: downstream may still own output frames.
                 graph.releaseTransientCaches()
                 if let pool = nv12OutputPool { CVPixelBufferPoolFlush(pool, .excessBuffers) }

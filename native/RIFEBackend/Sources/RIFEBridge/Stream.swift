@@ -8,8 +8,8 @@ private final class StreamSession {
  let processor:FrameProcessor
  var pending:[VideoFrame]=[]
  var lastError:Int32=0
- init(_ w:Int32,_ h:Int32,_ fps:Int32,_ tier:Int32,_ fallback:Bool,checkCancellation:() throws -> Void = {})throws {
-  processor=try FrameProcessor(width:Int(w),height:Int(h),fps:fps,tier:[.fast,.balanced,.hq][Int(tier)],autoFallback:fallback,nativeNV12Output:true,checkCancellation:checkCancellation)
+ init(_ w:Int32,_ h:Int32,_ fps:Int32,_ factor:Int32,_ tier:Int32,_ fallback:Bool,checkCancellation:() throws -> Void = {})throws {
+  processor=try FrameProcessor(width:Int(w),height:Int(h),fps:fps,factor:factor,tier:[.fast,.balanced,.hq][Int(tier)],autoFallback:fallback,nativeNV12Output:true,checkCancellation:checkCancellation)
  }
 }
 private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<StreamSession>.fromOpaque(p).takeUnretainedValue()}
@@ -17,12 +17,15 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
  streamCreateWithError(w,h,fps,tier,fallback,nil)
 }
 @c(iive_stream_create_with_error) public func streamCreateWithError(_ w:Int32,_ h:Int32,_ fps:Int32,_ tier:Int32,_ fallback:Int32,_ error:UnsafeMutablePointer<Int32>?)->UnsafeMutableRawPointer? {
- streamCreateCancellable(w,h,fps,tier,fallback,nil,nil,error)
+ streamCreateCancellableEx(w,h,fps,0,tier,fallback,nil,nil,error)
 }
 @c(iive_stream_create_cancellable) public func streamCreateCancellable(_ w:Int32,_ h:Int32,_ fps:Int32,_ tier:Int32,_ fallback:Int32,_ canceled:(@convention(c) (UnsafeMutableRawPointer?)->Int32)?,_ context:UnsafeMutableRawPointer?,_ error:UnsafeMutablePointer<Int32>?)->UnsafeMutableRawPointer? {
+ streamCreateCancellableEx(w,h,fps,0,tier,fallback,canceled,context,error)
+}
+@c(iive_stream_create_cancellable_ex) public func streamCreateCancellableEx(_ w:Int32,_ h:Int32,_ fps:Int32,_ factor:Int32,_ tier:Int32,_ fallback:Int32,_ canceled:(@convention(c) (UnsafeMutableRawPointer?)->Int32)?,_ context:UnsafeMutableRawPointer?,_ error:UnsafeMutablePointer<Int32>?)->UnsafeMutableRawPointer? {
  error?.pointee=0
  guard (0...2).contains(tier) else{error?.pointee=100;return nil}
- do{return Unmanaged.passRetained(try StreamSession(w,h,fps,tier,fallback != 0) {
+ do{return Unmanaged.passRetained(try StreamSession(w,h,fps,factor,tier,fallback != 0) {
   if let canceled, canceled(context) != 0 {throw CancellationError()}
  }).toOpaque()}
  catch let failure {error?.pointee=StreamFailure.code(for:failure);return nil}
@@ -31,7 +34,8 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
  guard let p else{return 100};return session(p).lastError
 }
 @c(iive_stream_destroy) public func streamDestroy(_ p:UnsafeMutableRawPointer?) {if let p{Unmanaged<StreamSession>.fromOpaque(p).release()}}
-@c(iive_stream_reset) public func streamReset(_ p:UnsafeMutableRawPointer?) {if let p{let s=session(p);s.pending=[];s.lastError=0;s.processor.reset()}}
+// mpv seeks reuse the same dimension-bound stream; destruction/resize releases it.
+@c(iive_stream_reset) public func streamReset(_ p:UnsafeMutableRawPointer?) {if let p{let s=session(p);s.pending=[];s.lastError=0;s.processor.reset(keepingInputStaging:true)}}
 @c(iive_stream_set_tier) public func streamSetTier(_ p:UnsafeMutableRawPointer?,_ tier:Int32)->Int32 {
  guard let p else{return -1}
  let s=session(p);s.lastError=0

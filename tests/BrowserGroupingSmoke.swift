@@ -1,5 +1,5 @@
 import Foundation
-private struct BrowserEntry: Identifiable, Equatable, Sendable {
+struct BrowserEntry: Identifiable, Equatable, Sendable {
     let id: String
     let name: String
     let url: URL

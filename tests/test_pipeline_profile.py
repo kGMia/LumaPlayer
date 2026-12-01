@@ -242,5 +242,38 @@ class ProfileTests(unittest.TestCase):
         finally:
             tmp_path.unlink(missing_ok=True)
 
+class NativePlaybackTests(unittest.TestCase):
+    def test_parked_mpv_is_excluded_from_native_summary(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as f:
+            json.dump({"playback-phase": "playing", "media-loaded": True,
+                       "frame-drop-count": 99,
+                       "native-playback": {"backend": "avkit", "opened_monotonic_s": 12}}, f)
+            path = Path(f.name)
+        try:
+            result = profile.describe_player_metrics(path)
+            self.assertEqual(result["total_snapshots"], 1)
+            self.assertEqual(result["mpv_snapshots"], 0)
+            self.assertEqual(result["active_snapshots"], 0)
+            self.assertEqual(result["native_playback"]["sessions"], 1)
+        finally:
+            path.unlink()
+
+    def test_native_callbacks_are_deduplicated_and_failures_not_timings(self):
+        native = {"backend": "avkit", "opened_monotonic_s": 100,
+                  "ready_after_open_ms": 500, "seek_history_overwritten": 2,
+                  "seek_completions": [
+                      {"token": 1, "precise": True, "finished": True, "elapsed_ms": 40},
+                      {"token": 2, "precise": False, "finished": False, "elapsed_ms": 100},
+                      {"token": 3, "precise": False, "finished": True, "elapsed_ms": float("nan")}]}
+        result = profile.native_playback_events([{}, {"native-playback": native}, {"native-playback": native}])
+        self.assertEqual(result["sessions"], 1)
+        self.assertEqual(result["precise_seek_ms"]["count"], 1)
+        self.assertEqual(result["precise_seek_ms"]["mean"], 40)
+        self.assertEqual(result["observed_failed_completions"], 1)
+        self.assertEqual(result["history_overwritten_counter"], 2)
+        self.assertIsNone(result["first_presented_ms"])
+        self.assertEqual(profile.native_playback_events([])["sessions"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

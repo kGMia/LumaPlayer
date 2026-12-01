@@ -18,13 +18,20 @@ int main(void)
     iive_latency_reset(&window);
     for (int i = 120; i > 0; i--) iive_latency_add(&window, i);
     assert(iive_latency_read(&window, &p50, &p95) && p50 == 60 && p95 == 114);
+    assert(window.cached);
+    p50 = p95 = -1;
+    assert(iive_latency_read(&window, &p50, &p95) && p50 == 60 && p95 == 114);
+    iive_latency_add(&window, NAN);
+    assert(window.cached); // rejected samples do not invalidate an unchanged window
     iive_latency_add(&window, 240);
+    assert(!window.cached);
     assert(window.count == 120 && window.next == 1);
     assert(iive_latency_read(&window, &p50, &p95) && p50 == 60 && p95 == 114);
     for (int i = 0; i < 120; i++) iive_latency_add(&window, 7.5);
     assert(iive_latency_read(&window, &p50, &p95) && p50 == 7.5 && p95 == 7.5);
     iive_latency_reset(&window);
     assert(window.count == 0 && window.next == 0);
+    assert(!window.cached);
     assert(!iive_latency_read(&window, &p50, &p95));
 
     // Stateless budget check

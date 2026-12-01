@@ -6,7 +6,7 @@ import MetalPerformanceShaders
 import MetalPerformanceShadersGraph
 
 public enum FSRCNNXTier: Int, Sendable { case fast8 = 8, quality16 = 16 }
-enum FSRError: Error { case unavailable(String) }
+public enum FSRError: Error { case unavailable(String) }
 struct FSRLayer: Decodable {
     let name: String, input: String
     let shape: [Int], weights: [Float], bias: [Float], alpha: [Float]
@@ -37,13 +37,25 @@ struct FSRWeights: Decodable {
         if fm.fileExists(atPath: sourceRelative.path) { return sourceRelative }
         return nil
     }
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedWeights: [FSRCNNXTier: FSRWeights] = [:]
+
     static func load(_ tier: FSRCNNXTier) throws -> FSRWeights {
+        cacheLock.lock()
+        if let hit = cachedWeights[tier] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
         let name = "fsrcnnx\(tier.rawValue)"
         guard let url = locateJSON(name) ?? Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Resources") else {
             throw FSRError.unavailable("Model resource missing")
         }
         let w = try JSONDecoder().decode(FSRWeights.self, from: Data(contentsOf: url))
         guard w.format == 1, w.tier == tier.rawValue, w.layout == "HWIO", w.subpixelOrder == "x*2+y", w.layers.count == 7 else {throw FSRError.unavailable("Model format mismatch")}
+        cacheLock.lock()
+        cachedWeights[tier] = w
+        cacheLock.unlock()
         return w
     }
 }
@@ -75,6 +87,47 @@ private enum FSRKernelCache {
     }
 }
 
+/// Bounded LRU cache of compiled MPSGraphExecutable instances keyed by (device, resolution, tier).
+/// Eliminates 200-500 ms graph recompilation stalls when switching episodes or toggling SR.
+private enum FSRExecutableCache {
+    struct Key: Hashable {
+        let deviceID: UInt64
+        let width: Int
+        let height: Int
+        let tier: Int
+    }
+    private static let lock = NSLock()
+    private static let maxEntries = 6
+    nonisolated(unsafe) private static var entries: [Key: MPSGraphExecutable] = [:]
+    nonisolated(unsafe) private static var order: [Key] = []
+
+    static func executable(for key: Key, build: () throws -> MPSGraphExecutable) throws -> MPSGraphExecutable {
+        lock.lock()
+        if let hit = entries[key] {
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+                order.append(key)
+            }
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let compiled = try build()
+        lock.lock()
+        if entries[key] == nil {
+            entries[key] = compiled
+            order.append(key)
+            while order.count > maxEntries {
+                let evicted = order.removeFirst()
+                entries.removeValue(forKey: evicted)
+            }
+        }
+        let resolved = entries[key] ?? compiled
+        lock.unlock()
+        return resolved
+    }
+}
+
 /// Synchronous per-worker GPU workspace with pre-bound tensor descriptors.
 /// One slot is sufficient because process waits for GPU completion before returning.
 public final class FSRCNNXModel {
@@ -91,6 +144,7 @@ public final class FSRCNNXModel {
     private let readLuma: MTLComputePipelineState, writeNV12: MTLComputePipelineState
     private let cache: CVMetalTextureCache
     private let inputs: CVPixelBufferPool, outputs: CVPixelBufferPool
+    private var outputs10Bit: CVPixelBufferPool?
     public init(device: MTLDevice, width: Int, height: Int, tier: FSRCNNXTier = .fast8) throws {
         guard width > 0, height > 0, width <= 4096, height <= 4096, width % 2 == 0, height % 2 == 0,
               let queue = device.makeCommandQueue() else {throw FSRError.unavailable("Invalid dimensions or GPU queue")}
@@ -116,33 +170,51 @@ public final class FSRCNNXModel {
             float sampleY = clamp(float(y.read(gid).r) * lumaScale, 0.0f, 1.0f);
             out[gid.y*y.get_width()+gid.x]=half(sampleY);
         }
-        kernel void fsrWriteNV12(device const half *subpixel [[buffer(0)]],
+        // Fused 2x2-block output kernel: 1 thread per input pixel writes 4 luma + 1 chroma
+        // (4x fewer thread dispatches, coalesced half4 subpixel load, zero UV branch divergence).
+        kernel void fsrWriteNV12(device const half4 *subpixel [[buffer(0)]],
                                  texture2d<half,access::sample> sourceUV [[texture(0)]],
-                                 texture2d<half,access::write> y [[texture(1)]] ,
+                                 texture2d<half,access::write> y [[texture(1)]],
                                  texture2d<half,access::write> uv [[texture(2)]],
                                  texture2d<half,access::sample> sourceY [[texture(3)]],
                                  constant float4 &chromaParams [[buffer(1)]],
                                  uint2 gid [[thread_position_in_grid]]) {
-            if(gid.x>=y.get_width() || gid.y>=y.get_height()) return;
+            uint uvW = uv.get_width();
+            uint uvH = uv.get_height();
+            if (gid.x >= uvW || gid.y >= uvH) return;
             constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::linear);
-            uint w=y.get_width()/2;
-            uint i=((gid.y/2)*w+gid.x/2)*4+(gid.x%2)*2+gid.y%2;
-            float2 lumaPos = (float2(gid)+0.5f)/float2(y.get_width(),y.get_height());
-            float srY = clamp(float(subpixel[i]), 0.0f, 1.0f);
+            uint2 base = gid << 1;
+            float invW = 1.0f / float(y.get_width());
+            float invH = 1.0f / float(y.get_height());
+            half4 sp = subpixel[gid.y * uvW + gid.x];
+            // subpixelOrder = x*2 + y -> [0]=(0,0), [1]=(0,1), [2]=(1,0), [3]=(1,1)
             float splitRatio = chromaParams.z;
-            // Comparison must preserve the normal model output on the SR side.
-            // The source side uses bilinear scaling to the same output dimensions.
-            half lumaOut = half(srY);
-            if(splitRatio > 0.0f && lumaPos.x < splitRatio) {
-                lumaOut = half(clamp(float(sourceY.sample(s,lumaPos).r) * chromaParams.y, 0.0f, 1.0f));
+            half y00 = half(clamp(float(sp[0]), 0.0f, 1.0f));
+            half y01 = half(clamp(float(sp[1]), 0.0f, 1.0f));
+            half y10 = half(clamp(float(sp[2]), 0.0f, 1.0f));
+            half y11 = half(clamp(float(sp[3]), 0.0f, 1.0f));
+            if (splitRatio > 0.0f) {
+                float u0 = (float(base.x) + 0.5f) * invW;
+                float u1 = (float(base.x + 1) + 0.5f) * invW;
+                float v0 = (float(base.y) + 0.5f) * invH;
+                float v1 = (float(base.y + 1) + 0.5f) * invH;
+                if (u0 < splitRatio) {
+                    y00 = half(clamp(float(sourceY.sample(s, float2(u0, v0)).r) * chromaParams.y, 0.0f, 1.0f));
+                    y01 = half(clamp(float(sourceY.sample(s, float2(u0, v1)).r) * chromaParams.y, 0.0f, 1.0f));
+                }
+                if (u1 < splitRatio) {
+                    y10 = half(clamp(float(sourceY.sample(s, float2(u1, v0)).r) * chromaParams.y, 0.0f, 1.0f));
+                    y11 = half(clamp(float(sourceY.sample(s, float2(u1, v1)).r) * chromaParams.y, 0.0f, 1.0f));
+                }
             }
-            y.write(half4(lumaOut,0,0,1),gid);
-            if((gid.x%2)==0 && (gid.y%2)==0) {
-                float2 pos=(float2(gid/2)+0.5f)/float2(uv.get_width(),uv.get_height());
-                pos.x += chromaParams.x / float(sourceUV.get_width());
-                float2 chroma = clamp(float2(sourceUV.sample(s,pos).rg) * chromaParams.y, 0.0f, 1.0f);
-                uv.write(half4(half2(chroma),0,1),gid/2);
-            }
+            y.write(half4(y00, 0, 0, 1), uint2(base.x,     base.y));
+            y.write(half4(y01, 0, 0, 1), uint2(base.x,     base.y + 1));
+            y.write(half4(y10, 0, 0, 1), uint2(base.x + 1, base.y));
+            y.write(half4(y11, 0, 0, 1), uint2(base.x + 1, base.y + 1));
+            float2 pos = (float2(gid) + 0.5f) / float2(uvW, uvH);
+            pos.x += chromaParams.x / float(sourceUV.get_width());
+            float2 chroma = clamp(float2(sourceUV.sample(s, pos).rg) * chromaParams.y, 0.0f, 1.0f);
+            uv.write(half4(half2(chroma), 0, 1), gid);
         }
         """
         (readLuma, writeNV12) = try FSRKernelCache.pipelines(device: device, source: shaderSource, fallback: Self.locateMetallib())
@@ -154,40 +226,44 @@ public final class FSRCNNXModel {
         // not a resident-memory cap; large outputs keep the old zero minimum.
         let keepOutputs = UInt64(width*2) * UInt64(height*2) * 3 <= 32 * 1024 * 1024 ? 2 : 0
         outputs=try Self.pool(width*2,height*2,minimum:keepOutputs)
-        let graph=MPSGraph(), shape:[NSNumber]=inShape
-        let tensor=graph.placeholder(shape:shape,dataType:.float16,name:"luma")
-        var tensors=["input":tensor]
-        func constant(_ values:[Float],_ shape:[Int])->MPSGraphTensor {
-            let halves=values.map{Float16($0)}
-            let bytes=halves.withUnsafeBytes{Data($0)}
-            return graph.constant(bytes,shape:shape.map{NSNumber(value:$0)},dataType:.float16)
-        }
-        for layer in weights.layers {
-            guard layer.shape.count==4,layer.weights.count==layer.shape.reduce(1,*),
-                  layer.bias.count==layer.shape[3], let source=tensors[layer.input] else {throw FSRError.unavailable("Invalid layer \(layer.name)")}
-            let radius=layer.shape[0]/2
-            let padded=radius==0 ? source : graph.padTensor(source,with:.clampToEdge,
-                leftPadding:[0,NSNumber(value:radius),NSNumber(value:radius),0],
-                rightPadding:[0,NSNumber(value:radius),NSNumber(value:radius),0],constantValue:0,name:nil)
-            let descriptor=MPSGraphConvolution2DOpDescriptor(strideInX:1,strideInY:1,dilationRateInX:1,dilationRateInY:1,groups:1,paddingLeft:0,paddingRight:0,paddingTop:0,paddingBottom:0,paddingStyle:.explicit,dataLayout:.NHWC,weightsLayout:.HWIO)!
-            var value=graph.convolution2D(padded,weights:constant(layer.weights,layer.shape),descriptor:descriptor,name:layer.name)
-            value=graph.addition(value,constant(layer.bias,[1,1,1,layer.bias.count]),name:nil)
-            if let skip=layer.skip {
-                guard let residual=tensors[skip] else {throw FSRError.unavailable("Missing residual")}
-                value=graph.addition(value,residual,name:nil)
+        let cacheKey = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue)
+        let loadedWeights = weights
+        executable = try FSRExecutableCache.executable(for: cacheKey) {
+            let graph=MPSGraph(), shape:[NSNumber]=inShape
+            let tensor=graph.placeholder(shape:shape,dataType:.float16,name:"luma")
+            var tensors=["input":tensor]
+            func constant(_ values:[Float],_ shape:[Int])->MPSGraphTensor {
+                let halves=values.map{Float16($0)}
+                let bytes=halves.withUnsafeBytes{Data($0)}
+                return graph.constant(bytes,shape:shape.map{NSNumber(value:$0)},dataType:.float16)
             }
-            if !layer.alpha.isEmpty {
-                guard layer.alpha.count==layer.bias.count else {throw FSRError.unavailable("Invalid PReLU")}
-                let zero=graph.constant(0,dataType:.float16)
-                value=graph.addition(graph.maximum(value,zero,name:nil),
-                    graph.multiplication(constant(layer.alpha,[1,1,1,layer.alpha.count]),graph.minimum(value,zero,name:nil),name:nil),name:nil)
+            for layer in loadedWeights.layers {
+                guard layer.shape.count==4,layer.weights.count==layer.shape.reduce(1,*),
+                      layer.bias.count==layer.shape[3], let source=tensors[layer.input] else {throw FSRError.unavailable("Invalid layer \(layer.name)")}
+                let radius=layer.shape[0]/2
+                let padded=radius==0 ? source : graph.padTensor(source,with:.clampToEdge,
+                    leftPadding:[0,NSNumber(value:radius),NSNumber(value:radius),0],
+                    rightPadding:[0,NSNumber(value:radius),NSNumber(value:radius),0],constantValue:0,name:nil)
+                let descriptor=MPSGraphConvolution2DOpDescriptor(strideInX:1,strideInY:1,dilationRateInX:1,dilationRateInY:1,groups:1,paddingLeft:0,paddingRight:0,paddingTop:0,paddingBottom:0,paddingStyle:.explicit,dataLayout:.NHWC,weightsLayout:.HWIO)!
+                var value=graph.convolution2D(padded,weights:constant(layer.weights,layer.shape),descriptor:descriptor,name:layer.name)
+                value=graph.addition(value,constant(layer.bias,[1,1,1,layer.bias.count]),name:nil)
+                if let skip=layer.skip {
+                    guard let residual=tensors[skip] else {throw FSRError.unavailable("Missing residual")}
+                    value=graph.addition(value,residual,name:nil)
+                }
+                if !layer.alpha.isEmpty {
+                    guard layer.alpha.count==layer.bias.count else {throw FSRError.unavailable("Invalid PReLU")}
+                    let zero=graph.constant(0,dataType:.float16)
+                    value=graph.addition(graph.maximum(value,zero,name:nil),
+                        graph.multiplication(constant(layer.alpha,[1,1,1,layer.alpha.count]),graph.minimum(value,zero,name:nil),name:nil),name:nil)
+                }
+                tensors[layer.name]=value
             }
-            tensors[layer.name]=value
+            guard let result=tensors["stage6"] else {throw FSRError.unavailable("Missing output")}
+            let compilation=MPSGraphCompilationDescriptor();compilation.optimizationLevel = .level1
+            return graph.compile(with:MPSGraphDevice(mtlDevice:device),
+                feeds:[tensor:MPSGraphShapedType(shape:shape,dataType:.float16)],targetTensors:[result],targetOperations:nil,compilationDescriptor:compilation)
         }
-        guard let result=tensors["stage6"] else {throw FSRError.unavailable("Missing output")}
-        let compilation=MPSGraphCompilationDescriptor();compilation.optimizationLevel = .level1
-        executable=graph.compile(with:MPSGraphDevice(mtlDevice:device),
-            feeds:[tensor:MPSGraphShapedType(shape:shape,dataType:.float16)],targetTensors:[result],targetOperations:nil,compilationDescriptor:compilation)
     }
     private static func locateMetallib() -> URL? {
         let fm = FileManager.default
@@ -214,10 +290,11 @@ public final class FSRCNNXModel {
         }
         return nil
     }
-    private static func pool(_ w:Int,_ h:Int,minimum:Int=0)throws->CVPixelBufferPool {
+    private static func pool(_ w:Int,_ h:Int,minimum:Int=0,tenBit:Bool=false)throws->CVPixelBufferPool {
         var pool:CVPixelBufferPool?
+        let pixelFormat = tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let attrs:[CFString:Any]=[kCVPixelBufferWidthKey:w,kCVPixelBufferHeightKey:h,
-            kCVPixelBufferPixelFormatTypeKey:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey:pixelFormat,
             kCVPixelBufferIOSurfacePropertiesKey:[:],kCVPixelBufferMetalCompatibilityKey:true]
         let policy=[kCVPixelBufferPoolMinimumBufferCountKey:minimum] as CFDictionary
         guard CVPixelBufferPoolCreate(nil,policy,attrs as CFDictionary,&pool)==kCVReturnSuccess,let pool else {throw FSRError.unavailable("Pixel pool")}
@@ -229,6 +306,13 @@ public final class FSRCNNXModel {
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limits,&out)==kCVReturnSuccess,let out else {throw FSRError.unavailable("Pixel pool capacity")}
         return out
     }
+    private func outputPool(tenBit: Bool) throws -> CVPixelBufferPool {
+        guard tenBit else { return outputs }
+        if let existing = outputs10Bit { return existing }
+        let created = try Self.pool(width * 2, height * 2, minimum: 0, tenBit: true)
+        outputs10Bit = created
+        return created
+    }
     /// Worker boundary only; outstanding output frames retain their own surfaces.
     public func releaseUnusedResources() {
         inflightSemaphore.wait()
@@ -236,6 +320,7 @@ public final class FSRCNNXModel {
         CVMetalTextureCacheFlush(cache, 0)
         CVPixelBufferPoolFlush(inputs, .excessBuffers)
         CVPixelBufferPoolFlush(outputs, .excessBuffers)
+        if let outputs10Bit { CVPixelBufferPoolFlush(outputs10Bit, .excessBuffers) }
     }
     public func makeInput()throws->CVPixelBuffer {try allocate(inputs)}
     private func plane(_ pixels:CVPixelBuffer,_ index:Int,tenBit:Bool=false,writable:Bool=false)throws->(CVMetalTexture,MTLTexture) {
@@ -263,9 +348,9 @@ public final class FSRCNNXModel {
         frameCount &+= 1
         let shouldFlushCache = (frameCount & 63) == 0
         if shouldFlushCache { CVMetalTextureCacheFlush(cache, 0) }
-        let output=try allocate(outputs)
+        let output=try allocate(try outputPool(tenBit: isTenBit))
         let y=try plane(pixels,0,tenBit:isTenBit),uv=try plane(pixels,1,tenBit:isTenBit)
-        let oy=try plane(output,0,writable:true),ouv=try plane(output,1,writable:true)
+        let oy=try plane(output,0,tenBit:isTenBit,writable:true),ouv=try plane(output,1,tenBit:isTenBit,writable:true)
         defer{withExtendedLifetime((y,uv,oy,ouv,pixels,output)) {}}
         guard let cb=queue.makeCommandBuffer() else {throw FSRError.unavailable("Command buffer")}
         let command=MPSCommandBuffer(commandBuffer:cb)
@@ -284,7 +369,7 @@ public final class FSRCNNXModel {
         let clampedSplit = max(0.0, min(1.0, splitRatio))
         var chromaParams=SIMD4<Float>(chromaLeft ? 0.25 : 0.0, inputScale, clampedSplit, 0.0)
         write.setBytes(&chromaParams,length:MemoryLayout<SIMD4<Float>>.size,index:1)
-        dispatch(write,writeNV12,width*2,height*2);write.endEncoding()
+        dispatch(write,writeNV12,width,height);write.endEncoding()
         // MPSGraph may commitAndContinue internally. The original buffer marks
         // the start; the current root marks completion of ALL graph work.
         let final=command.rootCommandBuffer

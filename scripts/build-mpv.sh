@@ -19,9 +19,11 @@ fi
 scripts/build-native.sh
 scripts/build-apple.sh
 python3 scripts/prepare-mpv.py "$src"
-meson setup --reconfigure build/mpv "$src" --buildtype=release \
+# Homebrew upgrades remove versioned Cellar paths; discard cached dependency
+# discovery before reconfiguring so headers and libraries resolve together.
+meson setup --clearcache --reconfigure build/mpv "$src" --buildtype=release \
   -Dauto_features=disabled -Dgpl=true -Dlibmpv=true -Dcplayer=true \
-  -Dgl=enabled -Dplain-gl=enabled -Dcoreaudio=enabled -Dswift-build=disabled \
+  -Dgl=enabled -Dplain-gl=enabled -Dcoreaudio=enabled -Davfoundation=enabled -Dswift-build=disabled \
   -Dlcms2=enabled -Dcocoa=disabled -Dgl-cocoa=disabled -Dvideotoolbox-gl=enabled
 meson compile -C build/mpv
 clang -Wno-deprecated-declarations -I "$src/include" scripts/render-smoke.c \

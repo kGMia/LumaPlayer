@@ -184,14 +184,16 @@ struct TimelinePreviewBubble: View {
     let timestamp: String
     var imageTimestamp: String?
     let chapter: String?
+    var chapterSummary: String? = nil
     var status: String?
     var compact = false
+    var active = true
     var body: some View {
-        let thumbW: CGFloat = compact ? 120 : 160
-        let thumbH: CGFloat = compact ? 68 : 90
+        let thumbW: CGFloat = compact ? 124 : 172
+        let thumbH: CGFloat = compact ? 70 : 97
         let thumbShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let unavailable = status?.hasPrefix("Preview unavailable") == true
-        VStack(spacing: 5) {
+        VStack(spacing: 4) {
             ZStack(alignment: .topTrailing) {
                 thumbShape
                     .fill(.white.opacity(0.06))
@@ -244,11 +246,18 @@ struct TimelinePreviewBubble: View {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: status != nil)
 
             if let chapter, !chapter.isEmpty {
-                Text(chapter)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: thumbW)
+                VStack(spacing: 2) {
+                    Text(chapter)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: thumbW)
+                    if let summary = chapterSummary, !summary.isEmpty {
+                        PreviewMarqueeText(text: summary, maxWidth: thumbW, active: active)
+                    }
+                }
+                .frame(width: thumbW)
             }
             Text(timestamp)
                 .contentTransition(.numericText())
@@ -260,6 +269,81 @@ struct TimelinePreviewBubble: View {
         .modifier(PlaybackGlass(cornerRadius: 12))
         .shadow(color: .black.opacity(0.35), radius: 8, y: 4)
         .allowsHitTesting(false)
+    }
+}
+
+/// Smoothly scrolls long chapter descriptions horizontally inside the timeline preview bubble so the full text is readable.
+private struct PreviewMarqueeText: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let text: String
+    let maxWidth: CGFloat
+    let active: Bool
+    @State private var textWidth: CGFloat = 0
+    @State private var offsetX: CGFloat = 0
+
+    private var overflow: CGFloat { max(0, textWidth - maxWidth) }
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                Text(text)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .frame(width: maxWidth)
+            } else {
+                ZStack(alignment: overflow > 1 ? .leading : .center) {
+                    Text(text)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                            if abs(textWidth - width) > 0.5 { textWidth = width }
+                        }
+                        .offset(x: overflow > 1 ? offsetX : 0)
+                }
+                .frame(width: maxWidth, height: 14, alignment: overflow > 1 ? .leading : .center)
+                .clipped()
+                .mask {
+                    if overflow > 1 {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.06),
+                                .init(color: .black, location: 0.94),
+                                .init(color: .clear, location: 1)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    } else {
+                        Color.black
+                    }
+                }
+                .task(id: "\(text)|\(Int(textWidth))|\(Int(maxWidth))|\(active)") {
+                    offsetX = 0
+                    guard active, overflow > 1 else { return }
+                    let distance = overflow
+                    let duration = max(1.4, min(6.5, Double(distance) / 30.0))
+                    let slideMS = Int((duration * 1000).rounded())
+                    let edgeDwellMS = 350
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .milliseconds(edgeDwellMS)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeInOut(duration: duration)) {
+                            offsetX = -distance
+                        }
+                        do { try await Task.sleep(for: .milliseconds(slideMS + edgeDwellMS)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeInOut(duration: duration)) {
+                            offsetX = 0
+                        }
+                        do { try await Task.sleep(for: .milliseconds(slideMS)) } catch { return }
+                    }
+                }
+            }
+        }
     }
 }
 
