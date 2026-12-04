@@ -1061,6 +1061,7 @@ struct MediaTrack: Identifiable, Equatable {
     private var pendingQueue: ([URL], Bool)?
     let playbackMemory = PlaybackMemory()
     private var localMemoryContext: (path: String, stamp: PlaybackFileStamp)?
+    private var pendingRestoredExternalSubtitles: (path: String, primary: String?, secondary: String?)?
     private var localPreparationTask: Task<Void, Never>?
     var subtitleDiscoveryTask: Task<Void, Never>?
     var playbackMemoryGeneration: UInt64 = 0
@@ -2091,7 +2092,16 @@ struct MediaTrack: Identifiable, Equatable {
                 updatedRecent.insert(path, at: 0)
                 updatedRecent = Array(updatedRecent.prefix(12))
                 if recent != updatedRecent { recent = updatedRecent; defaults.set(recent, forKey: "recent"); broadcastSharedSettings() }
-                autoLoadMatchingSubtitles(for: URL(fileURLWithPath: path))
+                let savedExt = (pendingRestoredExternalSubtitles?.path == path) ? pendingRestoredExternalSubtitles : nil
+                pendingRestoredExternalSubtitles = nil
+                let primaryExt = savedExt?.primary.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+                let secondaryExt = savedExt?.secondary.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+                if primaryExt != nil || secondaryExt != nil {
+                    if let primaryExt { loadExternalSubtitle(URL(fileURLWithPath: primaryExt), secondary: false, showOSD: false) }
+                    if let secondaryExt, secondaryExt != primaryExt { loadExternalSubtitle(URL(fileURLWithPath: secondaryExt), secondary: true, showOSD: false) }
+                } else {
+                    autoLoadMatchingSubtitles(for: URL(fileURLWithPath: path))
+                }
             }
             srScaleEligible = false
             effectiveSourceTask?.cancel(); effectiveSourceTask = nil
@@ -2658,9 +2668,13 @@ struct MediaTrack: Identifiable, Equatable {
             guard !Task.isCancelled, let self, let currentSession, self.session === currentSession else { return }
             guard self.playbackMemoryGeneration == memoryGeneration else { return }
             self.localMemoryContext = stamp.map { (file, $0) }
+            self.pendingRestoredExternalSubtitles = nil
             options = self.rememberMediaSelections ? ["speed": "1"] : [:]
             if let stamp, let record = self.playbackMemory.record(for: file, stamp: stamp) {
                 options.merge(record.options(resume: shouldResume, selections: self.rememberMediaSelections)) { _, saved in saved }
+                if self.rememberMediaSelections && (record.externalSubtitle != nil || record.externalSecondarySubtitle != nil) {
+                    self.pendingRestoredExternalSubtitles = (file, record.externalSubtitle, record.externalSecondarySubtitle)
+                }
             } else if shouldResume, stamp != nil,
                       let old = self.defaults.dictionary(forKey: "positions")?[file] as? Double, old.isFinite, old > 5 {
                 options["start"] = String(old)
@@ -2724,11 +2738,15 @@ struct MediaTrack: Identifiable, Equatable {
                 (type != "sub" || ($0["main-selection"] as? Int ?? 0) == slot) }
                 .flatMap { ($0["id"] as? Int).map(String.init) } ?? "no"
         }
+        let primarySubSelection = memorySelection(subtitleID, type: "sub")
+        let secondarySubSelection = memorySelection(secondarySubtitleID, type: "sub", slot: 1)
         let record = PlaybackMemoryRecord(stamp: context.stamp, updated: Date(),
             position: resumePlayback && position < duration - 10 ? max(0, position) : 0, speed: rememberMediaSelections ? speed : 1,
             audio: rememberMediaSelections ? PlaybackMemoryRecord.embeddedSelection(memorySelection(audioID, type: "audio"), type: "audio", tracks: tracks) : nil,
-            subtitle: rememberMediaSelections ? PlaybackMemoryRecord.embeddedSelection(memorySelection(subtitleID, type: "sub"), type: "sub", tracks: tracks) : nil,
-            secondarySubtitle: rememberMediaSelections ? PlaybackMemoryRecord.embeddedSelection(memorySelection(secondarySubtitleID, type: "sub", slot: 1), type: "sub", tracks: tracks) : nil)
+            subtitle: rememberMediaSelections ? PlaybackMemoryRecord.embeddedSelection(primarySubSelection, type: "sub", tracks: tracks) : nil,
+            secondarySubtitle: rememberMediaSelections ? PlaybackMemoryRecord.embeddedSelection(secondarySubSelection, type: "sub", tracks: tracks) : nil,
+            externalSubtitle: rememberMediaSelections ? PlaybackMemoryRecord.externalSubtitlePath(primarySubSelection, tracks: tracks) : nil,
+            externalSecondarySubtitle: rememberMediaSelections ? PlaybackMemoryRecord.externalSubtitlePath(secondarySubSelection, tracks: tracks) : nil)
         playbackMemory.save(record, for: path)
         // Retire migrated entries so a replaced file cannot resurrect old progress.
         if var legacy = defaults.dictionary(forKey: "positions"), legacy.removeValue(forKey: path) != nil {
