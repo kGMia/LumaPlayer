@@ -1,0 +1,112 @@
+diff --git a/video/out/gpu/shader_cache.c b/video/out/gpu/shader_cache.c
+index 0f800cd..8e0a1e9 100644
+--- a/video/out/gpu/shader_cache.c
++++ b/video/out/gpu/shader_cache.c
+@@ -413,6 +413,16 @@ void gl_sc_uniform_vec3(struct gl_shader_cache *sc, char *name, float f[3])
+     u->v.f[2] = f[2];
+ }
+ 
++void gl_sc_uniform_vec4(struct gl_shader_cache *sc, char *name, float f[4])
++{
++    struct sc_uniform *u = find_uniform(sc, bstr0(name));
++    u->input.type = RA_VARTYPE_FLOAT;
++    u->input.dim_v = 4;
++    u->glsl_type = "vec4";
++    update_uniform_params(sc, u);
++    memcpy(u->v.f, f, 4 * sizeof(float));
++}
++
+ static void transpose2x2(float r[2 * 2])
+ {
+     MPSWAP(float, r[0+2*1], r[1+2*0]);
+diff --git a/video/out/gpu/shader_cache.h b/video/out/gpu/shader_cache.h
+index 3b99765..d76f054 100644
+--- a/video/out/gpu/shader_cache.h
++++ b/video/out/gpu/shader_cache.h
+@@ -41,6 +41,7 @@ void gl_sc_uniform_f_bstr(struct gl_shader_cache *sc, struct bstr name, float f)
+ void gl_sc_uniform_i_bstr(struct gl_shader_cache *sc, struct bstr name, int f);
+ void gl_sc_uniform_vec2(struct gl_shader_cache *sc, char *name, float f[2]);
+ void gl_sc_uniform_vec3(struct gl_shader_cache *sc, char *name, float f[3]);
++void gl_sc_uniform_vec4(struct gl_shader_cache *sc, char *name, float f[4]);
+ void gl_sc_uniform_mat2(struct gl_shader_cache *sc, char *name,
+                         bool transpose, float *v);
+ void gl_sc_uniform_mat3(struct gl_shader_cache *sc, char *name,
+diff --git a/video/out/gpu/video.c b/video/out/gpu/video.c
+index 6122e51..af1b6e7 100644
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -40,6 +40,7 @@
+ #include "video_shaders.h"
+ #include "user_shaders.h"
+ #include "error_diffusion.h"
++#include "iive_dovi.h"
+ #include "video/out/filter_kernels.h"
+ #include "video/out/aspect.h"
+ #include "video/out/dither.h"
+@@ -156,6 +157,7 @@ struct gl_video {
+     bool force_clear_color;
+ 
+     struct gl_shader_cache *sc;
++    pl_shader iive_dovi_shader;
+ 
+     struct osd_state *osd_state;
+     struct mpgl_osd *osd;
+@@ -2554,6 +2556,11 @@ static void pass_convert_yuv(struct gl_video *p)
+ {
+     struct gl_shader_cache *sc = p->sc;
+ 
++    if (p->image.mpi) {
++        struct mp_image_params current = p->image.mpi->params;
++        mp_image_params_restore_dovi_mapping(&current);
++        p->image_params.color = current.color;
++    }
+     struct mp_csp_params cparams = MP_CSP_PARAMS_DEFAULTS;
+     cparams.gray = p->is_gray;
+     cparams.is_float = p->ra_format.component_type == RA_CTYPE_FLOAT;
+@@ -2573,6 +2580,18 @@ static void pass_convert_yuv(struct gl_video *p)
+     // We always explicitly normalize the range in pass_read_video
+     cparams.input_bits = cparams.texture_bits = 0;
+ 
++    // Read metadata from THIS frame, not cached format parameters. RPU may
++    // change every frame without a format reconfiguration (including after seek).
++    struct mp_image *frame = p->image.mpi;
++    bool dovi = frame && frame->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
++                frame->params.repr.dovi && !frame->params.no_dovi;
++    if (dovi && iive_dovi_decode(sc, &p->iive_dovi_shader, p->ra->glsl_version,
++                                 frame->params.repr, &cparams)) {
++        p->image_params.color = frame->params.color;
++        pass_describe(p, "IIVE Dolby Vision RPU mapping (SDR output)");
++        goto iive_color_converted;
++    }
++
+     // Conversion to RGB. For RGB itself, this still applies e.g. brightness
+     // and contrast controls, or expansion of e.g. LSB-packed 10 bit data.
+     struct pl_transform3x3 m = {0};
+@@ -2622,6 +2641,7 @@ static void pass_convert_yuv(struct gl_video *p)
+               gl_sc_bvec(p->sc, 3));
+     }
+ 
++iive_color_converted:
+     p->components = 3;
+     if (!p->has_alpha) {
+         GLSL(color.a = 1.0;)
+@@ -4216,6 +4236,7 @@ void gl_video_uninit(struct gl_video *p)
+ 
+     uninit_video(p);
+     ra_hwdec_ctx_uninit(&p->hwdec_ctx);
++    pl_shader_free(&p->iive_dovi_shader);
+     gl_sc_destroy(p->sc);
+ 
+     ra_tex_free(p->ra, &p->lut_3d_texture);
+diff --git a/video/out/opengl/common.c b/video/out/opengl/common.c
+index 9357674..20bb77c 100644
+--- a/video/out/opengl/common.c
++++ b/video/out/opengl/common.c
+@@ -141,6 +141,7 @@ static const struct gl_functions gl_functions[] = {
+             DEF_FN(Uniform1f),
+             DEF_FN(Uniform2f),
+             DEF_FN(Uniform3f),
++            DEF_FN(Uniform4f),
+             DEF_FN(Uniform1i),
+             DEF_FN(UniformMatrix2fv),
+             DEF_FN(UniformMatrix3fv),

@@ -134,7 +134,7 @@ static bool supported(struct mp_image *img, int fps)
         img->params.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION &&
         img->pts != MP_NOPTS_VALUE && isfinite(img->pts) &&
         img->nominal_fps > 0 && img->nominal_fps <= 120.01 &&
-        !img->params.rotate && iive_surface_supported_input(img);
+        iive_surface_supported_input(img);
 }
 
 // Zero-copy IOSurface acquisition for VT hwdec and upstream filters; swscale fallback into pooled NV12/BGRA.

@@ -125,6 +125,9 @@
         }
       }
     },
+    "· Metal" : {
+
+    },
     "· SR" : {
       "localizations" : {
         "zh-Hant" : {
@@ -306,6 +309,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@ · 已耗時 %@"
+          }
+        }
+      }
+    },
+    "%@ · Metal HDR %lld nits" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ · Metal HDR %2$lld nits"
           }
         }
       }
@@ -1842,6 +1855,9 @@
           }
         }
       }
+    },
+    "Active: %@ · Switching renderer applies to new windows or after restarting Luma Player." : {
+
     },
     "Adaptive to Video" : {
       "localizations" : {
@@ -15427,6 +15443,12 @@
         }
       }
     },
+    "Metal / Vulkan gpu-next (Default)" : {
+
+    },
+    "Metal / Vulkan gpu-next maps per-frame Dolby Vision RPU natively via libplacebo (with Metal HDR output when EDR is active). Full dual-layer enhancement reconstruction and SDR-only neural effects are bypassed." : {
+
+    },
     "Microsoft app registration instructions" : {
       "localizations" : {
         "zh-Hans" : {
@@ -18780,6 +18802,9 @@
           }
         }
       }
+    },
+    "OpenGL + Metal EDR (Compatibility)" : {
+
     },
     "OpenSubtitles API Key" : {
       "localizations" : {
@@ -23470,6 +23495,9 @@
           }
         }
       }
+    },
+    "Restart Luma Player or open a new window to activate the selected renderer." : {
+
     },
     "Restart or Previous Item (⌥⌘←)" : {
       "localizations" : {
@@ -33406,6 +33434,12 @@
           }
         }
       }
+    },
+    "Video renderer" : {
+
+    },
+    "Video Renderer" : {
+
     },
     "View Match…" : {
       "extractionState" : "manual",

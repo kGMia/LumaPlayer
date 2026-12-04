@@ -16,6 +16,8 @@
 		395B64E4D36F56933B582EB8 /* AppIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 560737C72BC60145ADB91F3E /* AppIcon.icns */; };
 		396CDFDD8C5764556A992F3E /* native/Player/Modern/PlayerSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A508F50B148B681F2F5E8AE /* native/Player/Modern/PlayerSettings.swift */; };
 		51884C100DF3FADA159B3E90 /* native/Player/Modern/PlayerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6BF5CC668F606533FB14A64 /* native/Player/Modern/PlayerModel.swift */; };
+		01ED4CEEDD664DECB276F5D1 /* native/Player/Modern/PlayerModel+BackgroundTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 621DDFFAF4F549D08E866E8B /* native/Player/Modern/PlayerModel+BackgroundTasks.swift */; };
+		7502E9C474DF461780132F22 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9816C40BDC14EFD99111488 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift */; };
 		51884C110DF3FADA159B3E90 /* native/Player/Modern/SubtitleAppearanceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6BF5CC768F606533FB14A64 /* native/Player/Modern/SubtitleAppearanceController.swift */; };
 		51884C120DF3FADA159B3E90 /* native/Player/Modern/PlayerMetricsRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6BF5CC868F606533FB14A64 /* native/Player/Modern/PlayerMetricsRecorder.swift */; };
 		56B1EFC802D3F819DAE84731 /* native/Player/Modern/PlayerActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 385A47236B082713895832C6 /* native/Player/Modern/PlayerActions.swift */; };
@@ -131,6 +133,8 @@
 		AF6872672B7716491A76BD9C /* native/Player/Experimental/IIVEEDRBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = native/Player/Experimental/IIVEEDRBridge.m; sourceTree = SOURCE_ROOT; };
 		B2FB248D2E264EE3289F3C24 /* native/Player/Modern/PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/PlayerView.swift; sourceTree = SOURCE_ROOT; };
 		B6BF5CC668F606533FB14A64 /* native/Player/Modern/PlayerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/PlayerModel.swift; sourceTree = SOURCE_ROOT; };
+		621DDFFAF4F549D08E866E8B /* native/Player/Modern/PlayerModel+BackgroundTasks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "native/Player/Modern/PlayerModel+BackgroundTasks.swift"; sourceTree = SOURCE_ROOT; };
+		C9816C40BDC14EFD99111488 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "native/Player/Modern/PlayerModel+MediaAnalysis.swift"; sourceTree = SOURCE_ROOT; };
 		B6BF5CC768F606533FB14A64 /* native/Player/Modern/SubtitleAppearanceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/SubtitleAppearanceController.swift; sourceTree = SOURCE_ROOT; };
 		B6BF5CC868F606533FB14A64 /* native/Player/Modern/PlayerMetricsRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/PlayerMetricsRecorder.swift; sourceTree = SOURCE_ROOT; };
 		DC2B0DC8473F5AA5C36C22FC /* native/AppleBackend/IIVEApple.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = native/AppleBackend/IIVEApple.h; sourceTree = SOURCE_ROOT; };
@@ -202,6 +206,8 @@
 				F62D9B95CE173D8D3B8C444F /* native/Player/Modern/CurrentMediaMetadataResolver.swift */,
 				435540901424B1C0FE9C8F4D /* native/Player/Modern/IIVEPlayerApp.swift */,
 				B6BF5CC668F606533FB14A64 /* native/Player/Modern/PlayerModel.swift */,
+				621DDFFAF4F549D08E866E8B /* native/Player/Modern/PlayerModel+BackgroundTasks.swift */,
+				C9816C40BDC14EFD99111488 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift */,
 				B6BF5CC768F606533FB14A64 /* native/Player/Modern/SubtitleAppearanceController.swift */,
 				B6BF5CC868F606533FB14A64 /* native/Player/Modern/PlayerMetricsRecorder.swift */,
 				B2FB248D2E264EE3289F3C24 /* native/Player/Modern/PlayerView.swift */,
@@ -438,6 +444,8 @@
 				EF5240000000000000000002 /* PlaybackPreferences.swift in Sources */,
 				EF5230000000000000000052 /* PlaybackShortcutPolicy.swift in Sources */,
 				51884C100DF3FADA159B3E90 /* native/Player/Modern/PlayerModel.swift in Sources */,
+				01ED4CEEDD664DECB276F5D1 /* native/Player/Modern/PlayerModel+BackgroundTasks.swift in Sources */,
+				7502E9C474DF461780132F22 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift in Sources */,
 				51884C110DF3FADA159B3E90 /* native/Player/Modern/SubtitleAppearanceController.swift in Sources */,
 				51884C120DF3FADA159B3E90 /* native/Player/Modern/PlayerMetricsRecorder.swift in Sources */,
 				BED47C832246A6EC50FAE9FD /* native/Player/Modern/PlayerView.swift in Sources */,

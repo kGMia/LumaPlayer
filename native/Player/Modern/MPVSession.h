@@ -8,7 +8,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onPrepareLocal)(NSString *path, uint64_t hookID);
 - (void)finishLocalHook:(uint64_t)hookID options:(NSDictionary<NSString *, NSString *> *)options;
 - (void)finishNetworkHook:(uint64_t)hookID url:(nullable NSString *)url options:(NSDictionary<NSString *, NSString *> *)options error:(nullable NSString *)error;
+@property (nonatomic, readonly, copy) NSString *activeRendererBackend;
 - (instancetype)initWithView:(VideoView *)view;
+- (instancetype)initWithView:(VideoView *)view preferredRenderer:(NSString *)renderer;
 - (void)configureColorOutput:(NSArray<NSArray<NSString *> *> *)commands completion:(void (^)(BOOL accepted))completion;
 - (void)command:(NSArray<NSString *> *)arguments;
 - (void)selectPreferredAudioDevice:(NSString *)device;
@@ -32,6 +34,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setNativeSpatialAudioMode:(NSString *)mode;
 - (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality;
 - (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality is10Bit:(BOOL)is10Bit;
+- (void)prewarmFSRCNNXWithWidth:(int)width height:(int)height tier:(int)tier;
 - (void)setRIFEPerformanceState:(NSDictionary<NSString *, NSString *> *)state;
 // Display-only sampling. Playback safety and diagnostic recording stay at 4 Hz.
 - (void)setDetailedTelemetryEnabled:(BOOL)enabled;

@@ -5,7 +5,10 @@
 #include <CoreVideo/CoreVideo.h>
 // Serial caller, fixed dimensions, tier 8 or 16. Inputs/outputs returned +1.
 void *iive_fsr_create(int32_t width, int32_t height, int32_t tier);
+// Single-flight background-QoS prewarm for MPSGraph executable & Metal kernels.
+void iive_fsr_prewarm(int32_t width, int32_t height, int32_t tier);
 CVPixelBufferRef iive_fsr_input(void *handle);
+CVPixelBufferRef iive_fsr_input_10bit(void *handle);
 CVPixelBufferRef iive_fsr_process(void *handle, CVPixelBufferRef input);
 // Input: limited-range BT.709 NV12 or P010 (x420), either centered or explicitly left-sited.
 CVPixelBufferRef iive_fsr_process_chroma(void *handle, CVPixelBufferRef input, int32_t left);

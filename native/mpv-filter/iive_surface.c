@@ -198,16 +198,32 @@ CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *img, bool 
     return CVPixelBufferRetain(pixels);
 }
 CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *img) {
-    if(!img || (img->fields & MP_IMGFIELD_INTERLACED) || img->imgfmt!=IMGFMT_VIDEOTOOLBOX || !img->planes[3] ||
+    if(!img || (img->fields & MP_IMGFIELD_INTERLACED) ||
        img->params.repr.sys==PL_COLOR_SYSTEM_DOLBYVISION ||
        img->params.repr.levels!=PL_COLOR_LEVELS_LIMITED) return NULL;
     enum pl_color_transfer trc = img->params.color.transfer;
     if(trc!=PL_COLOR_TRC_PQ && trc!=PL_COLOR_TRC_HLG) return NULL;
-    CVPixelBufferRef pixels=(CVPixelBufferRef)img->planes[3];
-    if(CVPixelBufferGetPixelFormatType(pixels)!=kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
-       CVPixelBufferGetPlaneCount(pixels)!=2 || !CVPixelBufferGetIOSurface(pixels) ||
-       img->w!=(int)CVPixelBufferGetWidth(pixels) || img->h!=(int)CVPixelBufferGetHeight(pixels)) return NULL;
-    return CVPixelBufferRetain(pixels);
+    if (img->imgfmt==IMGFMT_VIDEOTOOLBOX && img->planes[3]) {
+        CVPixelBufferRef pixels=(CVPixelBufferRef)img->planes[3];
+        if(CVPixelBufferGetPixelFormatType(pixels)!=kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+           CVPixelBufferGetPlaneCount(pixels)!=2 || !CVPixelBufferGetIOSurface(pixels) ||
+           img->w!=(int)CVPixelBufferGetWidth(pixels) || img->h!=(int)CVPixelBufferGetHeight(pixels)) return NULL;
+        return CVPixelBufferRetain(pixels);
+    }
+    if (img->imgfmt!=IMGFMT_P010 || !img->bufs[0]) return NULL;
+    CVPixelBufferRef result=NULL;
+    pthread_mutex_lock(&mutex);
+    for (struct surface *s=surfaces;s;s=s->next) {
+        if (s->identity!=img->bufs[0]->buffer) continue;
+        CVPixelBufferRef p=s->pixels;
+        bool same=CVPixelBufferGetPixelFormatType(p)==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+            img->w==(int)CVPixelBufferGetWidth(p) && img->h==(int)CVPixelBufferGetHeight(p);
+        for (int i=0;i<2;i++) same= same && img->planes[i]==CVPixelBufferGetBaseAddressOfPlane(p,i) && img->stride[i]==(int)CVPixelBufferGetBytesPerRowOfPlane(p,i);
+        if (same) result=CVPixelBufferRetain(p);
+        break;
+    }
+    pthread_mutex_unlock(&mutex);
+    return result;
 }
 CVPixelBufferRef iive_surface_acquire(const struct mp_image *img) {
     if (!iive_is_supported_sdr(img))

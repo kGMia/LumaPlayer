@@ -1,0 +1,320 @@
+diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
+index 60c0641..af0d4d6 100644
+--- a/video/out/gpu/context.c
++++ b/video/out/gpu/context.c
+@@ -50,6 +50,7 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_android;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_display;
+ extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
++extern const struct ra_ctx_fns ra_ctx_vulkan_metal_wid;
+ 
+ /* Direct3D 11 */
+ extern const struct ra_ctx_fns ra_ctx_d3d11;
+@@ -96,6 +97,9 @@ static const struct ra_ctx_fns *const contexts[] = {
+ #if HAVE_COCOA && HAVE_SWIFT
+     &ra_ctx_vulkan_mac,
+ #endif
++#if defined(__APPLE__)
++    &ra_ctx_vulkan_metal_wid,
++#endif
+ #endif
+ 
+ // OpenGL contexts:
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1713,6 +1713,10 @@ if features['macos-cocoa-cb']
+                            'video/out/cocoa_cb_common.swift',
+                            'video/out/mac/gl_layer.swift')
+ endif
++if darwin and features['vulkan']
++    sources += files('video/out/vulkan/context_metal_wid.m')
++    dependencies += dependency('appleframeworks', modules: ['QuartzCore', 'Foundation', 'CoreGraphics'])
++endif
+ if features['cocoa'] and features['vulkan'] and features['swift']
+     swift_sources += files('video/out/mac_common.swift',
+                            'video/out/mac/metal_layer.swift')
+diff --git a/video/out/vulkan/context_metal_wid.m b/video/out/vulkan/context_metal_wid.m
+new file mode 100644
+--- /dev/null
++++ b/video/out/vulkan/context_metal_wid.m
+@@ -0,0 +1,279 @@
++/*
++ * macOS host CAMetalLayer (--wid) Vulkan/MoltenVK context for libmpv vo=gpu-next.
++ * Accepts a bridged CAMetalLayer* pointer via --wid without requiring mpv's Cocoa VO.
++ */
++#define VK_USE_PLATFORM_METAL_EXT
++#include <vulkan/vulkan.h>
++#include <stdatomic.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <Foundation/Foundation.h>
++#import <QuartzCore/QuartzCore.h>
++#include "video/out/gpu/context.h"
++#include "common.h"
++#include "context.h"
++#include "utils.h"
++
++static NSString *const kIIVEMetalLayerDidResizeNotification = @"IIVEMetalLayerDidResize";
++static NSString *const kIIVEMetalLayerNeedsRedrawNotification = @"IIVEMetalLayerNeedsRedraw";
++static NSString *const kIIVEMetalLayerDidChangeDisplayFPSNotification = @"IIVEMetalLayerDidChangeDisplayFPS";
++
++struct priv {
++    struct mpvk_ctx vk;
++    CAMetalLayer *layer;
++    id resize_observer;
++    id redraw_observer;
++    id fps_observer;
++    atomic_bool resize_pending;
++    atomic_bool expose_pending;
++    atomic_bool display_fps_dirty;
++    atomic_int target_width;
++    atomic_int target_height;
++    _Atomic(double) host_display_fps;
++    int width;
++    int height;
++};
++
++static void metal_wid_uninit(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    if (p->resize_observer) {
++        [[NSNotificationCenter defaultCenter] removeObserver:p->resize_observer];
++        [p->resize_observer release];
++        p->resize_observer = nil;
++    }
++    if (p->redraw_observer) {
++        [[NSNotificationCenter defaultCenter] removeObserver:p->redraw_observer];
++        [p->redraw_observer release];
++        p->redraw_observer = nil;
++    }
++    if (p->fps_observer) {
++        [[NSNotificationCenter defaultCenter] removeObserver:p->fps_observer];
++        [p->fps_observer release];
++        p->fps_observer = nil;
++    }
++    ra_vk_ctx_uninit(ctx);
++    mpvk_uninit(&p->vk);
++    if (p->layer) {
++        [p->layer release];
++        p->layer = nil;
++    }
++}
++
++static void metal_wid_swap_buffers(struct ra_ctx *ctx)
++{
++    // Swapchain presentation is handled by libplacebo/MoltenVK on the CAMetalLayer.
++}
++
++static bool metal_wid_check_visible(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    if (!p->layer)
++        return false;
++    if (p->layer.hidden)
++        return false;
++    int tw = atomic_load(&p->target_width);
++    int th = atomic_load(&p->target_height);
++    if (tw > 0 && th > 0)
++        return true;
++    CGRect b = p->layer.bounds;
++    return b.size.width > 0 && b.size.height > 0;
++}
++
++static void metal_wid_query_size(struct priv *p, int *out_w, int *out_h)
++{
++    int w = atomic_load(&p->target_width);
++    int h = atomic_load(&p->target_height);
++    if ((w <= 0 || h <= 0) && p->layer) {
++        CGFloat scale = p->layer.contentsScale > 0 ? p->layer.contentsScale : 1.0;
++        w = (int)(p->layer.bounds.size.width * scale);
++        h = (int)(p->layer.bounds.size.height * scale);
++        if (w <= 0 || h <= 0) {
++            CGSize sz = p->layer.drawableSize;
++            w = (int)sz.width;
++            h = (int)sz.height;
++        }
++    }
++    if (w <= 0) w = 1280;
++    if (h <= 0) h = 720;
++    *out_w = w;
++    *out_h = h;
++}
++
++static bool metal_wid_resize_from_layer(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv;
++    if (!p->layer)
++        return false;
++    int w = 0, h = 0;
++    metal_wid_query_size(p, &w, &h);
++    // Update CAMetalLayer.drawableSize exclusively on the VO thread right before
++    // pl_swapchain_resize so nextDrawable() always matches VkRenderPass dimensions.
++    CGSize target = CGSizeMake((CGFloat)w, (CGFloat)h);
++    if (!CGSizeEqualToSize(p->layer.drawableSize, target)) {
++        p->layer.drawableSize = target;
++    }
++    p->width = w;
++    p->height = h;
++    return ra_vk_ctx_resize(ctx, w, h);
++}
++
++static double metal_wid_display_fps(struct priv *p)
++{
++    double host_fps = atomic_load(&p->host_display_fps);
++    if (host_fps >= 20.0 && host_fps <= 400.0)
++        return host_fps;
++    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
++    double fps = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
++    if (mode)
++        CGDisplayModeRelease(mode);
++    return (fps >= 20.0 && fps <= 400.0) ? fps : 60.0;
++}
++
++static bool metal_wid_init(struct ra_ctx *ctx)
++{
++    struct priv *p = ctx->priv = talloc_zero(ctx, struct priv);
++    struct mpvk_ctx *vk = &p->vk;
++    int msgl = ctx->opts.probing ? MSGL_V : MSGL_ERR;
++
++    if (!ctx->vo->opts->WinID) {
++        MP_MSG(ctx, msgl, "metalwid requires --wid pointing to a CAMetalLayer*\n");
++        return false;
++    }
++
++    id candidate = (id)(void *)(intptr_t)ctx->vo->opts->WinID;
++    if (![candidate isKindOfClass:[CAMetalLayer class]]) {
++        MP_MSG(ctx, msgl, "metalwid --wid is not a CAMetalLayer\n");
++        return false;
++    }
++    p->layer = [(CAMetalLayer *)candidate retain];
++    atomic_init(&p->resize_pending, false);
++    atomic_init(&p->expose_pending, false);
++    atomic_init(&p->display_fps_dirty, false);
++    atomic_init(&p->target_width, (int)p->layer.drawableSize.width);
++    atomic_init(&p->target_height, (int)p->layer.drawableSize.height);
++    atomic_init(&p->host_display_fps, 0.0);
++
++    if (!mpvk_init(vk, ctx, VK_EXT_METAL_SURFACE_EXTENSION_NAME))
++        goto error;
++
++    VkMetalSurfaceCreateInfoEXT mac_info = {
++        .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
++        .pNext = NULL,
++        .flags = 0,
++        .pLayer = p->layer,
++    };
++
++    VkInstance inst = vk->vkinst->instance;
++    VkResult res = vkCreateMetalSurfaceEXT(inst, &mac_info, NULL, &vk->surface);
++    if (res != VK_SUCCESS) {
++        MP_MSG(ctx, msgl, "vkCreateMetalSurfaceEXT failed (%d)\n", (int)res);
++        goto error;
++    }
++
++    struct ra_ctx_params params = {
++        .swap_buffers = metal_wid_swap_buffers,
++        .check_visible = metal_wid_check_visible,
++    };
++    if (!ra_vk_ctx_init(ctx, vk, params, VK_PRESENT_MODE_FIFO_KHR))
++        goto error;
++
++    struct vo *vo = ctx->vo;
++    p->resize_observer = [[[NSNotificationCenter defaultCenter]
++        addObserverForName:kIIVEMetalLayerDidResizeNotification
++                    object:p->layer
++                     queue:nil
++                usingBlock:^(NSNotification *note) {
++                    NSNumber *nw = note.userInfo[@"w"];
++                    NSNumber *nh = note.userInfo[@"h"];
++                    if ([nw isKindOfClass:[NSNumber class]] && [nh isKindOfClass:[NSNumber class]]) {
++                        int w = [nw intValue], h = [nh intValue];
++                        if (w > 0 && h > 0) {
++                            atomic_store(&p->target_width, w);
++                            atomic_store(&p->target_height, h);
++                        }
++                    }
++                    atomic_store(&p->resize_pending, true);
++                    vo_wakeup(vo);
++                }] retain];
++    p->redraw_observer = [[[NSNotificationCenter defaultCenter]
++        addObserverForName:kIIVEMetalLayerNeedsRedrawNotification
++                    object:p->layer
++                     queue:nil
++                usingBlock:^(NSNotification *note) {
++                    (void)note;
++                    atomic_store(&p->expose_pending, true);
++                    vo_wakeup(vo);
++                }] retain];
++    p->fps_observer = [[[NSNotificationCenter defaultCenter]
++        addObserverForName:kIIVEMetalLayerDidChangeDisplayFPSNotification
++                    object:p->layer
++                     queue:nil
++                usingBlock:^(NSNotification *note) {
++                    NSNumber *val = note.userInfo[@"fps"];
++                    double fps = [val isKindOfClass:[NSNumber class]] ? [val doubleValue] : 0.0;
++                    if (fps >= 20.0 && fps <= 400.0) {
++                        atomic_store(&p->host_display_fps, fps);
++                        atomic_store(&p->display_fps_dirty, true);
++                        vo_wakeup(vo);
++                    }
++                }] retain];
++    return true;
++
++error:
++    mpvk_uninit(vk);
++    if (p->layer) {
++        [p->layer release];
++        p->layer = nil;
++    }
++    return false;
++}
++
++static bool metal_wid_reconfig(struct ra_ctx *ctx)
++{
++    return metal_wid_resize_from_layer(ctx);
++}
++
++static int metal_wid_control(struct ra_ctx *ctx, int *events, int request, void *arg)
++{
++    struct priv *p = ctx->priv;
++
++    if (request == VOCTRL_CHECK_EVENTS) {
++        int w = 0, h = 0;
++        metal_wid_query_size(p, &w, &h);
++        bool pending_resize = atomic_exchange(&p->resize_pending, false);
++        if (pending_resize || w != p->width || h != p->height) {
++            if (!metal_wid_resize_from_layer(ctx))
++                return VO_ERROR;
++            *events |= VO_EVENT_RESIZE | VO_EVENT_EXPOSE;
++        }
++        if (atomic_exchange(&p->expose_pending, false)) {
++            *events |= VO_EVENT_EXPOSE;
++        }
++        if (atomic_exchange(&p->display_fps_dirty, false)) {
++            *events |= VO_EVENT_WIN_STATE;
++        }
++        return VO_TRUE;
++    }
++
++    if (*events & VO_EVENT_RESIZE) {
++        if (!metal_wid_resize_from_layer(ctx))
++            return VO_ERROR;
++    }
++
++    if (request == VOCTRL_GET_DISPLAY_FPS) {
++        *(double *)arg = metal_wid_display_fps(p);
++        return VO_TRUE;
++    }
++
++    return VO_NOTIMPL;
++}
++
++const struct ra_ctx_fns ra_ctx_vulkan_metal_wid = {
++    .type        = "vulkan",
++    .name        = "metalwid",
++    .description = "macOS host CAMetalLayer (--wid) Vulkan/MoltenVK",
++    .reconfig    = metal_wid_reconfig,
++    .control     = metal_wid_control,
++    .init        = metal_wid_init,
++    .uninit      = metal_wid_uninit,
++};

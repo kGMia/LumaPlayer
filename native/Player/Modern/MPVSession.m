@@ -114,24 +114,29 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     BOOL _audioDeviceFailed;
     NSString *_cropRatio;
     NSArray<NSString *> *_audioFilters;
+    NSString *_activeRendererBackend;
 }
-- (instancetype)initWithView:(VideoView *)view {
-    if(!(self=[super init]))return nil;
-    _view=view;_queue=dispatch_queue_create("org.iive.player.client",DISPATCH_QUEUE_SERIAL);
-    _observed=[NSMutableDictionary dictionary];
-    _preferredAudioDevice=@"auto";
-    _mpv=mpv_create();if(!_mpv)return nil;
+- (NSString *)activeRendererBackend {
+    return _activeRendererBackend ?: @"opengl";
+}
+static void iiveConfigureVulkanICDIfBundled(void) {
+    if (getenv("VK_DRIVER_FILES") || getenv("VK_ICD_FILENAMES")) return;
+    NSURL *bundledICD = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"vulkan/icd.d/MoltenVK_icd.json"];
+    if (bundledICD && [NSFileManager.defaultManager isReadableFileAtPath:bundledICD.path]) {
+        setenv("VK_DRIVER_FILES", bundledICD.path.fileSystemRepresentation, 0);
+    }
+}
+static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     // Keep the audio chain alive if a device disappears while it is opening,
     // so a subsequent route change can recover without reloading the movie.
-    mpv_set_option_string(_mpv,"audio-fallback-to-null","yes");
+    mpv_set_option_string(mpv,"audio-fallback-to-null","yes");
     // Homebrew OpenSSL's compiled CA path is unavailable in a relocated app.
     // Use the OS-supplied certificate bundle; certificate verification stays on.
     if([NSBundle.mainBundle URLForResource:@"RuntimeDependencies" withExtension:@"json"])
-        mpv_set_option_string(_mpv,"tls-ca-file","/etc/ssl/cert.pem");
+        mpv_set_option_string(mpv,"tls-ca-file","/etc/ssl/cert.pem");
     for(NSArray *pair in @[
         @[@"config",@"no"],
         @[@"audio-display",@"no"],
-        @[@"vo",@"libmpv"],
         @[@"hwdec",@"no"],
         @[@"hwdec-codecs",@"all"],
         @[@"idle",@"yes"],
@@ -169,14 +174,73 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
         // Accurate seeking across containers
         @[@"hr-seek",@"yes"],
         @[@"hr-seek-framedrop",@"yes"]
-    ]) mpv_set_option_string(_mpv,[pair[0] UTF8String],[pair[1] UTF8String]);
-    NSArray *args=NSProcessInfo.processInfo.arguments;
+    ]) mpv_set_option_string(mpv,[pair[0] UTF8String],[pair[1] UTF8String]);
     NSUInteger ipc=[args indexOfObject:@"--ipc"];
-    if(ipc!=NSNotFound&&ipc+1<args.count)mpv_set_option_string(_mpv,"input-ipc-server",[args[ipc+1] UTF8String]);
-    if([args containsObject:@"--mute"])mpv_set_option_string(_mpv,"mute","yes");
+    if(ipc!=NSNotFound&&ipc+1<args.count)mpv_set_option_string(mpv,"input-ipc-server",[args[ipc+1] UTF8String]);
+    if([args containsObject:@"--mute"])mpv_set_option_string(mpv,"mute","yes");
+}
+- (instancetype)initWithView:(VideoView *)view {
+    return [self initWithView:view preferredRenderer:@"gpu-next-metal"];
+}
+- (instancetype)initWithView:(VideoView *)view preferredRenderer:(NSString *)renderer {
+    if(!(self=[super init]))return nil;
+    _view=view;_queue=dispatch_queue_create("org.iive.player.client",DISPATCH_QUEUE_SERIAL);
+    _observed=[NSMutableDictionary dictionary];
+    _preferredAudioDevice=@"auto";
+    _activeRendererBackend=@"opengl";
+    NSArray *args=NSProcessInfo.processInfo.arguments;
     NSUInteger log=[args indexOfObject:@"--metrics"];
     if(log!=NSNotFound&&log+1<args.count){int fd=open([args[log+1] fileSystemRepresentation],O_WRONLY|O_CREAT|O_EXCL,0600);if(fd>=0){_metrics=[[NSFileHandle alloc]initWithFileDescriptor:fd closeOnDealloc:YES];_metricsPath=[args[log+1] copy];_metricsSamples=0;}}
-    if(mpv_initialize(_mpv)<0 || ![view startRenderer:_mpv]){mpv_terminate_destroy(_mpv);_mpv=NULL;return nil;}
+
+    BOOL wantMetalGPUNext = !renderer.length || [renderer isEqualToString:@"gpu-next-metal"];
+    if (wantMetalGPUNext) {
+        iiveConfigureVulkanICDIfBundled();
+        id metalLayer = [view prepareMetalGPUNextLayer];
+        if (metalLayer) {
+            mpv_handle *candidate = mpv_create();
+            if (candidate) {
+                iiveApplyCommonMPVOptions(candidate, args);
+                int64_t wid = (int64_t)(intptr_t)(__bridge void *)metalLayer;
+                mpv_set_option(candidate, "wid", MPV_FORMAT_INT64, &wid);
+                mpv_set_option_string(candidate, "vo", "gpu-next");
+                mpv_set_option_string(candidate, "gpu-api", "vulkan");
+                mpv_set_option_string(candidate, "gpu-context", "metalwid");
+                mpv_set_option_string(candidate, "swapchain-depth", "3");
+                mpv_set_option_string(candidate, "gpu-shader-cache", "yes");
+                NSURL *cachesDir = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+                if (cachesDir) {
+                    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"com.lumaplayer.app";
+                    NSURL *shaderCacheDir = [[cachesDir URLByAppendingPathComponent:bundleID isDirectory:YES] URLByAppendingPathComponent:@"mpv-shaders" isDirectory:YES];
+                    [NSFileManager.defaultManager createDirectoryAtURL:shaderCacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+                    mpv_set_option_string(candidate, "gpu-shader-cache-dir", shaderCacheDir.path.fileSystemRepresentation);
+                }
+                mpv_set_option_string(candidate, "target-colorspace-hint", "yes");
+                mpv_set_option_string(candidate, "hwdec-interop", "auto");
+                if (mpv_initialize(candidate) >= 0) {
+                    _mpv = candidate;
+                    _activeRendererBackend = @"gpu-next-metal";
+                } else {
+                    NSLog(@"IIVE gpu-next Metal renderer failed to initialize; falling back to OpenGL.");
+                    mpv_terminate_destroy(candidate);
+                    [view cancelMetalGPUNextLayer];
+                }
+            } else {
+                [view cancelMetalGPUNextLayer];
+            }
+        }
+    }
+    if (!_mpv) {
+        _mpv = mpv_create();
+        if (!_mpv) return nil;
+        iiveApplyCommonMPVOptions(_mpv, args);
+        mpv_set_option_string(_mpv, "vo", "libmpv");
+        if (mpv_initialize(_mpv) < 0 || ![view startRenderer:_mpv]) {
+            mpv_terminate_destroy(_mpv);
+            _mpv = NULL;
+            return nil;
+        }
+        _activeRendererBackend = @"opengl";
+    }
     mpv_request_log_messages(_mpv,"warn");
     mpv_hook_add(_mpv,0,"on_load",50);
     mpv_hook_add(_mpv,0,"on_after_end_file",50);
@@ -559,15 +623,20 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
         id rawTrc = [self property:@"target-trc"];
         id rawPrim = [self property:@"target-prim"];
         id rawPeak = [self property:@"target-peak"];
+        id rawHint = [self property:@"target-colorspace-hint"];
         NSString *savedTrc = [rawTrc isKindOfClass:NSString.class] ? (NSString *)rawTrc : @"auto";
         NSString *savedPrim = [rawPrim isKindOfClass:NSString.class] ? (NSString *)rawPrim : @"auto";
         NSString *savedPeak = (rawPeak && rawPeak != NSNull.null) ? [rawPeak description] : @"auto";
+        NSString *savedHint = [rawHint isKindOfClass:NSString.class] ? (NSString *)rawHint : ([rawHint isEqual:@YES] ? @"yes" : @"no");
         BOOL isLinearEDR = [savedTrc isEqualToString:@"linear"];
+        BOOL isGPUNextHDR = [self->_activeRendererBackend isEqualToString:@"gpu-next-metal"] && ([savedHint isEqualToString:@"yes"] || [rawHint isEqual:@YES]);
+        BOOL needsSDRCaptureOverride = isLinearEDR || isGPUNextHDR;
 
         mpv_set_property_string(self->_mpv, "screenshot-sw", "no");
         mpv_set_property_string(self->_mpv, "screenshot-high-bit-depth", "no");
         mpv_set_property_string(self->_mpv, "screenshot-tag-colorspace", "no");
-        if (isLinearEDR) {
+        if (needsSDRCaptureOverride) {
+            if (isGPUNextHDR) mpv_set_property_string(self->_mpv, "target-colorspace-hint", "no");
             mpv_set_property_string(self->_mpv, "target-prim", "display-p3");
             mpv_set_property_string(self->_mpv, "target-trc", "srgb");
             mpv_set_property_string(self->_mpv, "target-peak", "auto");
@@ -575,7 +644,8 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
 
         int result = [self send:@[@"screenshot-to-file", destination, overlays ? @"window" : @"video"]];
 
-        if (isLinearEDR) {
+        if (needsSDRCaptureOverride) {
+            if (isGPUNextHDR) mpv_set_property_string(self->_mpv, "target-colorspace-hint", savedHint.UTF8String);
             mpv_set_property_string(self->_mpv, "target-prim", savedPrim.UTF8String);
             mpv_set_property_string(self->_mpv, "target-trc", savedTrc.UTF8String);
             mpv_set_property_string(self->_mpv, "target-peak", savedPeak.UTF8String);
@@ -587,7 +657,7 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
             return;
         }
         BOOL isPNG = [[destination.pathExtension lowercaseString] isEqualToString:@"png"];
-        if (isLinearEDR && isPNG) {
+        if (needsSDRCaptureOverride && isPNG) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 retagPNGWithColorSpace(destination, kCGColorSpaceDisplayP3);
                 dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
@@ -1060,7 +1130,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
     if (s[@"native-playback"]) rec[@"native-playback"] = s[@"native-playback"];
     rec[@"performance-sample"] = s[@"performance-sample"] ?: @NO;
     rec[@"media-id"] = anonymizedMediaID(s[@"path"]);
-    for (NSString *k in @[@"seekable",@"paused-for-cache",@"network-reconnecting",@"network-retry-attempt",@"cache-buffering-state",@"demuxer-cache-duration",@"monotonic_s",@"playback-phase",@"media-loaded",@"media-switch-timing",@"media-switch-history-overwritten",@"pause",@"engine-paused",@"enhancement-warming",@"seeking",@"eof-reached",@"speed",@"time-pos",@"duration",@"hwdec",@"hwdec-current",@"video-codec",@"container-fps",@"estimated-vf-fps",@"frame-drop-count",@"decoder-frame-drop-count",@"avsync",@"video-bitrate",@"audio-bitrate",@"osd-dimensions",@"viewport-width",@"viewport-height",@"vo-passes",@"iive-rife",@"iive-fi",@"iive-sr",@"render-timing",@"render-callback-fps",@"display-fps",@"iive-scrub-seeks",@"iive-split-refresh-seeks",@"iive-seek-coalesced",@"iive-seek-queue-ms",@"iive-seek-command-ms",@"process-cpu-percent",@"process-memory-bytes",@"process-peak-sampled-footprint-bytes",@"process-resident-bytes",@"process-gpu-percent",@"apple-fi-supported",@"apple-sr-scales"])
+    for (NSString *k in @[@"active-renderer",@"seekable",@"paused-for-cache",@"network-reconnecting",@"network-retry-attempt",@"cache-buffering-state",@"demuxer-cache-duration",@"monotonic_s",@"playback-phase",@"media-loaded",@"media-switch-timing",@"media-switch-history-overwritten",@"pause",@"engine-paused",@"enhancement-warming",@"seeking",@"eof-reached",@"speed",@"time-pos",@"duration",@"hwdec",@"hwdec-current",@"video-codec",@"container-fps",@"estimated-vf-fps",@"frame-drop-count",@"decoder-frame-drop-count",@"avsync",@"video-bitrate",@"audio-bitrate",@"osd-dimensions",@"viewport-width",@"viewport-height",@"vo-passes",@"iive-rife",@"iive-fi",@"iive-sr",@"render-timing",@"render-callback-fps",@"display-fps",@"iive-scrub-seeks",@"iive-split-refresh-seeks",@"iive-seek-coalesced",@"iive-seek-queue-ms",@"iive-seek-command-ms",@"process-cpu-percent",@"process-memory-bytes",@"process-peak-sampled-footprint-bytes",@"process-resident-bytes",@"process-gpu-percent",@"apple-fi-supported",@"apple-sr-scales"])
         rec[k] = s[k] ?: NSNull.null;
     rec[@"video-params"] = filteredParamsDictionary(s[@"video-params"], @[@"w",@"h",@"dw",@"dh",@"pixelformat",@"hw-subformat",@"primaries",@"gamma",@"colormatrix",@"colorlevels",@"rotate"]);
     rec[@"video-out-params"] = filteredParamsDictionary(s[@"video-out-params"], @[@"w",@"h",@"dw",@"dh",@"pixelformat",@"hw-subformat",@"primaries",@"gamma",@"colormatrix",@"colorlevels"]);
@@ -1490,8 +1560,10 @@ static NSArray *sanitizedFilterList(id rawVF) {
     s[@"iive-filter-rebuild-seeks"]=@(_filterRebuildSeeks);
     s[@"metrics-schema"]=@2;
     if (_nativePlaybackMetrics) s[@"native-playback"]=_nativePlaybackMetrics;
-    s[@"render-callback-fps"]=_lastTime?@((renders-_lastRenders)/(now-_lastTime)):NSNull.null;
-    s[@"monotonic_s"]=@(now);s[@"display-fps"]=NSNull.null;s[@"error"]=_error?:@"";
+    BOOL isGPUNext = [_activeRendererBackend isEqualToString:@"gpu-next-metal"];
+    s[@"active-renderer"] = _activeRendererBackend ?: @"opengl";
+    s[@"render-callback-fps"] = isGPUNext ? (s[@"estimated-vf-fps"] ?: NSNull.null) : (_lastTime?@((renders-_lastRenders)/(now-_lastTime)):NSNull.null);
+    s[@"monotonic_s"]=@(now);s[@"display-fps"]=isGPUNext?[self property:@"display-fps"]:NSNull.null;s[@"error"]=_error?:@"";
     _lastTime=now;_lastRenders=renders;
     NSDictionary *vp=[s[@"video-params"] isKindOfClass:NSDictionary.class]?s[@"video-params"]:@{};
     int w=[vp[@"w"] intValue],h=[vp[@"h"] intValue];
@@ -1659,6 +1731,18 @@ static NSArray *sanitizedFilterList(id rawVF) {
         fnHDR(width, height, m, q, is10Bit ? 1 : 0);
     } else if (fn && !is10Bit) {
         fn(width, height, m, q);
+    }
+}
+- (void)prewarmFSRCNNXWithWidth:(int)width height:(int)height tier:(int)tier {
+    if (_closed) return;
+    typedef void (*PrewarmFSRFn)(int32_t, int32_t, int32_t);
+    static PrewarmFSRFn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fn = (PrewarmFSRFn)dlsym(RTLD_DEFAULT, "iive_fsr_prewarm");
+    });
+    if (fn) {
+        fn((int32_t)width, (int32_t)height, tier == 16 ? 16 : 8);
     }
 }
 - (void)shutdown {

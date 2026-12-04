@@ -1,0 +1,127 @@
+diff --git a/options/options.c b/options/options.c
+index a432414..5691d1a 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -387,6 +387,7 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
+         {"secondary-sub-scale", OPT_FLOAT(sub_scale[1]), M_RANGE(0, 100)},
+         {"sub-visibility", OPT_BOOL(sub_visibility[0])},
+         {"secondary-sub-visibility", OPT_BOOL(sub_visibility[1])},
++        {"secondary-sub-color", OPT_COLOR(secondary_sub_color)},
+         {"sub-ass-override", OPT_CHOICE(ass_style_override[0],
+             {"no", ASS_STYLE_OVERRIDE_NONE},
+             {"yes", ASS_STYLE_OVERRIDE_YES},
+@@ -412,6 +413,7 @@ const struct m_sub_options mp_subtitle_shared_sub_opts = {
+         .sub_scale[1] = 1,
+         .ass_style_override[0] = ASS_STYLE_OVERRIDE_SCALE,
+         .ass_style_override[1] = ASS_STYLE_OVERRIDE_STRIP,
++        .secondary_sub_color = {255, 255, 255, 255},
+     },
+     .change_flags = UPDATE_OSD,
+ };
+@@ -432,6 +434,7 @@ const struct m_sub_options mp_osd_render_sub_opts = {
+         {"osd-glyph-limit", OPT_INT(osd_glyph_limit)},
+         {"osd-bitmap-max-size", OPT_INT(osd_bitmap_max_size)},
+         {"osd-shaper", OPT_CHOICE(osd_shaper, {"simple", 0}, {"complex", 1})},
++        {"sub-stack-gap", OPT_FLOAT(sub_stack_gap), M_RANGE(-100.0, 200.0)},
+         {0}
+     },
+     .size = sizeof(OPT_BASE_STRUCT),
+@@ -442,6 +445,7 @@ const struct m_sub_options mp_osd_render_sub_opts = {
+         .osd_selected_outline_color = {0, 0, 0, 255},
+         .osd_ass_prune_delay = -1.0,
+         .osd_shaper = 1,
++        .sub_stack_gap = -100.0f,
+     },
+     .change_flags = UPDATE_OSD,
+ };
+diff --git a/options/options.h b/options/options.h
+index 1f8e7cb..11409fc 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -143,6 +143,7 @@ struct mp_subtitle_shared_opts {
+     float sub_scale[2];
+     bool sub_visibility[2];
+     int ass_style_override[2];
++    struct m_color secondary_sub_color;
+ };
+ 
+ struct mp_osd_render_opts {
+@@ -157,6 +158,7 @@ struct mp_osd_render_opts {
+     int osd_glyph_limit;
+     int osd_bitmap_max_size;
+     int osd_shaper;
++    float sub_stack_gap;
+ };
+ 
+ struct mp_bluray_opts {
+diff --git a/sub/osd.c b/sub/osd.c
+index 0a073bd..d8a7200 100644
+--- a/sub/osd.c
++++ b/sub/osd.c
+@@ -375,6 +375,7 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+     list->w = res.w;
+     list->h = res.h;
+ 
++    m_config_cache_update(osd->opts_cache);
+     double force_video_pts = atomic_load(&osd->force_video_pts);
+     if (force_video_pts != MP_NOPTS_VALUE)
+         video_pts = force_video_pts;
+@@ -418,6 +419,34 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
+         talloc_free(imgs);
+     }
+ 
++    if (osd->opts->sub_stack_gap > -99.0f) {
++        struct sub_bitmaps *sub1 = NULL, *sub2 = NULL;
++        for (int i = 0; i < list->num_items; i++) {
++            if (list->items[i]->render_index == OSDTYPE_SUB) sub1 = list->items[i];
++            else if (list->items[i]->render_index == OSDTYPE_SUB2) sub2 = list->items[i];
++        }
++        if (sub1 && sub2 && sub1->num_parts > 0 && sub2->num_parts > 0) {
++            int sub1_top = INT_MAX, sub1_bottom = INT_MIN;
++            for (int i = 0; i < sub1->num_parts; i++) {
++                sub1_top = MPMIN(sub1_top, sub1->parts[i].y);
++                sub1_bottom = MPMAX(sub1_bottom, sub1->parts[i].y + sub1->parts[i].dh);
++            }
++            int sub2_top = INT_MAX;
++            for (int i = 0; i < sub2->num_parts; i++) {
++                sub2_top = MPMIN(sub2_top, sub2->parts[i].y);
++            }
++            int gap_px = lrint(osd->opts->sub_stack_gap * (double)MPMAX(res.h, 1) / 720.0);
++            int dy = (sub2_top - gap_px) - sub1_bottom;
++            if (sub1_top + dy < res.mt) dy = res.mt - sub1_top;
++            if (dy != 0) {
++                for (int i = 0; i < sub1->num_parts; i++)
++                    sub1->parts[i].y += dy;
++                sub1->change_id += 1;
++                list->change_id += 1;
++            }
++        }
++    }
++
+     double elapsed = MP_TIME_NS_TO_MS(mp_time_ns() - start_time);
+     bool slow = elapsed > 5;
+     mp_msg(osd->log, slow ? MSGL_DEBUG : MSGL_TRACE, "Spent %.3f ms in %s%s\n",
+diff --git a/sub/sd_ass.c b/sub/sd_ass.c
+index c329b61..ff17b89 100644
+--- a/sub/sd_ass.c
++++ b/sub/sd_ass.c
+@@ -605,11 +605,19 @@ static void configure_ass(struct sd *sd, struct mp_osd_res *dim,
+     ass_set_selective_style_override_enabled(priv, set_force_flags);
+     ASS_Style style = {0};
+     mp_ass_set_style(&style, MP_ASS_FONT_PLAYRESY, opts->sub_style);
++    if (sd->order == 1 && shared_opts->secondary_sub_color.a) {
++        style.PrimaryColour = style.SecondaryColour = MP_ASS_COLOR(shared_opts->secondary_sub_color);
++    }
+     ass_set_selective_style_override(priv, &style);
+     free(style.FontName);
+     if (converted && track->default_style < track->n_styles) {
+         mp_ass_set_style(track->styles + track->default_style,
+                          track->PlayResY, opts->sub_style);
++        if (sd->order == 1 && shared_opts->secondary_sub_color.a) {
++            track->styles[track->default_style].PrimaryColour =
++            track->styles[track->default_style].SecondaryColour =
++                MP_ASS_COLOR(shared_opts->secondary_sub_color);
++        }
+     }
+     ass_set_font_scale(priv, set_font_scale);
+     ass_set_hinting(priv, set_hinting);

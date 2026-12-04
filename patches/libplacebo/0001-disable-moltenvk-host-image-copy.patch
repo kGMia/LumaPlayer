@@ -1,0 +1,15 @@
+diff --git a/src/vulkan/gpu.c b/src/vulkan/gpu.c
+--- a/src/vulkan/gpu.c
++++ b/src/vulkan/gpu.c
+@@ -486,7 +486,10 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT,
+     };
+ 
+-    if (vk->CopyMemoryToImageEXT)
++    // Work around MoltenVK 1.4.x vkCopyMemoryToImage -> MTLTexture replaceRegion:
++    // bytesPerRow validation crash on R16Unorm / multi-byte textures.
++    if (vk->CopyMemoryToImageEXT &&
++        vk->driver_props.driverID != VK_DRIVER_ID_MOLTENVK)
+         vk_link_struct(&props, &copy_props);
+ 
+     vk->GetPhysicalDeviceProperties2(vk->physd, &props);

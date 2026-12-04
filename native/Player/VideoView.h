@@ -32,6 +32,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setEDRHeadroom:(double)headroom targetPeakNits:(double)peakNits;
 - (void)setICCProfileData:(NSData * _Nullable)data completion:(void (^ _Nonnull)(BOOL accepted))completion;
 - (void)requestImmediateRedraw;
+@property (nonatomic, readonly) BOOL isMetalGPUNextActive;
+- (nullable id)prepareMetalGPUNextLayer;
+- (void)cancelMetalGPUNextLayer;
 @end
 
 @interface IIVESystemPiPController : NSObject

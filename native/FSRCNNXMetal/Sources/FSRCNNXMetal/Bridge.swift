@@ -6,9 +6,17 @@ private func model(_ handle:UnsafeMutableRawPointer)->FSRCNNXModel {Unmanaged<FS
     guard let device=MTLCreateSystemDefaultDevice(),let tier=FSRCNNXTier(rawValue:Int(tier)) else{return nil}
     return autoreleasepool { do{return Unmanaged.passRetained(try FSRCNNXModel(device:device,width:Int(w),height:Int(h),tier:tier)).toOpaque()}catch{return nil} }
 }
+@c(iive_fsr_prewarm) public func fsrPrewarm(_ w:Int32,_ h:Int32,_ tier:Int32) {
+    guard let tier=FSRCNNXTier(rawValue:Int(tier)) else { return }
+    FSRCNNXModel.prewarmAsync(width: Int(w), height: Int(h), tier: tier)
+}
 @c(iive_fsr_input) public func fsrInput(_ handle:UnsafeMutableRawPointer?)->UnsafeMutableRawPointer? {
     guard let handle else{return nil}
     do{return Unmanaged.passRetained(try model(handle).makeInput()).toOpaque()}catch{return nil}
+}
+@c(iive_fsr_input_10bit) public func fsrInput10Bit(_ handle:UnsafeMutableRawPointer?)->UnsafeMutableRawPointer? {
+    guard let handle else{return nil}
+    do{return Unmanaged.passRetained(try model(handle).makeInput(tenBit: true)).toOpaque()}catch{return nil}
 }
 @c(iive_fsr_process) public func fsrProcess(_ handle:UnsafeMutableRawPointer?,_ input:UnsafeRawPointer?)->UnsafeMutableRawPointer? {
     fsrProcessChroma(handle,input,0)

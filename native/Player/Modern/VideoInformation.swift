@@ -55,6 +55,9 @@ extension PlayerModel {
     var dolbyVisionStatus: String {
         let profile = dolbyVisionProfile.map { "Profile \($0) · " } ?? ""
         if !dolbyVisionMapping { return profile + "RPU mapping disabled · base layer only (Profile 5 colors may be incorrect)" }
+        if activeRendererBackend == "gpu-next-metal" {
+            return profile + (mpvEDRActive ? "Native libplacebo RPU → Metal HDR" : "Native libplacebo RPU → SDR")
+        }
         let mapped = (snapshot["vo-passes"] as? [String] ?? []).contains { $0.contains("IIVE Dolby Vision RPU mapping") }
         if mapped { return profile + "RPU mapping → SDR · experimental" }
         if dolbyVisionProfile == 5 { return profile + "RPU mapping unavailable · colors may be incorrect; try Software decoding" }
@@ -242,10 +245,15 @@ private struct VideoHUDTechnicalCard: View {
                     if model.systemHDRActive {
                         Text(model.systemHDRHUDOutputDescription)
                     } else if model.mpvEDRActive {
-                        Text("\(model.outputDescription) · EDR \(model.mpvEDRPeakNits) nits")
+                        Text(model.activeRendererBackend == "gpu-next-metal"
+                             ? "\(model.outputDescription) · Metal HDR \(model.mpvEDRPeakNits) nits"
+                             : "\(model.outputDescription) · EDR \(model.mpvEDRPeakNits) nits")
                     } else {
                         Text(model.outputDescription)
                         Text(model.fps("estimated-vf-fps")).foregroundStyle(.secondary)
+                        if model.activeRendererBackend == "gpu-next-metal" {
+                            Text("· Metal").foregroundStyle(.cyan)
+                        }
                     }
                     if !model.systemHDRActive {
                         let fiTag = model.fiEffectActive ? (model.activeFIDisplayTag.isEmpty ? "FI" : model.activeFIDisplayTag) : ""
@@ -1794,7 +1802,9 @@ struct VideoInformationRows: View {
         Text(model.sourceColor).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         if model.isDolbyVision && !model.systemHDRActive {
             LabeledContent("Dolby Vision", value: model.dolbyVisionStatus)
-            Text("The OpenGL presentation surface is SDR. Supported per-frame RPU is mapped on the GPU before BT.2390 tone mapping. No native Dolby Vision / EDR output or full enhancement-layer reconstruction. SDR-only neural effects are bypassed.")
+            Text(model.activeRendererBackend == "gpu-next-metal"
+                 ? "Metal / Vulkan gpu-next maps per-frame Dolby Vision RPU natively via libplacebo (with Metal HDR output when EDR is active). Full dual-layer enhancement reconstruction and SDR-only neural effects are bypassed."
+                 : "The OpenGL presentation surface is SDR. Supported per-frame RPU is mapped on the GPU before BT.2390 tone mapping. No native Dolby Vision / EDR output or full enhancement-layer reconstruction. SDR-only neural effects are bypassed.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         LabeledContent("Filter output", value: model.systemHDRActive ? "AVKit · N/A" : model.outputDescription)
@@ -1802,8 +1812,9 @@ struct VideoInformationRows: View {
         LabeledContent("Picture area", value: model.systemHDRActive ? "N/A" : model.pictureDescription)
         LabeledContent("Render viewport", value: model.systemHDRActive ? "N/A" : model.viewportDescription)
         DisclosureGroup("Rendering & Enhancement Diagnostics") {
+        LabeledContent("Video renderer", value: model.activeRendererDescription)
         LabeledContent("Render callbacks", value: model.renderRate)
-        LabeledContent("Measured display FPS", value: "N/A")
+        LabeledContent("Measured display FPS", value: model.fps("display-fps"))
         LabeledContent("Render call P95", value: model.renderTiming("draw_p95_ms"))
         LabeledContent("Buffer swap call P95", value: model.renderTiming("swap_p95_ms"))
         LabeledContent("FI queue P95 · dispatch / ready / backpressure", value: model.queueTimes(model.fi == "rife" ? "iive-rife" : "iive-fi"))

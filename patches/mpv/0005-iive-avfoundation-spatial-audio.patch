@@ -1,0 +1,73 @@
+diff --git a/audio/out/ao_avfoundation.m b/audio/out/ao_avfoundation.m
+index 09f3ef0..6302607 100644
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -22,6 +22,7 @@
+ #include "common/common.h"
+ #include "common/msg.h"
+ #include "internal.h"
++#include "options/m_option.h"
+ #include "osdep/timer.h"
+ #include "ta/ta_talloc.h"
+ 
+@@ -45,6 +46,7 @@ - (void)handleRestartNotification:(NSNotification*)notification;
+     CMAudioFormatDescriptionRef format_description;
+     AVObserver *observer;
+     int64_t end_time_av;
++    int spatial_audio; // 0 = off, 1 = multichannel (default), 2 = all
+ };
+ 
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+@@ -250,7 +252,21 @@ static int init(struct ao *ao)
+     }
+ 
+     if (ao->device && ao->device[0]) {
+-        [p->renderer setAudioOutputDeviceUniqueID:(NSString*)cfstr_from_cstr(ao->device)];
++        CFStringRef dev_uid = cfstr_from_cstr(ao->device);
++        if (dev_uid) {
++            [p->renderer setAudioOutputDeviceUniqueID:(NSString *)dev_uid];
++            CFRelease(dev_uid);
++        }
++    }
++
++    if (@available(tvOS 15.0, iOS 15.0, macOS 12.0, *)) {
++        AVAudioSpatializationFormats fmt = AVAudioSpatializationFormatMultichannel;
++        if (p->spatial_audio == 0) {
++            fmt = AVAudioSpatializationFormatNone;
++        } else if (p->spatial_audio == 2) {
++            fmt = AVAudioSpatializationFormatMonoStereoAndMultichannel;
++        }
++        p->renderer.allowedAudioSpatializationFormats = fmt;
+     }
+ 
+     [p->synchronizer addRenderer:p->renderer];
+@@ -279,12 +295,15 @@ static int init(struct ao *ao)
+     ca_fill_asbd(ao, &asbd);
+     size_t layout_size;
+     layout = ca_get_acl(ao, &layout_size);
++    size_t actual_layout_size = (layout && layout->mChannelLayoutTag != kAudioChannelLayoutTag_UseChannelDescriptions)
++        ? sizeof(AudioChannelLayout)
++        : layout_size;
+ 
+     OSStatus err;
+     if ((err = CMAudioFormatDescriptionCreate(
+         NULL,
+         &asbd,
+-        layout_size,
++        actual_layout_size,
+         layout,
+         0,
+         NULL,
+@@ -364,4 +383,12 @@ static void uninit(struct ao *ao)
+     .set_pause      = set_pause,
+     .list_devs      = ca_get_device_list,
+     .priv_size      = sizeof(struct priv),
++    .priv_defaults  = &(const struct priv){
++        .spatial_audio = 1,
++    },
++    .options = (const struct m_option[]){
++        {"spatial-audio", OPT_CHOICE(spatial_audio, {"off", 0}, {"multichannel", 1}, {"all", 2})},
++        {0}
++    },
++    .options_prefix = "avfoundation",
+ };

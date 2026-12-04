@@ -1,0 +1,55 @@
+diff --git a/filters/f_auto_filters.c b/filters/f_auto_filters.c
+index c247728..6a006e9 100644
+--- a/filters/f_auto_filters.c
++++ b/filters/f_auto_filters.c
+@@ -22,6 +22,8 @@
+ struct deint_priv {
+     struct mp_subfilter sub;
+     int prev_imgfmt;
++    int prev_hw_subfmt;
++    int configured_deint, configured_parity;
+     bool interlaced_frame;
+     struct m_config_cache *opts;
+ };
+@@ -66,10 +68,13 @@ static void deint_process(struct mp_filter *f)
+     // If the image format changed, destroy any existing filter immediately since
+     // it may not support the new format. If we no longer need a filter, drain
+     // and destroy it gracefully.
+-    if (img->imgfmt != p->prev_imgfmt) {
++    if (img->imgfmt != p->prev_imgfmt || img->params.hw_subfmt != p->prev_hw_subfmt) {
+         mp_subfilter_destroy(&p->sub);
+         p->prev_imgfmt = img->imgfmt;
+-    } else if (p->sub.filter && !filter_needed) {
++        p->prev_hw_subfmt = img->params.hw_subfmt;
++    } else if (p->sub.filter && (!filter_needed ||
++               p->configured_deint != opts->deinterlace ||
++               p->configured_parity != opts->field_parity)) {
+         if (!mp_subfilter_drain_destroy(&p->sub))
+             return;
+     }
+@@ -82,6 +87,8 @@ static void deint_process(struct mp_filter *f)
+     }
+ 
+     mp_assert(!p->sub.filter);
++    p->configured_deint = opts->deinterlace;
++    p->configured_parity = opts->field_parity;
+ 
+     char *field_parity;
+     switch (opts->field_parity) {
+@@ -108,6 +115,16 @@ static void deint_process(struct mp_filter *f)
+                         "parity", field_parity, NULL};
+         p->sub.filter =
+             mp_create_user_filter(f, MP_OUTPUT_CHAIN_VIDEO, "d3d11vpp", args);
++    } else if (img->imgfmt == IMGFMT_VIDEOTOOLBOX && img->hwctx &&
++               (img->params.hw_subfmt == IMGFMT_NV12 ||
++                img->params.hw_subfmt == IMGFMT_P010)) {
++        char *args[] = {"mode", "send_field",
++                       "deint", opts->deinterlace == 1 ? "all" : "interlaced",
++                       "parity", field_parity, NULL};
++        p->sub.filter = mp_create_user_filter(f, MP_OUTPUT_CHAIN_VIDEO,
++                                              "yadif_videotoolbox", args);
++        if (p->sub.filter)
++            MP_VERBOSE(f, "IIVE deinterlace: VideoToolbox / Metal YADIF\n");
+     } else if (img->imgfmt == IMGFMT_CUDA) {
+         char *args[] = {"mode", "send_field",
+                         "deint", opts->deinterlace == 1 ? "0" : "1",

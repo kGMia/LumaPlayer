@@ -60,6 +60,39 @@ for source, node in nodes.items():
         if '/Cellar/' in str(source):
             parts = source.parts; i = parts.index('Cellar'); kegs.add(Path(*parts[:i+3]))
 
+# Bundle MoltenVK ICD dynamically loaded by libvulkan.1.dylib for vo=gpu-next Metal mode.
+if (frameworks / 'libvulkan.1.dylib').is_file():
+    moltenvk_candidates = [
+        Path('/opt/homebrew/lib/libMoltenVK.dylib'),
+        Path('/usr/local/lib/libMoltenVK.dylib'),
+    ]
+    moltenvk_src = next((p.resolve() for p in moltenvk_candidates if p.is_file()), None)
+    if moltenvk_src is not None:
+        moltenvk_dst = frameworks / 'libMoltenVK.dylib'
+        shutil.copy2(moltenvk_src, moltenvk_dst)
+        moltenvk_dst.chmod(moltenvk_dst.stat().st_mode | 0o200)
+        archs = subprocess.check_output(['lipo', '-archs', str(moltenvk_dst)], text=True).split()
+        if 'arm64' not in archs:
+            raise SystemExit(f'No arm64 slice: {moltenvk_src}')
+        if len(archs) > 1:
+            thin = moltenvk_dst.with_name(moltenvk_dst.name + '.arm64')
+            subprocess.run(['lipo', str(moltenvk_dst), '-thin', 'arm64', '-output', str(thin)], check=True)
+            thin.replace(moltenvk_dst)
+        subprocess.run(['install_name_tool', '-id', '@rpath/libMoltenVK.dylib', str(moltenvk_dst)], check=True)
+        inventory.append({'file': str(moltenvk_dst.relative_to(app)), 'source_sha256': hashlib.sha256(moltenvk_src.read_bytes()).hexdigest()})
+        if '/Cellar/' in str(moltenvk_src):
+            parts = moltenvk_src.parts; i = parts.index('Cellar'); kegs.add(Path(*parts[:i+3]))
+        icd_dir = resources / 'vulkan/icd.d'
+        icd_dir.mkdir(parents=True, exist_ok=True)
+        (icd_dir / 'MoltenVK_icd.json').write_text(json.dumps({
+            'file_format_version': '1.0.0',
+            'ICD': {
+                'library_path': '../../../Frameworks/libMoltenVK.dylib',
+                'api_version': '1.2.0',
+                'is_portability_driver': True,
+            },
+        }, indent=2) + '\n')
+
 # Locate package bundles next to the actual linked library, not an arbitrary
 # build directory. SwiftPM's generated accessors search Bundle.main resources.
 resource_sets = {'libIIVERIFE.dylib': ('RifeMetal_RifeMetal.bundle', 'RifeMetal_RifeMetalCore.bundle'),

@@ -111,15 +111,18 @@ static bool supported(struct mp_image *img, bool fi, int mode) {
     // Allow up to 60fps nominal_fps even in 4x mode because upstream pre-decimation
     // (lavfi fps=...) updates frame PTS spacing while container nominal_fps may stay 60.
     if(!(img->w>0 && img->h>0 && !(img->w%2) && !(img->h%2) &&
-         img->params.repr.sys!=PL_COLOR_SYSTEM_DOLBYVISION && !img->params.rotate &&
+         img->params.repr.sys!=PL_COLOR_SYSTEM_DOLBYVISION &&
          img->pts!=MP_NOPTS_VALUE && isfinite(img->pts) &&
          img->nominal_fps>0 && (!fi || img->nominal_fps<=60.01) && iive_surface_supported_input(img)))
         return false;
     if(mode==2||mode==3) {
         enum pl_color_transfer trc=img->params.color.transfer;
-        if(trc==PL_COLOR_TRC_PQ || trc==PL_COLOR_TRC_HLG || trc==PL_COLOR_TRC_V_LOG ||
-           trc==PL_COLOR_TRC_S_LOG1 || trc==PL_COLOR_TRC_S_LOG2)
+        if(trc==PL_COLOR_TRC_V_LOG || trc==PL_COLOR_TRC_S_LOG1 || trc==PL_COLOR_TRC_S_LOG2)
             return false;
+        if(trc==PL_COLOR_TRC_PQ || trc==PL_COLOR_TRC_HLG) {
+            enum pl_color_primaries prim=img->params.color.primaries;
+            return prim==PL_COLOR_PRIM_BT_2020 || prim==PL_COLOR_PRIM_DISPLAY_P3 || prim==PL_COLOR_PRIM_BT_709;
+        }
         return true;
     }
     if(fi || mode==4) {
@@ -139,9 +142,11 @@ static bool supported(struct mp_image *img, bool fi, int mode) {
 static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img) {
     e->input_left=false;
     if (e->is_10bit) {
+        bool is_fsr = (e->mode == 2 || e->mode == 3);
+        if (is_fsr) e->input_left = (img->params.chroma_location == PL_CHROMA_LEFT);
         CVPixelBufferRef hdr_shared = iive_surface_acquire_hdr_p010(img);
         if (hdr_shared) { e->shared_inputs++; e->input_surface="shared-hdr-p010"; return hdr_shared; }
-        CVPixelBufferRef pixels = iive_apple_input(e->stream);
+        CVPixelBufferRef pixels = is_fsr ? iive_fsr_input_10bit(e->stream) : iive_apple_input(e->stream);
         if (!pixels) return NULL;
         e->copied_inputs++; e->input_surface="swscale-hdr-p010";
         if (CVPixelBufferLockBaseAddress(pixels, 0)) { CVPixelBufferRelease(pixels); return NULL; }
@@ -416,8 +421,8 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool is_mfx = (e->mode == 4);
     int mult = (fi && o->factor == 4) ? 4 : 2;
     struct mp_image *img=frame.data;bool usable=supported(img,fi,e->mode);
-    bool use_hdr_p010 = (fi || is_mfx) && (img->params.color.transfer == PL_COLOR_TRC_PQ || img->params.color.transfer == PL_COLOR_TRC_HLG);
-    bool use_pre = (is_fsr && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
+    bool use_hdr_p010 = (fi || is_mfx || is_fsr) && (img->params.color.transfer == PL_COLOR_TRC_PQ || img->params.color.transfer == PL_COLOR_TRC_HLG);
+    bool use_pre = (is_fsr && !use_hdr_p010 && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
     int sr_w = use_pre ? o->pre_w : img->w;
     int sr_h = use_pre ? o->pre_h : img->h;
     if(e->stream && (img->w!=e->width || img->h!=e->height || sr_w!=e->sr_w || sr_h!=e->sr_h || use_hdr_p010!=e->is_10bit || !usable ||
@@ -561,6 +566,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
                     if(allow_sr_cache && pixels && (!strcmp(e->input_surface,"shared-iosurface") ||
                                   !strcmp(e->input_surface,"fused-metal-chroma") ||
                                   !strcmp(e->input_surface,"shared-p010-iosurface") ||
+                                  !strcmp(e->input_surface,"shared-hdr-p010") ||
                                   !strcmp(e->input_surface,"fused-metal-p010-chroma"))) {
                         e->cached_input=CVPixelBufferRetain(input);e->cached_output=CVPixelBufferRetain(pixels);e->cached_left=e->input_left;e->cached_split=split;
                     }

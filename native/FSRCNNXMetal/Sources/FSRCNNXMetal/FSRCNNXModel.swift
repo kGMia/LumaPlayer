@@ -101,6 +101,11 @@ private enum FSRExecutableCache {
     nonisolated(unsafe) private static var entries: [Key: MPSGraphExecutable] = [:]
     nonisolated(unsafe) private static var order: [Key] = []
 
+    static func contains(_ key: Key) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries[key] != nil
+    }
+
     static func executable(for key: Key, build: () throws -> MPSGraphExecutable) throws -> MPSGraphExecutable {
         lock.lock()
         if let hit = entries[key] {
@@ -144,6 +149,7 @@ public final class FSRCNNXModel {
     private let readLuma: MTLComputePipelineState, writeNV12: MTLComputePipelineState
     private let cache: CVMetalTextureCache
     private let inputs: CVPixelBufferPool, outputs: CVPixelBufferPool
+    private var inputs10Bit: CVPixelBufferPool?
     private var outputs10Bit: CVPixelBufferPool?
     public init(device: MTLDevice, width: Int, height: Int, tier: FSRCNNXTier = .fast8) throws {
         guard width > 0, height > 0, width <= 4096, height <= 4096, width % 2 == 0, height % 2 == 0,
@@ -265,6 +271,33 @@ public final class FSRCNNXModel {
                 feeds:[tensor:MPSGraphShapedType(shape:shape,dataType:.float16)],targetTensors:[result],targetOperations:nil,compilationDescriptor:compilation)
         }
     }
+
+    private static let prewarmQueue = DispatchQueue(label: "org.iive.fsrcnnx.prewarm", qos: .utility)
+    private static let prewarmLock = NSLock()
+    nonisolated(unsafe) private static var prewarmInFlight: Set<FSRExecutableCache.Key> = []
+
+    /// Single-flight background prewarm: compiles MPSGraphExecutable & caches weights/kernels
+    /// off the playback thread so enabling SR or switching episodes avoids first-frame stalls.
+    public static func prewarmAsync(width: Int, height: Int, tier: FSRCNNXTier) {
+        guard width > 0, height > 0, width <= 2560, height <= 1440, width % 2 == 0, height % 2 == 0,
+              let device = MTLCreateSystemDefaultDevice() else { return }
+        let key = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue)
+        if FSRExecutableCache.contains(key) { return }
+        prewarmLock.lock()
+        let inserted = prewarmInFlight.insert(key).inserted
+        prewarmLock.unlock()
+        guard inserted else { return }
+        prewarmQueue.async {
+            defer {
+                prewarmLock.lock()
+                prewarmInFlight.remove(key)
+                prewarmLock.unlock()
+            }
+            autoreleasepool {
+                _ = try? FSRCNNXModel(device: device, width: width, height: height, tier: tier)
+            }
+        }
+    }
     private static func locateMetallib() -> URL? {
         let fm = FileManager.default
         if let resURL = Bundle.main.resourceURL {
@@ -306,6 +339,13 @@ public final class FSRCNNXModel {
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limits,&out)==kCVReturnSuccess,let out else {throw FSRError.unavailable("Pixel pool capacity")}
         return out
     }
+    private func inputPool(tenBit: Bool) throws -> CVPixelBufferPool {
+        guard tenBit else { return inputs }
+        if let existing = inputs10Bit { return existing }
+        let created = try Self.pool(width, height, minimum: 0, tenBit: true)
+        inputs10Bit = created
+        return created
+    }
     private func outputPool(tenBit: Bool) throws -> CVPixelBufferPool {
         guard tenBit else { return outputs }
         if let existing = outputs10Bit { return existing }
@@ -320,9 +360,10 @@ public final class FSRCNNXModel {
         CVMetalTextureCacheFlush(cache, 0)
         CVPixelBufferPoolFlush(inputs, .excessBuffers)
         CVPixelBufferPoolFlush(outputs, .excessBuffers)
+        if let inputs10Bit { CVPixelBufferPoolFlush(inputs10Bit, .excessBuffers) }
         if let outputs10Bit { CVPixelBufferPoolFlush(outputs10Bit, .excessBuffers) }
     }
-    public func makeInput()throws->CVPixelBuffer {try allocate(inputs)}
+    public func makeInput(tenBit: Bool = false)throws->CVPixelBuffer {try allocate(try inputPool(tenBit: tenBit))}
     private func plane(_ pixels:CVPixelBuffer,_ index:Int,tenBit:Bool=false,writable:Bool=false)throws->(CVMetalTexture,MTLTexture) {
         var ref:CVMetalTexture?
         let attrs=[kCVMetalTextureUsage:(writable ? MTLTextureUsage.shaderWrite : .shaderRead).rawValue] as CFDictionary

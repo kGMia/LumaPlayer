@@ -14,7 +14,7 @@
 #include "../mpv-filter/iive_profile.h"
 #include "RenderDiagnostics.h"
 
-#define IIVE_EDR_SLOT_COUNT 2
+#define IIVE_EDR_SLOT_COUNT 3
 
 typedef struct {
     float maxHeadroom;
@@ -87,6 +87,11 @@ static NSString *const kIIVEVideoViewEDRShaderSource = @
     id<MTLCommandQueue> _mtlQueue;
     id<MTLComputePipelineState> _edrPipeline;
     CAMetalLayer *_edrLayer;
+    CAMetalLayer *_gpuNextLayer;
+    atomic_bool _metalGPUNextActive;
+    CGSize _lastGPUNextDrawableSize;
+    double _lastGPUNextDisplayFPS;
+    dispatch_queue_t _edrPresentQueue;
     CVPixelBufferRef _edrBuffers[IIVE_EDR_SLOT_COUNT];
     GLuint _edrGLTextures[IIVE_EDR_SLOT_COUNT];
     GLuint _edrGLFBOs[IIVE_EDR_SLOT_COUNT];
@@ -97,6 +102,9 @@ static NSString *const kIIVEVideoViewEDRShaderSource = @
 
 }
 @end
+static NSString *const kIIVEMetalLayerDidResizeNotification = @"IIVEMetalLayerDidResize";
+static NSString *const kIIVEMetalLayerNeedsRedrawNotification = @"IIVEMetalLayerNeedsRedraw";
+static NSString *const kIIVEMetalLayerDidChangeDisplayFPSNotification = @"IIVEMetalLayerDidChangeDisplayFPS";
 static void *resolveGL(void *ctx,const char *name){return dlsym(RTLD_DEFAULT,name);}
 static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_source_t)ctx,1);}
 @implementation VideoView
@@ -121,7 +129,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     layer.device = _mtlDevice;
     layer.pixelFormat = MTLPixelFormatRGBA16Float;
     layer.framebufferOnly = NO;
-    layer.maximumDrawableCount = 2;
+    layer.maximumDrawableCount = IIVE_EDR_SLOT_COUNT;
     layer.wantsExtendedDynamicRangeContent = YES;
     layer.opaque = YES;
     layer.hidden = YES;
@@ -137,16 +145,60 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     return YES;
 }
 - (void)syncEDRLayerGeometry {
-    if (!_edrLayer) return;
-    if (self.layer && _edrLayer.superlayer != self.layer) {
-        [self.layer addSublayer:_edrLayer];
-    }
     CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : (NSScreen.mainScreen.backingScaleFactor > 0 ? NSScreen.mainScreen.backingScaleFactor : 2.0);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _edrLayer.frame = self.bounds;
-    _edrLayer.contentsScale = scale;
-    [CATransaction commit];
+    if (_edrLayer) {
+        if (self.layer && _edrLayer.superlayer != self.layer) {
+            [self.layer addSublayer:_edrLayer];
+        }
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _edrLayer.frame = self.bounds;
+        _edrLayer.contentsScale = scale;
+        [CATransaction commit];
+    }
+    if (_gpuNextLayer) {
+        if (self.layer && _gpuNextLayer.superlayer != self.layer) {
+            [self.layer addSublayer:_gpuNextLayer];
+        }
+        NSRect backing = [self convertRectToBacking:self.bounds];
+        CGSize targetDrawable = CGSizeMake(MAX((CGFloat)1.0, floor(backing.size.width)),
+                                           MAX((CGFloat)1.0, floor(backing.size.height)));
+        BOOL sizeChanged = !CGSizeEqualToSize(_lastGPUNextDrawableSize, targetDrawable);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _gpuNextLayer.frame = self.bounds;
+        _gpuNextLayer.contentsScale = scale;
+        // Only set drawableSize before mpv's Vulkan swapchain owns the layer;
+        // once active, context_metal_wid updates swapchain + drawableSize on the VO thread
+        // between frames so nextDrawable() never mismatches VkRenderPass dimensions.
+        if (sizeChanged && !atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+            _gpuNextLayer.drawableSize = targetDrawable;
+        }
+        if (sizeChanged) {
+            _lastGPUNextDrawableSize = targetDrawable;
+        }
+        [CATransaction commit];
+        if (sizeChanged && atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerDidResizeNotification
+                                                              object:_gpuNextLayer
+                                                            userInfo:@{@"w": @((int)targetDrawable.width),
+                                                                       @"h": @((int)targetDrawable.height)}];
+        }
+        if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+            NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+            double fps = 60.0;
+            if (@available(macOS 12.0, *)) {
+                NSInteger maxFPS = screen.maximumFramesPerSecond;
+                if (maxFPS >= 24 && maxFPS <= 240) fps = (double)maxFPS;
+            }
+            if (fabs(fps - _lastGPUNextDisplayFPS) > 0.5) {
+                _lastGPUNextDisplayFPS = fps;
+                [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerDidChangeDisplayFPSNotification
+                                                                  object:_gpuNextLayer
+                                                                userInfo:@{@"fps": @(fps)}];
+            }
+        }
+    }
 }
 - (instancetype)initWithFrame:(NSRect)frame {
     // Standard nonlinear RGBA8 OpenGL drawable for SDR; native CAMetalLayer
@@ -170,6 +222,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         _edrSurfaceAvailable=[self setupMetalEDRPresenter];
         [self syncEDRLayerGeometry];
         _queue=dispatch_queue_create("org.iive.render",DISPATCH_QUEUE_SERIAL);
+        _edrPresentQueue=dispatch_queue_create("org.iive.edr.present",DISPATCH_QUEUE_SERIAL);
         _timingLock=[NSLock new];
         atomic_store(&_presentationLuminance,NAN);
     }
@@ -318,6 +371,10 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     [self reshape];
 }
 - (void)reshape {
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        [self updatePixelSize];
+        return;
+    }
     // Fullscreen animates geometry repeatedly. Defer expensive drawable updates
     // until the transition ends, instead of waiting on the GPU from AppKit.
     if(atomic_load(&_windowTransition)) {
@@ -348,9 +405,25 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     [self syncEDRLayerGeometry];
     NSRect size=[self convertRectToBacking:self.bounds];
     atomic_store(&_pixelWidth,MAX(1,(int)size.size.width));atomic_store(&_pixelHeight,MAX(1,(int)size.size.height));
-    atomic_store(&_redraw,true);if(_updates)dispatch_source_merge_data(_updates,1);
+    atomic_store(&_redraw,true);
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        if (_gpuNextLayer) {
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerNeedsRedrawNotification object:_gpuNextLayer];
+        }
+    } else if (_updates) {
+        dispatch_source_merge_data(_updates,1);
+    }
 }
-- (void)drawRect:(NSRect)rect {atomic_store(&_redraw,true);if(_updates)dispatch_source_merge_data(_updates,1);}
+- (void)drawRect:(NSRect)rect {
+    atomic_store(&_redraw,true);
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        if (_gpuNextLayer) {
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerNeedsRedrawNotification object:_gpuNextLayer];
+        }
+    } else if (_updates) {
+        dispatch_source_merge_data(_updates,1);
+    }
+}
 - (void)renderFrame {
     if(!_render || atomic_load(&_windowTransition))return;
     // Lock-free epoch capture before rendering: avoids acquiring _timingLock twice per frame.
@@ -393,6 +466,8 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     // Consume the explicit redraw request even when mpv also reports a frame.
     BOOL redraw=atomic_exchange(&_redraw,false);
     event.redraw=redraw;event.mpv_frame=(flags&MPV_RENDER_UPDATE_FRAME)!=0;
+    id<MTLTexture> edrTextureToPresent = nil;
+    int edrPresentW = 0, edrPresentH = 0;
     if((flags&MPV_RENDER_UPDATE_FRAME)||redraw) {
         BOOL useEDR = atomic_load_explicit(&_edrSurfaceEnabled, memory_order_acquire) && _edrSurfaceAvailable && _edrLayer != nil;
         if (useEDR && [self ensureEDRSlotsForWidth:w height:h context:context]) {
@@ -419,10 +494,15 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
                 GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
                 glFlush();
                 if (fence) {
-                    glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 8000000ULL);
+                    // Non-blocking fast path first; fall back to bounded 4ms wait only if GL is still writing.
+                    if (glClientWaitSync(fence, 0, 0) == GL_TIMEOUT_EXPIRED) {
+                        glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 4000000ULL);
+                    }
                     glDeleteSync(fence);
                 }
-                [self presentMetalEDRSlot:slot width:w height:h];
+                edrTextureToPresent = _edrMTLTextures[slot];
+                edrPresentW = w;
+                edrPresentH = h;
                 swapMS=(iive_profile_seconds()-swapStart)*1000;
                 phaseStart=iive_profile_seconds();
                 mpv_render_context_report_swap(_render);
@@ -458,6 +538,12 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     }
     CGLUnlockContext(context);[NSOpenGLContext clearCurrentContext];
     atomic_store(&_renderingFrame,false);
+    if (edrTextureToPresent && _edrPresentQueue) {
+        __weak VideoView *weakSelf = self;
+        dispatch_async(_edrPresentQueue, ^{
+            [weakSelf presentMetalEDRTexture:edrTextureToPresent width:edrPresentW height:edrPresentH];
+        });
+    }
     if(isfinite(drawMS)) {
         double submitted=iive_profile_seconds();
         // Match the player snapshot clock, independently of duration timing.
@@ -662,9 +748,26 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     // Finish the current GL frame off the main thread. During the subsequent
     // AppKit resize, reshape can acquire the context without competing draws.
     atomic_store(&_windowTransition,true);
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        dispatch_async(dispatch_get_main_queue(), completion);
+        return;
+    }
     dispatch_async(_queue,^{dispatch_async(dispatch_get_main_queue(),completion);});
 }
 - (void)finishWindowTransition {
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        atomic_store(&_windowTransition, false);
+        [self updatePixelSize];
+        if (_gpuNextLayer) {
+            int w = atomic_load(&_pixelWidth);
+            int h = atomic_load(&_pixelHeight);
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerDidResizeNotification
+                                                              object:_gpuNextLayer
+                                                            userInfo:@{@"w": @(w), @"h": @(h)}];
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerNeedsRedrawNotification object:_gpuNextLayer];
+        }
+        return;
+    }
     // The same context now targets another NSWindow's drawable. Preserve all
     // mpv GPU resources, but explicitly refresh the surface before drawing.
     CGLContextObj gl=self.openGLContext.CGLContextObj;
@@ -679,6 +782,9 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     if(_updates)dispatch_source_merge_data(_updates,1);
 }
 - (void)destroyEDRSlotsGL {
+    if (_edrPresentQueue) {
+        dispatch_sync(_edrPresentQueue, ^{});
+    }
     for (int i = 0; i < IIVE_EDR_SLOT_COUNT; i++) {
         if (_edrGLFBOs[i]) { glDeleteFramebuffers(1, &_edrGLFBOs[i]); _edrGLFBOs[i] = 0; }
         if (_edrGLTextures[i]) { glDeleteTextures(1, &_edrGLTextures[i]); _edrGLTextures[i] = 0; }
@@ -776,13 +882,63 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     return YES;
 }
 
+- (BOOL)isMetalGPUNextActive {
+    return atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire) ? YES : NO;
+}
+- (nullable id)prepareMetalGPUNextLayer {
+    id<MTLDevice> dev = _mtlDevice ?: MTLCreateSystemDefaultDevice();
+    if (!dev) return nil;
+    if (!_gpuNextLayer) {
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = dev;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        layer.maximumDrawableCount = 3;
+        layer.opaque = YES;
+        layer.zPosition = 2;
+        layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        _gpuNextLayer = layer;
+    }
+    _lastGPUNextDrawableSize = CGSizeZero;
+    atomic_store_explicit(&_metalGPUNextActive, true, memory_order_release);
+    if (_edrLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _edrLayer.hidden = YES;
+        _gpuNextLayer.hidden = NO;
+        [CATransaction commit];
+    } else {
+        _gpuNextLayer.hidden = NO;
+    }
+    [self syncEDRLayerGeometry];
+    NSRect size = [self convertRectToBacking:self.bounds];
+    atomic_store(&_pixelWidth, MAX(1, (int)size.size.width));
+    atomic_store(&_pixelHeight, MAX(1, (int)size.size.height));
+    return _gpuNextLayer;
+}
+- (void)cancelMetalGPUNextLayer {
+    atomic_store_explicit(&_metalGPUNextActive, false, memory_order_release);
+    if (_gpuNextLayer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _gpuNextLayer.hidden = YES;
+        [_gpuNextLayer removeFromSuperlayer];
+        [CATransaction commit];
+        _gpuNextLayer = nil;
+        _lastGPUNextDrawableSize = CGSizeZero;
+    }
+}
 - (void)requestImmediateRedraw {
     atomic_store(&_redraw, true);
-    if (_updates) dispatch_source_merge_data(_updates, 1);
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        if (_gpuNextLayer) {
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerNeedsRedrawNotification object:_gpuNextLayer];
+        }
+    } else if (_updates) {
+        dispatch_source_merge_data(_updates, 1);
+    }
 }
-- (void)presentMetalEDRSlot:(int)slot width:(int)w height:(int)h { @autoreleasepool {
-    id<MTLTexture> src = _edrMTLTextures[slot];
-    if (!src || !_edrLayer || !_mtlQueue || !_edrPipeline) return;
+- (void)presentMetalEDRTexture:(id<MTLTexture>)src width:(int)w height:(int)h { @autoreleasepool {
+    if (!src || !_edrLayer || !_mtlQueue || !_edrPipeline || !atomic_load_explicit(&_edrSurfaceEnabled, memory_order_acquire)) return;
     CGSize targetSize = CGSizeMake((CGFloat)w, (CGFloat)h);
     if (!CGSizeEqualToSize(_edrLayer.drawableSize, targetSize)) {
         _edrLayer.drawableSize = targetSize;
@@ -828,6 +984,16 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     }
 }
 - (void)setExtendedDynamicRangeEnabled:(BOOL)enabled {
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        atomic_store_explicit(&_edrSurfaceEnabled, false, memory_order_release);
+        if (_edrLayer) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _edrLayer.hidden = YES;
+            [CATransaction commit];
+        }
+        return;
+    }
     BOOL next = (enabled && _edrSurfaceAvailable);
     BOOL prev = atomic_exchange_explicit(&_edrSurfaceEnabled, next ? true : false, memory_order_acq_rel);
     [self syncEDRLayerGeometry];
@@ -842,6 +1008,10 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     if (_updates) dispatch_source_merge_data(_updates, 1);
 }
 - (void)setICCProfileData:(NSData *)data completion:(void (^)(BOOL))completion {
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(YES); });
+        return;
+    }
     NSData *profile=[data copy];
     dispatch_async(_queue, ^{
         BOOL accepted=NO;
@@ -860,6 +1030,10 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
 }
 - (void)stopRenderer {
     [self cancelPendingSingleClick];
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        [self cancelMetalGPUNextLayer];
+        return;
+    }
     if(!_render)return;
     mpv_render_context_set_update_callback(_render,NULL,NULL);
     dispatch_source_cancel(_updates);

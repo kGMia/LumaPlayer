@@ -1,0 +1,271 @@
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 4a2a3e4..b009c80 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -44,6 +44,7 @@
+ #include "audio/aframe.h"
+ #include "video/out/vo.h"
+ #include "video/csputils.h"
++#include "video/filter/iive_preroll.h"
+ 
+ #include "demux/stheader.h"
+ 
+@@ -199,6 +200,7 @@ struct priv {
+     double fps;
+ 
+     double start_pts;
++    double iive_backstep_target;
+     double start, end;
+     struct demux_packet *new_segment;
+     struct mp_frame packet;
+@@ -314,6 +316,7 @@ static void thread_unlock(struct priv *p)
+ static void reset_decoder(struct priv *p)
+ {
+     p->first_packet_pdts = MP_NOPTS_VALUE;
++    p->iive_backstep_target = MP_NOPTS_VALUE;
+     p->start_pts = MP_NOPTS_VALUE;
+     p->codec_pts = MP_NOPTS_VALUE;
+     p->codec_dts = MP_NOPTS_VALUE;
+@@ -803,6 +806,21 @@ static bool process_decoded_frame(struct priv *p, struct mp_frame *frame)
+             demuxer_feed_caption(p->header, ccpkt);
+         }
+ 
++        // A retained reference frame may still precede the exact seek target.
++        // Skip only expensive IIVE enhancement, leaving decoding and final mpv
++        // frame selection untouched. Reset the hint on EVERY decoder output.
++        mpi->iive_preroll = p->play_dir > 0 && p->opts->correct_pts &&
++            p->has_broken_packet_pts <= 0 && p->start_pts != MP_NOPTS_VALUE &&
++            mpi->pts != MP_NOPTS_VALUE &&
++            iive_preroll_before_context(mpi->pts, p->start_pts);
++
++        mpi->iive_backstep_preroll = p->play_dir > 0 && p->opts->correct_pts &&
++            p->has_broken_packet_pts <= 0 && p->iive_backstep_target != MP_NOPTS_VALUE &&
++            mpi->pts != MP_NOPTS_VALUE &&
++            iive_preroll_before_context(mpi->pts, p->iive_backstep_target);
++        if (mpi->pts == MP_NOPTS_VALUE || mpi->pts >= p->iive_backstep_target)
++            p->iive_backstep_target = MP_NOPTS_VALUE;
++
+         // Stop hr-seek logic.
+         if (mpi->pts == MP_NOPTS_VALUE || mpi->pts >= p->start_pts)
+             p->start_pts = MP_NOPTS_VALUE;
+@@ -944,6 +962,17 @@ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts)
+     p->start_pts = pts;
+ }
+ 
++void mp_decoder_wrapper_set_iive_backstep_target(struct mp_decoder_wrapper *d, double pts)
++{
++    struct priv *p = d->f->priv;
++    if (p->is_group) {
++        for (int i = 0; i < p->num_children; i++)
++            mp_decoder_wrapper_set_iive_backstep_target(p->children[i], pts);
++        return;
++    }
++    p->iive_backstep_target = pts;
++}
++
+ static bool is_new_segment(struct priv *p, struct mp_frame frame)
+ {
+     if (frame.type != MP_FRAME_PACKET)
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index b39d3f5..9bd7a2a 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -70,6 +70,7 @@ struct mp_decoder_list *audio_decoder_list(void);
+ // For precise seeking: if possible, try to drop frames up until the given PTS.
+ // This is automatically unset if the target is reached, or on reset.
+ void mp_decoder_wrapper_set_start_pts(struct mp_decoder_wrapper *d, double pts);
++void mp_decoder_wrapper_set_iive_backstep_target(struct mp_decoder_wrapper *d, double pts);
+ 
+ enum dec_ctrl {
+     VDCTRL_FORCE_HWDEC_FALLBACK, // force software decoding fallback
+diff --git a/filters/user_filters.c b/filters/user_filters.c
+index ea7b69c..9e8f004 100644
+--- a/filters/user_filters.c
++++ b/filters/user_filters.c
+@@ -37,6 +37,7 @@ const struct mp_user_filter_entry *af_list[] = {
+     &af_scaletempo2,
+     &af_lavfi_tempo,
+     &af_format,
++    &af_iive_captions,
+ #if HAVE_RUBBERBAND
+     &af_rubberband,
+ #endif
+@@ -83,6 +84,9 @@ const struct m_obj_list af_obj_list = {
+ 
+ const struct mp_user_filter_entry *vf_list[] = {
+     &vf_format,
++    &vf_iive_rife,
++    &vf_iive_apple,
++    &vf_iive_fsrcnnx,
+     &vf_lavfi,
+     &vf_lavfi_bridge,
+     &vf_sub,
+diff --git a/filters/user_filters.h b/filters/user_filters.h
+index f2c31ef..9b0d878 100644
+--- a/filters/user_filters.h
++++ b/filters/user_filters.h
+@@ -24,6 +24,7 @@ extern const struct mp_user_filter_entry af_scaletempo;
+ extern const struct mp_user_filter_entry af_scaletempo2;
+ extern const struct mp_user_filter_entry af_lavfi_tempo;
+ extern const struct mp_user_filter_entry af_format;
++extern const struct mp_user_filter_entry af_iive_captions;
+ extern const struct mp_user_filter_entry af_rubberband;
+ extern const struct mp_user_filter_entry af_lavcac3enc;
+ extern const struct mp_user_filter_entry af_drop;
+@@ -33,6 +34,9 @@ extern const struct mp_user_filter_entry vf_lavfi_bridge;
+ extern const struct mp_user_filter_entry vf_sub;
+ extern const struct mp_user_filter_entry vf_vapoursynth;
+ extern const struct mp_user_filter_entry vf_format;
++extern const struct mp_user_filter_entry vf_iive_rife;
++extern const struct mp_user_filter_entry vf_iive_apple;
++extern const struct mp_user_filter_entry vf_iive_fsrcnnx;
+ extern const struct mp_user_filter_entry vf_vdpaupp;
+ extern const struct mp_user_filter_entry vf_vavpp;
+ extern const struct mp_user_filter_entry vf_d3d11vpp;
+diff --git a/meson.build b/meson.build
+index b15f310..a022dfc 100644
+--- a/meson.build
++++ b/meson.build
+@@ -65,6 +65,7 @@ sources = files(
+     'audio/decode/ad_spdif.c',
+     'audio/filter/af_drop.c',
+     'audio/filter/af_format.c',
++    'audio/filter/af_iive_captions.c',
+     'audio/filter/af_lavcac3enc.c',
+     'audio/filter/af_lavfi_tempo.c',
+     'audio/filter/af_scaletempo.c',
+@@ -224,6 +225,9 @@ sources = files(
+     'video/decode/vd_lavc.c',
+     'video/filter/refqueue.c',
+     'video/filter/vf_format.c',
++    'video/filter/vf_iive_rife.c',
++    'video/filter/vf_iive_apple.c',
++    'video/filter/iive_surface.c',
+     'video/filter/vf_sub.c',
+     'video/fmt-conversion.c',
+     'video/hwdec.c',
+@@ -284,6 +288,24 @@ sources = files(
+ 
+ # compiler stuff
+ cc = meson.get_compiler('c')
++iive_root = get_option('iive-root')
++if iive_root != ''
++    iive_rife_dir = iive_root / 'native/RIFEBackend/.build/release'
++    iive_apple_dir = iive_root / 'build/apple'
++    iive_fsr_dir = iive_root / 'native/FSRCNNXMetal/.build/release'
++    dependencies += [
++        cc.find_library('IIVERIFE', dirs: iive_rife_dir),
++        cc.find_library('IIVEApple', dirs: iive_apple_dir),
++        cc.find_library('IIVEFSR', dirs: iive_fsr_dir),
++        dependency('appleframeworks', modules: ['CoreVideo', 'CoreFoundation']),
++    ]
++    add_project_link_arguments(
++        '-Wl,-rpath,' + iive_rife_dir,
++        '-Wl,-rpath,' + iive_apple_dir,
++        '-Wl,-rpath,' + iive_fsr_dir,
++        language: 'c',
++    )
++endif
+ 
+ flags = ['-D_FILE_OFFSET_BITS=64']
+ flags_c = []
+@@ -441,6 +463,9 @@ if features['cocoa']
+                      'player/clipboard/clipboard-mac.m')
+     main_fn_source = files('osdep/main-fn-mac.c')
+ endif
++if darwin and not features['cocoa']
++    sources += files('osdep/utils-mac.c')
++endif
+ 
+ if posix
+     if not get_option('fuzzers') and cc.has_function('fork', prefix : '#include <unistd.h>')
+@@ -1552,8 +1577,8 @@ if features['vdpau'] and features['vdpau-gl-x11']
+ endif
+ 
+ videotoolbox_gl = get_option('videotoolbox-gl').require(
+-    features['gl-cocoa'] or features['ios-gl'],
+-    error_message: 'gl-cocoa nor ios-gl could be found!',
++    features['gl-cocoa'] or features['ios-gl'] or (darwin and plain_gl.allowed()),
++    error_message: 'A platform GL context is required for VideoToolbox!',
+ )
+ features += {'videotoolbox-gl': videotoolbox_gl.allowed()}
+ corevideo = dependency('appleframeworks', modules: ['CoreVideo'], required:
+diff --git a/meson.options b/meson.options
+index 3211082..75a40a0 100644
+--- a/meson.options
++++ b/meson.options
+@@ -128,3 +128,5 @@ option('win32-subsystem', type : 'string', value: 'windows', description : 'Wind
+ option('html-build', type: 'feature', value: 'disabled', description: 'HTML manual generation')
+ option('manpage-build', type: 'feature', value: 'auto', description: 'manpage generation')
+ option('pdf-build', type: 'feature', value: 'disabled', description: 'PDF manual generation')
++
++option('iive-root', type: 'string', value: '', description: 'Luma Player root directory for native enhancement libraries')
+diff --git a/player/playloop.c b/player/playloop.c
+index 0f9d5a9..bda7a76 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -433,6 +433,8 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
+         for (int n = 0; n < mpctx->num_tracks; n++) {
+             struct track *track = mpctx->tracks[n];
+             struct mp_decoder_wrapper *dec = track->dec;
++            if (dec && mpctx->hrseek_backstep)
++                mp_decoder_wrapper_set_iive_backstep_target(dec, mpctx->hrseek_pts);
+             if (dec && hrseek_framedrop)
+                 mp_decoder_wrapper_set_start_pts(dec, mpctx->hrseek_pts);
+         }
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index 2eb9933..4511105 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -31,6 +31,7 @@
+ 
+ #include "mpv_talloc.h"
+ #include "common/msg.h"
++#include "iive_profile.h"
+ #include "options/m_config.h"
+ #include "options/options.h"
+ #include "osdep/threads.h"
+@@ -1248,7 +1249,7 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ 
+     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
+ 
+-    int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
++    int ret = IIVE_PROFILE_DECODE(vd, "send", avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL));
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
+ 
+@@ -1291,7 +1292,7 @@ static int decode_frame(struct mp_filter *vd)
+     if (ctx->num_requeue_packets)
+         send_queued_packet(vd);
+ 
+-    int ret = avcodec_receive_frame(avctx, ctx->pic);
++    int ret = IIVE_PROFILE_DECODE(vd, "receive", avcodec_receive_frame(avctx, ctx->pic));
+     if (ret < 0) {
+         if (ret == AVERROR_EOF) {
+             // If flushing was initialized earlier and has ended now, make it
+diff --git a/video/mp_image.c b/video/mp_image.c
+index a90c127..66296d8 100644
+--- a/video/mp_image.c
++++ b/video/mp_image.c
+@@ -565,6 +565,8 @@ void mp_image_copy_attributes(struct mp_image *dst, struct mp_image *src)
+     dst->params.chroma_location = src->params.chroma_location;
+     dst->params.crop = src->params.crop;
+     dst->nominal_fps = src->nominal_fps;
++    dst->iive_preroll = src->iive_preroll;
++    dst->iive_backstep_preroll = src->iive_backstep_preroll;
+     dst->params.primaries_orig = src->params.primaries_orig;
+     dst->params.transfer_orig = src->params.transfer_orig;
+     dst->params.sys_orig = src->params.sys_orig;
+diff --git a/video/mp_image.h b/video/mp_image.h
+index f5c1562..12aaddf 100644
+--- a/video/mp_image.h
++++ b/video/mp_image.h
+@@ -106,6 +106,8 @@ typedef struct mp_image {
+     double dts, pkt_duration;
+     /* container reported FPS; can be incorrect, or 0 if unknown */
+     double nominal_fps;
++    bool iive_preroll; // safely before enhancement context at an hr-seek target
++    bool iive_backstep_preroll; // interpolation-only; preserve exact seek clock
+     /* for private use */
+     void* priv;
+ 

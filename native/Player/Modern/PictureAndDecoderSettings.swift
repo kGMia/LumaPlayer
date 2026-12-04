@@ -72,11 +72,42 @@ extension PlayerModel {
 
         let rawHeadroom = displayEDRHeadroom
         let effectiveHeadroom = max(1.05, 1.0 + (rawHeadroom - 1.0) * mpvEDRHeadroomScale)
-        let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && view.supportsExtendedDynamicRangeSurface()
+        let isMetalGPUNext = view.isMetalGPUNextActive || activeRendererBackend == "gpu-next-metal"
+        let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && (isMetalGPUNext || view.supportsExtendedDynamicRangeSurface())
         if wantsEDR {
             let peakNits = Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded())))
             let transferRaw = (source["gamma"] as? String ?? "").lowercased()
             let hdrTag = isDolbyVision ? "Dolby Vision" : (["hlg", "arib-std-b67"].contains(transferRaw) ? "HLG" : "HDR10")
+            if isMetalGPUNext {
+                view.setExtendedDynamicRangeEnabled(false)
+                if !mpvEDRActive { mpvEDRActive = true }
+                if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
+                colorProfileStatus = "Configuring Metal gpu-next HDR output…"
+                colorProfileTask = Task { [weak self, weak view, weak session] in
+                    guard let self, let view, let session, !Task.isCancelled else { return }
+                    let commands = [
+                        ["set", "icc-profile-auto", "no"],
+                        ["set", "icc-profile", ""],
+                        ["set", "target-colorspace-hint", "yes"],
+                        ["set", "target-prim", "auto"],
+                        ["set", "target-trc", "auto"],
+                        ["set", "target-peak", String(peakNits)],
+                        ["set", "tone-mapping", toneMap],
+                        ["set", "hdr-compute-peak", "no"],
+                        ["set", "gamut-mapping-mode", "desaturate"]
+                    ]
+                    let accepted = await session.configureColorOutput(commands)
+                    guard !Task.isCancelled, self.videoView === view else { return }
+                    guard accepted else {
+                        self.mpvEDRActive = false
+                        self.mpvEDRPeakNits = 203
+                        self.colorProfileStatus = "Unable to configure Metal gpu-next HDR · falling back to SDR tone mapping"
+                        return
+                    }
+                    self.colorProfileStatus = String(format: "Metal gpu-next HDR (%@) · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+                }
+                return
+            }
             view.setEDRHeadroom(effectiveHeadroom, targetPeakNits: Double(peakNits))
             view.setExtendedDynamicRangeEnabled(true)
             if !mpvEDRActive { mpvEDRActive = true }
@@ -128,8 +159,8 @@ extension PlayerModel {
             guard let self, let view, let session, !Task.isCancelled else { return }
             let iccAccepted = await view.setICCProfileData(data)
             guard !Task.isCancelled, self.videoView === view else { return }
-            let commands = [
-                ["set", "icc-profile-auto", data != nil ? "yes" : "no"],
+            var commands = [
+                ["set", "icc-profile-auto", (data != nil && !isMetalGPUNext) ? "yes" : "no"],
                 ["set", "target-prim", "auto"],
                 ["set", "target-trc", "auto"],
                 ["set", "target-peak", "auto"],
@@ -137,6 +168,17 @@ extension PlayerModel {
                 ["set", "hdr-compute-peak", "no"],
                 ["set", "gamut-mapping-mode", "desaturate"]
             ]
+            if isMetalGPUNext {
+                var iccPath = ""
+                if let data {
+                    let iccURL = FileManager.default.temporaryDirectory.appendingPathComponent("luma-gpu-next-icc.icc")
+                    if (try? data.write(to: iccURL, options: .atomic)) != nil {
+                        iccPath = iccURL.path
+                    }
+                }
+                commands.insert(["set", "icc-profile", iccPath], at: 1)
+                commands.insert(["set", "target-colorspace-hint", "no"], at: 2)
+            }
             let accepted = await session.configureColorOutput(commands)
             guard !Task.isCancelled, self.videoView === view else { return }
             guard iccAccepted && accepted else {
@@ -169,6 +211,18 @@ struct DecoderSettings: View {
         Text(model.decoderExplanation).font(.caption).foregroundStyle(.secondary)
         Text("Changes apply to the current video and are saved. Auto shares VideoToolbox IOSurfaces only when color metadata and centered chroma match the model input; other supported frames are converted. Unsupported hardware formats fall back automatically; changing modes may briefly interrupt decoding.")
             .font(.caption).foregroundStyle(.secondary)
+        Picker("Video Renderer", selection: $model.videoRendererBackend) {
+            Label("Metal / Vulkan gpu-next (Default)", systemImage: "sparkles.tv").tag("gpu-next-metal")
+            Label("OpenGL + Metal EDR (Compatibility)", systemImage: "square.stack.3d.up").tag("opengl")
+        }
+        .disabled(model.systemHDRActive)
+        Text("Active: \(model.activeRendererDescription) · Switching renderer applies to new windows or after restarting Luma Player.")
+            .font(.caption).foregroundStyle(.secondary)
+        if model.videoRendererBackend != model.activeRendererBackend {
+            Label("Restart Luma Player or open a new window to activate the selected renderer.", systemImage: "arrow.clockwise.circle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
     }
 }
 struct PictureSettings: View {
