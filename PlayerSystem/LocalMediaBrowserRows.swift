@@ -1496,123 +1496,126 @@ struct BrowserPosterCard: View, @MainActor Equatable {
     var body: some View {
         Button(action: onOpen) {
             VStack(alignment: .leading, spacing: 6) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LinearGradient(
-                            colors: [.primary.opacity(0.09), .primary.opacity(0.045)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ))
-
-                    if entry.folder {
-                        VStack(spacing: 6) {
-                            Image(systemName: isPinnedFolder ? "folder.fill.badge.plus" : "folder.fill")
-                                .font(.system(size: 32, weight: .medium))
-                                .foregroundStyle(.tint)
-                            if let folderCount {
-                                Text(folderCount)
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(LinearGradient(
+                        colors: [.primary.opacity(0.09), .primary.opacity(0.045)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ))
+                    .aspectRatio(entry.folder ? 4.0 / 3.0 : 2.0 / 3.0, contentMode: .fit)
+                    .frame(maxWidth: .infinity)
+                    .overlay {
+                        if entry.folder {
+                            VStack(spacing: 6) {
+                                Image(systemName: isPinnedFolder ? "folder.fill.badge.plus" : "folder.fill")
+                                    .font(.system(size: 32, weight: .medium))
+                                    .foregroundStyle(.tint)
+                                if let folderCount {
+                                    Text(folderCount)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
                             }
+                            .padding(8)
+                        } else if let coverImage {
+                            Image(nsImage: coverImage)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            let isAudio = FolderMedia.audioExtensions.contains(entry.url.pathExtension.lowercased())
+                            Image(systemName: isAudio ? "music.note" : "film")
+                                .font(.system(size: 26, weight: .regular))
+                                .foregroundStyle(.secondary.opacity(0.65))
                         }
-                        .padding(8)
-                    } else if let coverImage {
-                        Image(nsImage: coverImage)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        let isAudio = FolderMedia.audioExtensions.contains(entry.url.pathExtension.lowercased())
-                        Image(systemName: isAudio ? "music.note" : "film")
-                            .font(.system(size: 26, weight: .regular))
-                            .foregroundStyle(.secondary.opacity(0.65))
                     }
-
-                    // Hover play scrim for media items
-                    if !entry.folder && hovered {
-                        Color.black.opacity(0.22)
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .glassEffect(.regular.interactive(), in: Circle())
+                    .overlay {
+                        // Hover play scrim for media items
+                        if !entry.folder && hovered {
+                            ZStack {
+                                Color.black.opacity(0.22)
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 38, height: 38)
+                                    .glassEffect(.regular.interactive(), in: Circle())
+                            }
                             .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
                     }
-                }
-                .aspectRatio(entry.folder ? 4.0 / 3.0 : 2.0 / 3.0, contentMode: .fill)
-                .frame(maxWidth: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(alignment: .topLeading) {
-                    if isCurrent {
-                        Label("Playing", systemImage: "play.fill")
-                            .labelStyle(.iconOnly)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor, in: Capsule())
-                            .padding(6)
-                    } else if let tag = badgeTag {
-                        Text(tag)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .padding(6)
-                    }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if let rating = effectiveNFO?.rating {
-                        HStack(spacing: 2) {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 8))
-                                .foregroundStyle(.yellow)
-                            Text(String(format: "%.1f", rating))
-                                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(alignment: .topLeading) {
+                        if isCurrent {
+                            Label("Playing", systemImage: "play.fill")
+                                .labelStyle(.iconOnly)
+                                .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .background(Color.accentColor, in: Capsule())
+                                .padding(6)
+                        } else if let tag = badgeTag {
+                            Text(tag)
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .padding(6)
                         }
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2.5)
-                        .background(.black.opacity(0.64), in: Capsule())
-                        .padding(6)
                     }
-                }
-                .overlay(alignment: .bottomLeading) {
-                    if !entry.folder, let durationText {
-                        Text(durationText)
-                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            .padding(6)
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if let ratio = resumeRatio, !isCurrent {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(.black.opacity(0.45))
-                                Capsule().fill(Color.accentColor)
-                                    .frame(width: max(6, geo.size.width * ratio))
+                    .overlay(alignment: .topTrailing) {
+                        if let rating = effectiveNFO?.rating {
+                            HStack(spacing: 2) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(.yellow)
+                                Text(String(format: "%.1f", rating))
+                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(.white)
                             }
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2.5)
+                            .background(.black.opacity(0.64), in: Capsule())
+                            .padding(6)
                         }
-                        .frame(height: 3)
-                        .padding(.horizontal, 6)
-                        .padding(.bottom, 4)
                     }
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(
-                            isHighlighted ? Color.accentColor.opacity(0.85) : (isCurrent ? Color.accentColor.opacity(0.65) : Color.primary.opacity(hovered ? 0.22 : 0.10)),
-                            lineWidth: (isHighlighted || isCurrent) ? 1.5 : 0.5
-                        )
-                }
-                .shadow(color: .black.opacity(hovered ? 0.22 : 0.08), radius: hovered ? 8 : 3, y: hovered ? 3 : 1)
-                .scaleEffect(hovered && !reduceMotion ? 1.015 : 1.0)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
+                    .overlay(alignment: .bottomLeading) {
+                        if !entry.folder, let durationText {
+                            Text(durationText)
+                                .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                .padding(6)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let ratio = resumeRatio, !isCurrent {
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(.black.opacity(0.45))
+                                    Capsule().fill(Color.accentColor)
+                                        .frame(width: max(6, geo.size.width * ratio))
+                                }
+                            }
+                            .frame(height: 3)
+                            .padding(.horizontal, 6)
+                            .padding(.bottom, 4)
+                        }
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                isHighlighted ? Color.accentColor.opacity(0.85) : (isCurrent ? Color.accentColor.opacity(0.65) : Color.primary.opacity(hovered ? 0.22 : 0.10)),
+                                lineWidth: (isHighlighted || isCurrent) ? 1.5 : 0.5
+                            )
+                    }
+                    .shadow(color: .black.opacity(hovered ? 0.22 : 0.08), radius: hovered ? 8 : 3, y: hovered ? 3 : 1)
+                    .scaleEffect(hovered && !reduceMotion ? 1.015 : 1.0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(displayTitle)
@@ -1625,11 +1628,14 @@ struct BrowserPosterCard: View, @MainActor Equatable {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 2)
             }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .zIndex(hovered ? 1 : 0)
         .help(entry.name)
         .onHover { hovered = $0 }
         .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
