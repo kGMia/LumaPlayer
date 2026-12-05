@@ -1391,4 +1391,367 @@ struct BrowserEntryRow: View, @MainActor Equatable {
     }
 }
 
-/// Sidebar file browser supporting both Local Folders and WebDAV servers, with Compact List, Thumbnail view modes, and recursive NFO Tag Capsule filtering.
+/// Poster wall grid card for LocalMediaBrowser when viewMode == "grid".
+struct BrowserPosterCard: View, @MainActor Equatable {
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.browserScrolling) private var scrolling
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let model: PlayerModel
+    let entry: BrowserEntry
+    let active: Bool
+    let isCurrent: Bool
+    var isQueued: Bool = false
+    var isHighlighted: Bool = false
+    var savedPosition: Double? = nil
+    var duration: Double = 0
+    var isPinnedFolder: Bool = false
+    let webDAVCredentials: NetworkServerCredentials?
+    let remoteDeferred: Bool
+    let remoteRevision: UInt64
+    let onOpen: () -> Void
+    var onPlayFromBeginning: (() -> Void)? = nil
+    let onPreview: () -> Void
+    let onEnqueue: (Bool) -> Void
+    var onPlayFolder: (() -> Void)? = nil
+    var onEnqueueFolder: ((Bool) -> Void)? = nil
+    var onTogglePinFolder: (() -> Void)? = nil
+    var onRemoveFromQueue: (() -> Void)? = nil
+    var onRename: (() -> Void)? = nil
+    var onTrash: (() -> Void)? = nil
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.entry == rhs.entry && lhs.active == rhs.active &&
+        lhs.isCurrent == rhs.isCurrent && lhs.isQueued == rhs.isQueued &&
+        lhs.isHighlighted == rhs.isHighlighted && lhs.savedPosition == rhs.savedPosition &&
+        lhs.duration == rhs.duration && lhs.isPinnedFolder == rhs.isPinnedFolder &&
+        lhs.webDAVCredentials == rhs.webDAVCredentials && lhs.remoteDeferred == rhs.remoteDeferred &&
+        lhs.remoteRevision == rhs.remoteRevision
+    }
+
+    @State private var metadata = QueueMetadata()
+    @State private var coverImage: NSImage? = nil
+    @State private var nfo: MediaNFOMetadata? = nil
+    @State private var folderCount: String? = nil
+    @State private var visible = false
+    @State private var hovered = false
+    @State private var loadedKey = ""
+
+    private var metadataIdentity: String {
+        "\(entry.id)|\(entry.modified?.timeIntervalSince1970 ?? 0)|\(entry.size ?? -1)|\(entry.nfoURL?.absoluteString ?? "")"
+    }
+
+    private var effectiveNFO: MediaNFOMetadata? {
+        if let nfo { return nfo }
+        let cached = MediaNFOCache.shared.lookup(entry.id)
+        return cached.found ? cached.value : nil
+    }
+
+    private var displayTitle: String {
+        if let info = effectiveNFO, !info.title.isEmpty { return info.title }
+        return entry.url.deletingPathExtension().lastPathComponent
+    }
+
+    private var badgeTag: String? {
+        guard !entry.folder else { return nil }
+        let hay = entry.name.lowercased()
+        if hay.contains("dovi") || hay.contains("dolby") || hay.contains(".dv.") { return "DV" }
+        if hay.contains("hdr") || hay.contains("hlg") || hay.contains("pq10") { return "HDR" }
+        if hay.contains("2160p") || hay.contains("4k") || hay.contains("uhd") { return "4K" }
+        return nil
+    }
+
+    private var effectiveDuration: Double? {
+        let value = (isCurrent && duration > 0) ? duration : metadata.duration
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return value
+    }
+
+    private var durationText: String? {
+        guard let value = effectiveDuration else { return nil }
+        let s = Int(min(value, Double(Int32.max)))
+        return s >= 3600
+            ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+            : String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    private var resumeRatio: CGFloat? {
+        guard let savedPosition, savedPosition > 5, let total = effectiveDuration, total > 10 else { return nil }
+        let ratio = savedPosition / total
+        guard ratio > 0.01 && ratio < 0.98 else { return nil }
+        return CGFloat(ratio)
+    }
+
+    private var subtitleLine: String {
+        if entry.folder {
+            return folderCount ?? String(localized: "Folder")
+        }
+        var parts: [String] = []
+        if let year = effectiveNFO?.year, !year.isEmpty { parts.append(year) }
+        if let bytes = metadata.size ?? entry.size { parts.append(SharedByteCountFormatter.format(bytes)) }
+        if parts.isEmpty { parts.append(entry.url.pathExtension.uppercased()) }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button(action: onOpen) {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [.primary.opacity(0.09), .primary.opacity(0.045)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+
+                    if entry.folder {
+                        VStack(spacing: 6) {
+                            Image(systemName: isPinnedFolder ? "folder.fill.badge.plus" : "folder.fill")
+                                .font(.system(size: 32, weight: .medium))
+                                .foregroundStyle(.tint)
+                            if let folderCount {
+                                Text(folderCount)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(8)
+                    } else if let coverImage {
+                        Image(nsImage: coverImage)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        let isAudio = FolderMedia.audioExtensions.contains(entry.url.pathExtension.lowercased())
+                        Image(systemName: isAudio ? "music.note" : "film")
+                            .font(.system(size: 26, weight: .regular))
+                            .foregroundStyle(.secondary.opacity(0.65))
+                    }
+
+                    // Hover play scrim for media items
+                    if !entry.folder && hovered {
+                        Color.black.opacity(0.22)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
+                }
+                .aspectRatio(entry.folder ? 4.0 / 3.0 : 2.0 / 3.0, contentMode: .fill)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(alignment: .topLeading) {
+                    if isCurrent {
+                        Label("Playing", systemImage: "play.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor, in: Capsule())
+                            .padding(6)
+                    } else if let tag = badgeTag {
+                        Text(tag)
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if let rating = effectiveNFO?.rating {
+                        HStack(spacing: 2) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 8))
+                                .foregroundStyle(.yellow)
+                            Text(String(format: "%.1f", rating))
+                                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2.5)
+                        .background(.black.opacity(0.64), in: Capsule())
+                        .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottomLeading) {
+                    if !entry.folder, let durationText {
+                        Text(durationText)
+                            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .padding(6)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if let ratio = resumeRatio, !isCurrent {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(.black.opacity(0.45))
+                                Capsule().fill(Color.accentColor)
+                                    .frame(width: max(6, geo.size.width * ratio))
+                            }
+                        }
+                        .frame(height: 3)
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 4)
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isHighlighted ? Color.accentColor.opacity(0.85) : (isCurrent ? Color.accentColor.opacity(0.65) : Color.primary.opacity(hovered ? 0.22 : 0.10)),
+                            lineWidth: (isHighlighted || isCurrent) ? 1.5 : 0.5
+                        )
+                }
+                .shadow(color: .black.opacity(hovered ? 0.22 : 0.08), radius: hovered ? 8 : 3, y: hovered ? 3 : 1)
+                .scaleEffect(hovered && !reduceMotion ? 1.015 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(displayTitle)
+                        .font(.caption.weight(isCurrent ? .semibold : .medium))
+                        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text(subtitleLine)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 2)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(entry.name)
+        .onHover { hovered = $0 }
+        .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+        .onDisappear { visible = false }
+        .task(id: "\(metadataIdentity)|\(active && visible && !scrolling)|\(remoteDeferred)|\(remoteRevision)") {
+            await loadPosterCard()
+        }
+        .contextMenu {
+            if let onRename { Button("Rename…", action: onRename) }
+            if let onTrash { Button("Move to Trash", role: .destructive, action: onTrash) }
+            if entry.folder {
+                Button(action: onOpen) { Label("Open Folder", systemImage: "folder") }
+                if let onPlayFolder { Button(action: onPlayFolder) { Label("Play Folder", systemImage: "play.fill") } }
+                if let onEnqueueFolder {
+                    Divider()
+                    Button { onEnqueueFolder(true) } label: { Label("Play Next", systemImage: "text.insert") }
+                    Button { onEnqueueFolder(false) } label: { Label("Add Folder to Queue", systemImage: "plus") }
+                }
+                if let onTogglePinFolder {
+                    Divider()
+                    Button(action: onTogglePinFolder) { Label(isPinnedFolder ? "Unpin Folder" : "Pin Folder", systemImage: isPinnedFolder ? "pin.slash" : "pin") }
+                }
+                if entry.webDAVItem == nil && entry.url.isFileURL {
+                    Divider()
+                    Button { model.showInFinder(path: entry.url.path) } label: { Label("Show in Finder", systemImage: "folder.badge.gearshape") }
+                }
+            } else {
+                Button(action: onOpen) { Label(savedPosition != nil ? "Resume Playback" : "Play", systemImage: "play.fill") }
+                if savedPosition != nil, let onPlayFromBeginning {
+                    Button(action: onPlayFromBeginning) { Label("Play from Beginning", systemImage: "backward.end.fill") }
+                }
+                Divider()
+                Button { onEnqueue(true) } label: { Label("Play Next", systemImage: "text.insert") }
+                Button { onEnqueue(false) } label: { Label("Add to Play Queue", systemImage: "plus") }
+                if isQueued && !isCurrent, let onRemoveFromQueue {
+                    Button(action: onRemoveFromQueue) { Label("Remove from Queue", systemImage: "minus.circle") }
+                }
+                if entry.webDAVItem == nil && entry.url.isFileURL {
+                    Divider()
+                    Button("Quick Look", systemImage: "eye", action: onPreview)
+                    ShareLink(item: entry.url, preview: SharePreview(entry.name)) {
+                        Label("Share File…", systemImage: "square.and.arrow.up")
+                    }
+                    Button { model.showInFinder(path: entry.url.path) } label: { Label("Show in Finder", systemImage: "folder") }
+                }
+            }
+        }
+    }
+
+    private func loadPosterCard() async {
+        guard active, visible, !scrolling else { return }
+        if entry.folder {
+            if entry.url.isFileURL, folderCount == nil {
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+                folderCount = await BrowserFolderSummary.shared.count(entry.url)
+            }
+            return
+        }
+        let targetKey = metadataIdentity
+        if loadedKey != targetKey {
+            loadedKey = targetKey
+            let cachedNFO = MediaNFOCache.shared.lookup(entry.id)
+            nfo = cachedNFO.found ? cachedNFO.value : nil
+            if let cached = ThumbnailImageCache.shared.lookup(entry.id) {
+                metadata = QueueMetadata(duration: cached.duration, size: cached.size ?? entry.size)
+                coverImage = cached.image
+            } else {
+                metadata = QueueMetadata(size: entry.size)
+                coverImage = nil
+            }
+        }
+        if nfo == nil {
+            let loadedNFO = await MediaNFOCache.shared.metadata(
+                for: entry.id,
+                localMediaURL: entry.url.isFileURL ? entry.url : nil,
+                nfoURL: entry.nfoURL,
+                isFolder: false,
+                credentials: webDAVCredentials
+            )
+            if !Task.isCancelled { nfo = loadedNFO }
+        }
+        if coverImage != nil && metadata.duration != nil { return }
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        guard !Task.isCancelled else { return }
+        let result: QueueMetadata
+        if let davItem = entry.webDAVItem, let creds = webDAVCredentials {
+            let remoteEntry = RemoteQueueEntry(key: "browser-dav://" + davItem.id, item: davItem, origin: .webDAV(creds))
+            result = await model.remoteMetadata.read(
+                remoteEntry,
+                cover: true,
+                allowLoad: !remoteDeferred,
+                priorityRevision: remoteRevision
+            )
+        } else if entry.url.isFileURL {
+            result = await QueueMetadataCache.shared.read(entry.url.path, cover: true, priority: .visible)
+        } else {
+            return
+        }
+        guard !Task.isCancelled else { return }
+        var decoded = coverImage
+        if decoded == nil, let data = result.cover {
+            decoded = await ThumbnailDecoder.shared.decode(
+                data,
+                maxPixels: 640,
+                pixelSize: CGSize(width: 200 * displayScale, height: 300 * displayScale),
+                priority: .visible
+            )
+        }
+        guard !Task.isCancelled else { return }
+        metadata = QueueMetadata(
+            duration: result.duration ?? metadata.duration,
+            size: result.size ?? metadata.size ?? entry.size,
+            cover: result.cover ?? metadata.cover,
+            subtitleCount: result.subtitleCount ?? metadata.subtitleCount
+        )
+        ThumbnailImageCache.shared.store(key: entry.id, image: decoded, duration: metadata.duration, size: metadata.size)
+        if coverImage !== decoded {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                coverImage = decoded
+            }
+        }
+    }
+}
+
+/// Sidebar file browser supporting both Local Folders and WebDAV servers, with Compact List, Thumbnail, and Poster Wall Grid view modes, plus recursive NFO Tag Capsule filtering.

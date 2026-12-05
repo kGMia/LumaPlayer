@@ -633,6 +633,35 @@ enum MediaServerAPI {
         return results
     }
 
+    /// Reports playback position back to a Jellyfin or Emby server (best-effort, non-blocking).
+    static func reportJellyfinProgress(
+        baseURL: URL,
+        token: String,
+        itemID: String,
+        positionSeconds: Double,
+        isPaused: Bool,
+        isStopped: Bool
+    ) async {
+        guard positionSeconds.isFinite, positionSeconds >= 0, !itemID.isEmpty, !token.isEmpty else { return }
+        let endpoint = isStopped ? "Sessions/Playing/Stopped" : "Sessions/Playing/Progress"
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: baseURL.appendingPathComponent(endpoint))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+        req.setValue(mediaBrowserHeader(token: token), forHTTPHeaderField: "X-Emby-Authorization")
+        let ticks = Int64((positionSeconds * 10_000_000.0).rounded())
+        let payload: [String: Any] = [
+            "ItemId": itemID,
+            "PositionTicks": ticks,
+            "IsPaused": isPaused,
+            "PlayMethod": "DirectStream"
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        _ = try? await session.data(for: req)
+    }
+
     private static func formatDuration(_ seconds: Double) -> String {
         let s = max(0, Int(seconds.rounded()))
         let h = s / 3600
@@ -858,6 +887,9 @@ struct MediaServerBrowserSheet: View {
         do {
             let request = try NetworkMediaRequest(url: url, titleOverride: item.title)
             openWindow(id: "player")
+            if !append, (kind == .jellyfin || kind == .emby), let baseURL = try? MediaServerAPI.normalizeBaseURL(baseURLText) {
+                model.activeMediaServerPlayback = (streamURL: url.absoluteString, baseURL: baseURL, token: apiToken, itemID: item.id)
+            }
             model.openNetwork(request, append: append)
             if append { statusMessage = "Added to queue: \(item.title)" } else { dismiss() }
         } catch { statusMessage = error.localizedDescription }

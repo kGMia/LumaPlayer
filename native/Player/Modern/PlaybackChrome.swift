@@ -1027,6 +1027,13 @@ struct EnhancementControls: View {
         SystemPlaybackNotice(model: model)
         Group {
             Toggle("Enhancement", isOn: $model.master)
+            Toggle("Smart Auto-Profile", isOn: $model.autoEnhancementProfile)
+            if model.autoEnhancementProfile {
+                Text(model.autoProfileSummary.isEmpty
+                     ? String(localized: "Automatically selects optimal Super Resolution and Frame Interpolation presets based on source resolution, frame rate, and HDR format.")
+                     : String(localized: "Active Auto-Profile: \(model.autoProfileSummary)"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("Super Resolution", selection: $model.sr) {
                 Text("Off").tag("off")
                 Text("FSRCNNX Metal · Fast").tag("fsrcnnx_metal8")

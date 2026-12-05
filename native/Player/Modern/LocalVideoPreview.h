@@ -13,5 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable IIVELocalPreviewFrame *)readPath:(NSString *)path seconds:(double)seconds;
 - (void)close;
 - (void)cancel;
+/// Fast header-only libavformat video dimension probe (supports MKV, WebM, MP4, TS, etc.).
++ (BOOL)probeVideoDimensionsForPath:(NSString *)path width:(int32_t *)outWidth height:(int32_t *)outHeight;
 @end
 NS_ASSUME_NONNULL_END

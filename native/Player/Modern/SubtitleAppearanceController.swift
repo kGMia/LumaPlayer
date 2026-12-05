@@ -97,6 +97,7 @@ extension PlayerModel {
     func updateLiveCaptions(download: Bool = false) {
         guard !systemHDRActive else { liveCaptions.stop(); return }
         liveCaptions.update(session: session, path: path, audio: audioID, language: captionLanguage,
+            translationTarget: captionTranslationTarget,
             enabled: liveCaptionPlacement != "off", position: position - (number("audio-delay") ?? 0), paused: paused,
             seeking: snapshot["seeking"] as? Bool == true, download: download)
     }

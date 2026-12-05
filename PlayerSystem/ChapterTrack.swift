@@ -4,6 +4,9 @@ import AVFoundation
 import Vision
 import NaturalLanguage
 import ImageIO
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 
 /// A detected intro or outro range on a media timeline.
 struct MediaSkipSegment: Identifiable, Equatable, Codable, Sendable {
@@ -33,7 +36,58 @@ struct MediaSkipSegment: Identifiable, Equatable, Codable, Sendable {
 /// Analysis backend for chapter segmentation, theme summarization & content tag recommendation.
 enum ChapterAnalysisEngineMode: String, CaseIterable, Codable, Sendable {
     case native = "native"
+    case appleFoundationModels = "foundation_models"
     case vlmExperimental = "vlm_experimental"
+}
+
+/// Zero-config on-device Apple Intelligence client powered by macOS 26 FoundationModels.
+/// Synthesizes Apple Vision visual cues, subtitles, and NFO metadata into natural chapter summaries & tags.
+enum AppleFoundationModelClient {
+    static var isAvailable: Bool {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            return SystemLanguageModel.default.isAvailable
+        }
+        #endif
+        return false
+    }
+
+    static var availabilityDescription: String {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            switch SystemLanguageModel.default.availability {
+            case .available:
+                return String(localized: "Apple Intelligence on-device model is ready (zero configuration).")
+            case .unavailable(.deviceNotEligible):
+                return String(localized: "This Mac does not support Apple Intelligence; will fall back to Apple Vision.")
+            case .unavailable(.appleIntelligenceNotEnabled):
+                return String(localized: "Enable Apple Intelligence in System Settings to use Foundation Models; otherwise falls back to Apple Vision.")
+            case .unavailable(.modelNotReady):
+                return String(localized: "Apple Intelligence model is downloading or preparing; will fall back to Apple Vision until ready.")
+            default:
+                return String(localized: "Apple Intelligence is currently unavailable; will fall back to Apple Vision.")
+            }
+        }
+        #endif
+        return String(localized: "Requires macOS 26 with Apple Intelligence enabled; falls back to Apple Vision.")
+    }
+
+    static func respond(instructions: String, prompt: String) async -> String? {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            guard SystemLanguageModel.default.isAvailable else { return nil }
+            do {
+                let session = LanguageModelSession(instructions: instructions)
+                let response = try await session.respond(to: prompt)
+                let cleaned = LocalVLMClient.sanitizeModelOutput(response.content)
+                return cleaned.isEmpty ? nil : cleaned
+            } catch {
+                return nil
+            }
+        }
+        #endif
+        return nil
+    }
 }
 
 /// Output language for chapter titles, summaries, and recommended tags.
@@ -1975,6 +2029,7 @@ actor ChapterAnalysisEngine {
         }
 
         var activeVLMModel: String? = nil
+        var useAppleFM = false
         var note = ""
         if engine == .vlmExperimental {
             onProgress?(0.03, String(localized: "Connecting to local VLM server…"))
@@ -1983,6 +2038,12 @@ actor ChapterAnalysisEngine {
                 activeVLMModel = LocalVLMClient.resolveModelID(preferred: vlmModelName, available: probe.models)
             } else {
                 note = String(localized: "Local VLM server unreachable; summarized using Apple Vision.")
+            }
+        } else if engine == .appleFoundationModels {
+            if AppleFoundationModelClient.isAvailable {
+                useAppleFM = true
+            } else {
+                note = String(localized: "Apple Intelligence unavailable; summarized using Apple Vision.")
             }
         }
 
@@ -2023,6 +2084,7 @@ actor ChapterAnalysisEngine {
 
         var analyzed: [AnalyzedChapter] = []
         var usedVLMCount = 0
+        var usedFMCount = 0
         var usedSubtitlesCount = 0
         let total = max(1, segments.count)
         let isCJK = resolvedLang.isChinese || resolvedLang == .japanese
@@ -2159,7 +2221,46 @@ actor ChapterAnalysisEngine {
             }
 
             if summary.isEmpty {
-                summary = Self.summarizeSegmentNative(frames: frames, accuracy: accuracy, language: resolvedLang)
+                let nativeCue = Self.summarizeSegmentNative(frames: frames, accuracy: accuracy, language: resolvedLang)
+                if useAppleFM {
+                    var fmInputs: [String] = []
+                    if !nativeCue.isEmpty { fmInputs.append(isCJK ? "画面识别线索：\(nativeCue)" : "Visual cues: \(nativeCue)") }
+                    if let ocrHint = seg.titleHint, !ocrHint.isEmpty {
+                        fmInputs.append(isCJK ? "标题卡文字：\(ocrHint)" : "Title card text: \(ocrHint)")
+                    }
+                    if let subCtx = subtitleContext, subCtx.hasContent {
+                        let rawSegSub = subCtx.extractRange(start: seg.start, end: seg.end, maxRawChars: 1000)
+                        if !rawSegSub.isEmpty {
+                            usedSubtitlesCount += 1
+                            let clipped = AnalysisSubtitleContext.extractiveDigest(from: rawSegSub, maxChars: chapterSubDirectLimit)
+                            fmInputs.append(isCJK ? "章节字幕对白：\(clipped)" : "Chapter dialogue: \(clipped)")
+                        }
+                    }
+                    if let nfoBlock = nfoContext?.promptBlock(for: resolvedLang), !nfoBlock.isEmpty {
+                        fmInputs.append(nfoBlock)
+                    }
+                    if !fmInputs.isEmpty {
+                        let fmInstructions = isCJK
+                            ? "你是视频章节编目助手。请根据画面线索、字幕和元数据，严格输出一行合法 JSON：{\"title\":\"简短章节名(4-12字)\",\"summary\":\"一句话概括本章节内容(12-32字)\"}。不要输出额外文字。"
+                            : "You are a video chapter cataloger. From visual cues, dialogue, and metadata, output one valid JSON line only: {\"title\":\"short title (2-6 words)\",\"summary\":\"one concise sentence (10-20 words)\"}."
+                        let fmPrompt = (isCJK ? "第 \(idx + 1)/\(total) 章线索：\n" : "Chapter \(idx + 1) of \(total) cues:\n") + fmInputs.joined(separator: "\n")
+                        if let reply = await AppleFoundationModelClient.respond(instructions: fmInstructions, prompt: fmPrompt) {
+                            if let obj = LocalVLMClient.parseJSONObject(from: reply) {
+                                let rawS = (obj["summary"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                let rawT = (obj["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !rawS.isEmpty { summary = LocalVLMClient.clampText(rawS, maxChars: maxSummaryChars); usedFMCount += 1 }
+                                if !rawT.isEmpty { vlmTitle = LocalVLMClient.clampText(rawT, maxChars: maxTitleChars) }
+                            } else if let plain = LocalVLMClient.extractPlainChapter(from: reply, maxTitle: maxTitleChars, maxSummary: maxSummaryChars) {
+                                summary = plain.summary
+                                vlmTitle = plain.title
+                                usedFMCount += 1
+                            }
+                        }
+                    }
+                }
+                if summary.isEmpty {
+                    summary = nativeCue
+                }
             }
 
             let resolvedTitle: String
@@ -2191,7 +2292,7 @@ actor ChapterAnalysisEngine {
             return ChapterAnalysisResult(chapters: [], engineRequested: engine, engineUsed: .native, accuracy: accuracy, outputLanguage: resolvedLang, usedNFOContext: hasNFO, usedSubtitleContext: usedSubtitlesCount > 0, note: "", updatedAt: Date().timeIntervalSince1970)
         }
 
-        let engineUsed: ChapterAnalysisEngineMode = usedVLMCount > 0 ? .vlmExperimental : .native
+        let engineUsed: ChapterAnalysisEngineMode = usedVLMCount > 0 ? .vlmExperimental : (usedFMCount > 0 ? .appleFoundationModels : .native)
         let usedSubtitlesInRun = usedSubtitlesCount > 0
         if engine == .vlmExperimental {
             if usedVLMCount > 0 {
@@ -2205,6 +2306,19 @@ actor ChapterAnalysisEngine {
                     : String(localized: "Summarized with Local VLM (\(activeVLMModel ?? LocalVLMClient.defaultModelName)) · \(ctxTag)")
             } else if activeVLMModel != nil {
                 note = String(localized: "Local VLM returned no valid chapter response; summarized using Apple Vision.")
+            }
+        } else if engine == .appleFoundationModels {
+            if usedFMCount > 0 {
+                let ctxTag = AnalysisSubtitleContext.contextNoteSuffix(
+                    hasNFO: nfoContext?.hasLocalNFO == true,
+                    hasOnline: nfoContext?.hasOnlineMetadata == true,
+                    hasSubtitles: usedSubtitlesInRun
+                )
+                note = ctxTag.isEmpty
+                    ? String(localized: "Summarized with Apple Intelligence (Foundation Models)")
+                    : String(localized: "Summarized with Apple Intelligence (Foundation Models) · \(ctxTag)")
+            } else if useAppleFM {
+                note = String(localized: "Apple Intelligence returned no valid chapter response; summarized using Apple Vision.")
             }
         } else if hasNFO {
             note = String(localized: "Summarized with Apple Vision · NFO Context")
@@ -3498,15 +3612,64 @@ actor ContentTagRecommender {
             }
         }
 
+        var usedAppleFM = false
+        if engine == .appleFoundationModels && !usedVLM && !Task.isCancelled {
+            if AppleFoundationModelClient.isAvailable {
+                onProgress?(0.86, String(localized: "Refining tags with Apple Intelligence…"))
+                var cues: [String] = []
+                let visualList = finalTags.map(\.name).joined(separator: isChinese ? "、" : ", ")
+                if !visualList.isEmpty { cues.append(isChinese ? "视觉识别线索：\(visualList)" : "Visual scene cues: \(visualList)") }
+                if let subCtx = subtitleContext, subCtx.hasContent {
+                    let rawSub = subCtx.extractWholeVideo(maxRawChars: 1800)
+                    if !rawSub.isEmpty {
+                        usedSubtitlesInPrompt = true
+                        let digest = AnalysisSubtitleContext.extractiveDigest(from: rawSub, maxChars: isChinese ? 420 : 640)
+                        cues.append(isChinese ? "参考字幕：\(digest)" : "Subtitle excerpts: \(digest)")
+                    }
+                }
+                let (sys, usr) = Self.tagPrompts(for: resolvedLang, titleHint: titleHint, nfoContext: nfoContext, subtitleSummary: cues.joined(separator: "\n"), accuracy: accuracy)
+                if let reply = await AppleFoundationModelClient.respond(instructions: sys, prompt: usr) {
+                    var fmTags: [RecommendedTag] = []
+                    var fmOverview = ""
+                    if let obj = LocalVLMClient.parseJSONObject(from: reply) {
+                        let rawOverview = (obj["overview"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        fmOverview = LocalVLMClient.clampText(rawOverview, maxChars: maxOverviewChars)
+                        fmTags = LocalVLMClient.parseCategorizedTags(from: obj, maxTagLen: maxTagLen, maxCount: maxTagCount)
+                    } else {
+                        fmTags = LocalVLMClient.extractPlainTags(from: reply, maxTagLen: maxTagLen, maxCount: maxTagCount)
+                    }
+                    if !fmTags.isEmpty {
+                        finalTags = fmTags
+                        if !fmOverview.isEmpty { finalOverview = fmOverview }
+                        usedAppleFM = true
+                        let ctxTag = AnalysisSubtitleContext.contextNoteSuffix(
+                            hasNFO: nfoContext?.hasLocalNFO == true,
+                            hasOnline: nfoContext?.hasOnlineMetadata == true,
+                            hasSubtitles: usedSubtitlesInPrompt
+                        )
+                        note = ctxTag.isEmpty
+                            ? String(localized: "Recommended by Apple Intelligence (Foundation Models)")
+                            : String(localized: "Recommended by Apple Intelligence (Foundation Models) · \(ctxTag)")
+                    }
+                }
+                if !usedAppleFM {
+                    note = String(localized: "Apple Intelligence returned no valid tags; recommended using Apple Vision.")
+                }
+            } else {
+                note = String(localized: "Apple Intelligence unavailable; recommended using Apple Vision.")
+            }
+        }
+
         guard !Task.isCancelled else {
             return TagRecommendationResult(tags: [], overview: "", engineRequested: engine, engineUsed: .native, accuracy: accuracy, outputLanguage: resolvedLang, usedNFOContext: hasNFO, usedSubtitleContext: usedSubtitlesInPrompt, note: "", updatedAt: Date().timeIntervalSince1970)
         }
 
+        let resolvedEngine: ChapterAnalysisEngineMode = usedVLM ? .vlmExperimental : (usedAppleFM ? .appleFoundationModels : .native)
         let result = TagRecommendationResult(
             tags: finalTags,
             overview: finalOverview,
             engineRequested: engine,
-            engineUsed: usedVLM ? .vlmExperimental : .native,
+            engineUsed: resolvedEngine,
             accuracy: accuracy,
             outputLanguage: resolvedLang,
             usedNFOContext: hasNFO,

@@ -308,7 +308,18 @@ struct PlayerSettings: View {
                         }
                         Picker("Analysis Engine", selection: $model.chapterAnalysisEngine) {
                             Text("Native · Apple Vision & Language").tag("native")
+                            Text("Apple Intelligence · Foundation Models").tag("foundation_models")
                             Text("Local VLM · OpenAI-Compatible").tag("vlm_experimental")
+                        }
+                        if model.chapterAnalysisEngine == "foundation_models" {
+                            HStack(spacing: 6) {
+                                Image(systemName: AppleFoundationModelClient.isAvailable ? "apple.intelligence" : "info.circle")
+                                    .foregroundStyle(AppleFoundationModelClient.isAvailable ? .purple : .secondary)
+                                    .font(.caption)
+                                Text(AppleFoundationModelClient.availabilityDescription)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         Text("Controls chapter segmentation, chapter theme summarization, and manual content tag recommendation. Higher accuracy samples more keyframes and higher resolution; results are cached locally.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -480,9 +491,24 @@ struct PlayerSettings: View {
                         Text("German").tag("de-DE")
                         Text("Spanish").tag("es-ES")
                     }
+                    Picker("Live Translation (Bilingual)", selection: $model.captionTranslationTarget) {
+                        Text("Off (Original Only)").tag("off")
+                        Text("简体中文").tag("zh-Hans")
+                        Text("繁體中文").tag("zh-Hant")
+                        Text("English").tag("en")
+                        Text("日本語").tag("ja")
+                        Text("한국어").tag("ko")
+                        Text("Français").tag("fr")
+                        Text("Deutsch").tag("de")
+                        Text("Español").tag("es")
+                    }
                     if model.liveCaptionPlacement != "off" {
                         Label(model.liveCaptions.status, systemImage: "waveform")
                             .font(.caption).foregroundStyle(.secondary)
+                        if !model.liveCaptions.translationStatus.isEmpty {
+                            Label(model.liveCaptions.translationStatus, systemImage: "translate")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         if model.liveCaptions.needsDownload {
                             Button("Download Apple Speech Model", systemImage: "arrow.down.circle") { model.updateLiveCaptions(download: true) }
                         } else {

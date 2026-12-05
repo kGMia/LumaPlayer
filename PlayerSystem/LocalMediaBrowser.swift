@@ -10,6 +10,7 @@ struct LocalMediaBrowser: View {
     var active: Bool
     private let servers = NetworkServerStore.shared
     @AppStorage("fileBrowserDetailed") private var detailedView = true
+    @AppStorage("browserViewMode") private var viewMode = "list"
     @State private var selectedServerID: UUID? = nil // nil == Local Files
     @State private var directory: URL? = nil
     @State private var davFolder: URL? = nil
@@ -873,6 +874,16 @@ struct LocalMediaBrowser: View {
                 Spacer(minLength: 0)
 
                 Button {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                        viewMode = (viewMode == "grid") ? "list" : "grid"
+                    }
+                } label: {
+                    Image(systemName: viewMode == "grid" ? "list.bullet" : "square.grid.2x2")
+                }
+                .buttonStyle(.borderless)
+                .help(viewMode == "grid" ? String(localized: "Switch to List View") : String(localized: "Switch to Poster Wall"))
+
+                Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                         showSearch.toggle()
                         if showSearch { searchFocused = true }
@@ -900,9 +911,15 @@ struct LocalMediaBrowser: View {
                         sortChoice("Date Modified · Newest First", value: "modified-new")
                         sortChoice("Date Modified · Oldest First", value: "modified-old")
                     }
-                    Picker("Display", selection: $detailedView) {
-                        Label("Title & Icon", systemImage: "list.bullet").tag(false)
-                        Label("Thumbnail, Title, Duration & Size", systemImage: "photo.on.rectangle").tag(true)
+                    Picker("Layout", selection: $viewMode) {
+                        Label("List View", systemImage: "list.bullet").tag("list")
+                        Label("Poster Wall", systemImage: "square.grid.2x2").tag("grid")
+                    }
+                    if viewMode == "list" {
+                        Picker("Display", selection: $detailedView) {
+                            Label("Title & Icon", systemImage: "list.bullet").tag(false)
+                            Label("Thumbnail, Title, Duration & Size", systemImage: "photo.on.rectangle").tag(true)
+                        }
                     }
                     Divider()
                     Toggle("Show Subfolder Media", isOn: $expandSubfolders)
@@ -1314,24 +1331,39 @@ struct LocalMediaBrowser: View {
                                     .id(section.id)
                                 }
                                 if !isCollapsed {
-                                    ForEach(section.stacks) { stack in
-                                        if stack.entries.count > 1 {
-                                            BrowserStackRow(stack: stack,
-                                                expanded: Binding(get: { expandedStacks.contains(stack.id) }, set: { value in
-                                                    if value { expandedStacks.insert(stack.id) } else { expandedStacks.remove(stack.id) }
-                                                }), detailed: detailedView, active: active, model: model,
-                                                credentials: davCredentials, remoteDeferred: model.remoteMetadataDeferred,
-                                                remoteRevision: model.metadataPriorityRevision) {
-                                                    ForEach(stack.entries) { entry in
-                                                        browserRow(entry, inNamedSection: section.folderName != nil, inStackedSeries: true, stackGroupID: stack.id)
-                                                            .id(entry.id)
+                                    if viewMode == "grid" {
+                                        let gridEntries = section.stacks.flatMap(\.entries)
+                                        LazyVGrid(
+                                            columns: [GridItem(.adaptive(minimum: 124, maximum: 176), spacing: 10, alignment: .top)],
+                                            spacing: 12
+                                        ) {
+                                            ForEach(gridEntries) { entry in
+                                                browserPosterCard(entry)
+                                                    .id(entry.id)
+                                            }
+                                        }
+                                        .padding(.top, 4)
+                                        .padding(.bottom, 6)
+                                    } else {
+                                        ForEach(section.stacks) { stack in
+                                            if stack.entries.count > 1 {
+                                                BrowserStackRow(stack: stack,
+                                                    expanded: Binding(get: { expandedStacks.contains(stack.id) }, set: { value in
+                                                        if value { expandedStacks.insert(stack.id) } else { expandedStacks.remove(stack.id) }
+                                                    }), detailed: detailedView, active: active, model: model,
+                                                    credentials: davCredentials, remoteDeferred: model.remoteMetadataDeferred,
+                                                    remoteRevision: model.metadataPriorityRevision) {
+                                                        ForEach(stack.entries) { entry in
+                                                            browserRow(entry, inNamedSection: section.folderName != nil, inStackedSeries: true, stackGroupID: stack.id)
+                                                                .id(entry.id)
+                                                        }
                                                     }
-                                                }
-                                                .id(stack.id)
-                                                .disabled(fileBusy || loading)
-                                        } else if let entry = stack.entries.first {
-                                            browserRow(entry, inNamedSection: section.folderName != nil, inStackedSeries: false, stackGroupID: nil)
-                                                .id(entry.id)
+                                                    .id(stack.id)
+                                                    .disabled(fileBusy || loading)
+                                            } else if let entry = stack.entries.first {
+                                                browserRow(entry, inNamedSection: section.folderName != nil, inStackedSeries: false, stackGroupID: nil)
+                                                    .id(entry.id)
+                                            }
                                         }
                                     }
                                 }
@@ -1681,6 +1713,46 @@ struct LocalMediaBrowser: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
         }
+    }
+
+    @ViewBuilder
+    private func browserPosterCard(_ entry: BrowserEntry) -> some View {
+        let isCurrent = isEntryCurrentlyPlaying(entry)
+        let queueID = queuedItemID(for: entry)
+        let isQueued = queueID != nil
+        let isHighlighted = highlightedEntryID == entry.id
+        let savedPos = (!entry.folder && entry.url.isFileURL) ? model.playbackMemory.savedPosition(for: entry.url.path) : nil
+        let pinned = entry.folder && isFolderPinned(entry.url)
+        BrowserPosterCard(
+            model: model,
+            entry: entry,
+            active: active,
+            isCurrent: isCurrent,
+            isQueued: isQueued,
+            isHighlighted: isHighlighted,
+            savedPosition: savedPos,
+            duration: isCurrent ? model.duration : 0,
+            isPinnedFolder: pinned,
+            webDAVCredentials: davCredentials,
+            remoteDeferred: entry.webDAVItem != nil && model.remoteMetadataDeferred,
+            remoteRevision: entry.webDAVItem != nil ? model.metadataPriorityRevision : 0,
+            onOpen: { openEntry(entry) },
+            onPlayFromBeginning: (!entry.folder && entry.url.isFileURL) ? {
+                model.open(entry.url, resume: false)
+            } : nil,
+            onPreview: { quickLookURL = entry.url },
+            onEnqueue: { playNext in enqueueEntry(entry, playNext: playNext) },
+            onPlayFolder: entry.folder && entry.url.isFileURL ? { playFolderEntry(entry) } : nil,
+            onEnqueueFolder: entry.folder && entry.url.isFileURL ? { playNext in enqueueFolderEntry(entry, playNext: playNext) } : nil,
+            onTogglePinFolder: entry.folder && entry.url.isFileURL ? { togglePinFolder(entry.url) } : nil,
+            onRemoveFromQueue: (!isCurrent && queueID != nil) ? {
+                if let id = queueID { model.removeQueueItem(id) }
+            } : nil,
+            onRename: entry.url.isFileURL ? { editingFile = entry.url; newFilename = entry.name } : nil,
+            onTrash: entry.url.isFileURL ? { trashFile = entry.url } : nil
+        )
+        .equatable()
+        .disabled(fileBusy || loading)
     }
 
     @ViewBuilder

@@ -379,6 +379,7 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var networkResumeStatus = ""
     let remotePlaybackMemory = RemotePlaybackMemory()
     var remotePlaybackContext: (key: String, identity: String, revision: String)?
+    var activeMediaServerPlayback: (streamURL: String, baseURL: URL, token: String, itemID: String)?
     private(set) var metadataPriorityRevision: UInt64 = 0
     @Published var remoteMetadataDeferred = false {
         didSet {
@@ -593,6 +594,20 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var appleFIFactor: Int { didSet { if preferencesReady { configure() } } }
     @Published var appleFIQuality: String { didSet { if preferencesReady { configure() } } }
     @Published var automatic: Bool { didSet { if preferencesReady { configure() } } }
+    @Published var autoEnhancementProfile = UserDefaults.standard.bool(forKey: "autoEnhancementProfile") {
+        didSet {
+            defaults.set(autoEnhancementProfile, forKey: "autoEnhancementProfile")
+            lastAutoProfileKey = ""
+            if !autoEnhancementProfile {
+                if !autoProfileSummary.isEmpty { autoProfileSummary = "" }
+            } else if preferencesReady {
+                applyAutoEnhancementProfileIfNeeded()
+            }
+            broadcastSharedSettings()
+        }
+    }
+    @Published private(set) var autoProfileSummary = ""
+    private var lastAutoProfileKey = ""
     @Published var srCompare = false {
         didSet {
             guard oldValue != srCompare else { return }
@@ -1054,6 +1069,9 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var captionLanguage = UserDefaults.standard.string(forKey: "captionLanguage") ?? "en-US" {
         didSet { defaults.set(captionLanguage, forKey: "captionLanguage"); updateLiveCaptions(); broadcastSharedSettings() }
     }
+    @Published var captionTranslationTarget = UserDefaults.standard.string(forKey: "captionTranslationTarget") ?? "off" {
+        didSet { defaults.set(captionTranslationTarget, forKey: "captionTranslationTarget"); updateLiveCaptions(); broadcastSharedSettings() }
+    }
     func showSystemPlaybackLimitation() {
         osd.show("This feature requires mpv playback. Return to mpv in Picture & Color.", symbol: "info.circle")
     }
@@ -1086,7 +1104,12 @@ struct MediaTrack: Identifiable, Equatable {
     private var localPreparationTask: Task<Void, Never>?
     var subtitleDiscoveryTask: Task<Void, Never>?
     var playbackMemoryGeneration: UInt64 = 0
-    private var skipResumePath: String?
+    private let skipResumeLock = NSLock()
+    nonisolated(unsafe) private var _skipResumePath: String?
+    private var skipResumePath: String? {
+        get { skipResumeLock.lock(); defer { skipResumeLock.unlock() }; return _skipResumePath }
+        set { skipResumeLock.lock(); _skipResumePath = newValue; skipResumeLock.unlock() }
+    }
     private var badSamples = 0
     private var previousDrops = 0.0
     private var settledSamples = 0
@@ -1142,6 +1165,8 @@ struct MediaTrack: Identifiable, Equatable {
         if appleFIQuality != nextAppleQuality { appleFIQuality = nextAppleQuality; enhancementChanged = true }
         let nextAutomatic = defaults.object(forKey: "automatic") as? Bool ?? true
         if automatic != nextAutomatic { automatic = nextAutomatic; enhancementChanged = true }
+        let nextAutoProfile = defaults.bool(forKey: "autoEnhancementProfile")
+        if autoEnhancementProfile != nextAutoProfile { autoEnhancementProfile = nextAutoProfile }
         let nextSRScale = preference("srMinimumScale", default: 1.3, range: 1.05...2.0)
         if srMinimumScale != nextSRScale { srMinimumScale = nextSRScale; enhancementChanged = true }
         let nextSRMaxH = preference("srMaximumHeight", default: 0, range: 0...4320)
@@ -1281,6 +1306,8 @@ struct MediaTrack: Identifiable, Equatable {
         if subtitleOverrideASS != nextOverrideASS { subtitleOverrideASS = nextOverrideASS }
         let nextCaptionLang = defaults.string(forKey: "captionLanguage") ?? "en-US"
         if captionLanguage != nextCaptionLang { captionLanguage = nextCaptionLang }
+        let nextCaptionTrans = defaults.string(forKey: "captionTranslationTarget") ?? "off"
+        if captionTranslationTarget != nextCaptionTrans { captionTranslationTarget = nextCaptionTrans }
         let nextDetectIntroOutro = defaults.object(forKey: "detectIntroOutro") as? Bool ?? true
         if detectIntroOutro != nextDetectIntroOutro { detectIntroOutro = nextDetectIntroOutro }
         let nextAutoSkipIntro = defaults.bool(forKey: "autoSkipIntro")
@@ -1490,7 +1517,8 @@ struct MediaTrack: Identifiable, Equatable {
         guard let session else { error = "Unable to initialize the playback renderer."; return }
         activeRendererBackend = session.activeRendererBackend
         session.onPrepareLocal = { [weak self, weak session] path, hook in
-            MainActor.assumeIsolated { if let session { self?.prepareLocalPlayback(path, hook: hook, session: session) } }
+            guard let self, let session else { return }
+            self.prepareLocalPlaybackOffMain(path, hook: hook, session: session)
         }
         session.onResolveNetwork = { [weak self, weak session] key, hook in
             MainActor.assumeIsolated { if let session { self?.resolveRemote(key, hook: hook, session: session) } }
@@ -2195,6 +2223,8 @@ struct MediaTrack: Identifiable, Equatable {
             fsrPrewarmKey = ""
             if effectiveSourceProfile != nil { effectiveSourceProfile = nil }
             if effectiveSourceAnalyzing { effectiveSourceAnalyzing = false }
+            lastAutoProfileKey = ""
+            if !autoProfileSummary.isEmpty { autoProfileSummary = "" }
             fileEpoch = path; shaderFailed = false; unverifiedSamples = 0; fallback = false; badSamples = 0; settledSamples = 0; lastPlan = ""
         }
         refreshIntroOutroDetectionIfNeeded()
@@ -2319,6 +2349,7 @@ struct MediaTrack: Identifiable, Equatable {
                 if luma < 0.56 { adaptiveLightGlass = false }
             } else if luma > 0.66 { adaptiveLightGlass = true }
         }
+        applyAutoEnhancementProfileIfNeeded()
         apply()
         if supportsSRComparison && (srCompare || meta("iive-sr")["split_ratio"] != nil) {
             let expectedSplit = srCompare ? srSplitRatio : 0.0
@@ -2339,6 +2370,12 @@ struct MediaTrack: Identifiable, Equatable {
         menuState.sync(from: self)
         nowPlaying.sync(from: self)
         windowModes.syncSystemPiPPlaybackState(self)
+        let effectiveOutputFPS: Double = {
+            if let vf = number("estimated-vf-fps"), vf.isFinite, vf >= 10.0, vf <= 240.0 { return vf }
+            if let cf = number("container-fps"), cf.isFinite, cf >= 10.0, cf <= 240.0 { return cf * max(0.25, speed) }
+            return 0
+        }()
+        videoView?.setPreferredContentFPS(effectiveOutputFPS, paused: paused || !loaded || !hasMotionVideo || systemHDRActive)
         let activityKey = "\(loaded)|\(paused)|\(hasMotionVideo)|\(audioOnly)|\(path)|\(title)"
         if activityKey != lastSystemActivityKey {
             lastSystemActivityKey = activityKey
@@ -2370,6 +2407,112 @@ struct MediaTrack: Identifiable, Equatable {
                       "\(self.path)|\((self.snapshot["media-epoch"] as? NSNumber)?.uint64Value ?? 0)" == hdrKey else { return }
                 self.openSystemHDRPlayback()
             }
+        }
+    }
+    private func isLikelyAnimeSource() -> Bool {
+        let meta = telemetry.raw["metadata"] as? [String: String] ?? [:]
+        for (k, v) in meta {
+            let lk = k.lowercased(), lv = v.lowercased()
+            if (lk.contains("genre") || lk.contains("comment")) && (lv.contains("anime") || lv.contains("animation") || lv.contains("动画") || lv.contains("动漫")) {
+                return true
+            }
+        }
+        let tracks = telemetry.raw["track-list"] as? [[String: Any]] ?? []
+        let hasJapaneseAudio = tracks.contains {
+            ($0["type"] as? String) == "audio" && ["ja", "jpn", "japanese"].contains(($0["lang"] as? String ?? "").lowercased())
+        }
+        let hasASSSubtitle = tracks.contains {
+            ($0["type"] as? String) == "sub" && ["ass", "ssa"].contains(($0["codec"] as? String ?? "").lowercased())
+        }
+        if hasJapaneseAudio && hasASSSubtitle { return true }
+        let lowerName = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        if hasJapaneseAudio && (lowerName.contains("bdrip") || lowerName.contains("ova") || lowerName.contains("anime")) {
+            return true
+        }
+        return false
+    }
+    func applyAutoEnhancementProfileIfNeeded() {
+        guard autoEnhancementProfile, master, !fallback, loaded, hasMotionVideo, !systemHDRActive else { return }
+        guard EnhancementInputReadiness.ready(
+            source: source, fps: number("container-fps"), started: telemetry.raw["media-started"] as? Bool == true
+        ) else { return }
+        let rawW = (source["w"] as? NSNumber)?.doubleValue ?? 0
+        let rawH = (source["h"] as? NSNumber)?.doubleValue ?? 0
+        let shortSide = (rawW > 0 && rawH > 0) ? min(rawW, rawH) : rawH
+        guard shortSide > 0 else { return }
+        let fps = number("container-fps") ?? 0
+        let hdr = isHDRSource
+        let dovi = isDolbyVision
+        let isAnime = isLikelyAnimeSource()
+        let bitrate = number("video-bitrate") ?? 0
+        let lowBitrateDeband = activeRendererBackend == "gpu-next-metal" && !hdr && ((bitrate > 0 && bitrate < 4_500_000) || isAnime)
+        let key = "\(path)|\(Int(rawW.rounded()))x\(Int(rawH.rounded()))|\(Int((fps * 10).rounded()))|\(hdr)|\(dovi)|\(isAnime)"
+        guard key != lastAutoProfileKey else { return }
+        lastAutoProfileKey = key
+
+        let targetSR: String
+        let targetFI: String
+        let targetFactor = 2
+        var summary: String
+        let canInterpolate = !dovi && fps > 0 && fps <= 30.5 && (sdr || appleFIHDRSupported) && valueBool("apple-fi-supported")
+
+        if shortSide >= 1440 {
+            targetSR = "off"
+            if canInterpolate {
+                targetFI = "apple"
+                summary = hdr ? String(localized: "4K HDR · Native + Apple FI 2×") : String(localized: "4K · Native + Apple FI 2×")
+            } else {
+                targetFI = "off"
+                summary = hdr ? String(localized: "4K HDR · Native Passthrough") : String(localized: "4K · Native Passthrough")
+            }
+        } else if isAnime && !dovi && shortSide >= 600 {
+            targetSR = "anime_lineart"
+            targetFI = canInterpolate ? "apple" : "off"
+            summary = canInterpolate ? String(localized: "Anime · Line-Art 2× + Apple FI 2×") : String(localized: "Anime · Line-Art 2×")
+        } else if shortSide >= 900 {
+            if dovi {
+                targetSR = "off"
+                targetFI = "off"
+                summary = String(localized: "1080p Dolby Vision · Native Passthrough")
+            } else {
+                targetSR = "metalfx"
+                targetFI = canInterpolate ? "apple" : "off"
+                if hdr {
+                    summary = canInterpolate ? String(localized: "1080p HDR · MetalFX 2× + Apple FI 2×") : String(localized: "1080p HDR · MetalFX 2×")
+                } else {
+                    summary = canInterpolate ? String(localized: "1080p SDR · MetalFX 2× + Apple FI 2×") : String(localized: "1080p SDR · MetalFX 2×")
+                }
+            }
+        } else {
+            if dovi {
+                targetSR = "off"
+                targetFI = "off"
+                summary = String(localized: "SD/720p Dolby Vision · Native")
+            } else {
+                targetSR = (sdr || appleFIHDRSupported) ? "fsrcnnx_metal8" : "metalfx"
+                targetFI = canInterpolate ? "apple" : "off"
+                summary = canInterpolate ? String(localized: "SD/720p · FSRCNNX Fast + Apple FI 2×") : String(localized: "SD/720p · FSRCNNX Fast")
+            }
+        }
+
+        if lowBitrateDeband && !mpvDebandEnabled {
+            command(["set", "deband", "yes"])
+            summary += " · Deband"
+        } else if !mpvDebandEnabled {
+            command(["set", "deband", "no"])
+        }
+
+        if autoProfileSummary != summary { autoProfileSummary = summary }
+        let changed = (sr != targetSR) || (fi != targetFI) || (targetFI == "apple" && appleFIFactor != targetFactor)
+        if changed {
+            let prevReady = preferencesReady
+            preferencesReady = false
+            sr = targetSR
+            fi = targetFI
+            if targetFI == "apple" { appleFIFactor = targetFactor }
+            if !supportsSRComparison && srCompare { srCompare = false }
+            preferencesReady = prevReady
+            configure()
         }
     }
     func apply() {
@@ -2727,6 +2870,56 @@ struct MediaTrack: Identifiable, Equatable {
         default: return "Bypassed · unsupported input"
         }
     }
+    /// Runs directly on a high-priority background queue so mpv's `on_load` hook never waits on MainActor UI layout.
+    nonisolated private func prepareLocalPlaybackOffMain(_ file: String, hook: UInt64, session currentSession: MPVSession) {
+        let defaults = UserDefaults.standard
+        let wantsResume = defaults.object(forKey: "resumePlayback") as? Bool ?? true
+        let wantsSelections = defaults.object(forKey: "rememberMediaSelections") as? Bool ?? true
+        skipResumeLock.lock()
+        let skipped = (_skipResumePath == file)
+        _skipResumePath = nil
+        skipResumeLock.unlock()
+        let shouldResume = wantsResume && !skipped
+
+        var options: [String: String] = [:]
+        var resolvedStamp: PlaybackFileStamp? = nil
+        var resolvedRecord: PlaybackMemoryRecord? = nil
+        if wantsResume || wantsSelections {
+            resolvedStamp = PlaybackFileStamp.read(file)
+            options = wantsSelections ? ["speed": "1"] : [:]
+            if let stamp = resolvedStamp, let record = playbackMemory.threadSafeRecord(for: file, stamp: stamp) {
+                resolvedRecord = record
+                options.merge(record.options(resume: shouldResume, selections: wantsSelections)) { _, saved in saved }
+            } else if shouldResume, resolvedStamp != nil,
+                      let old = defaults.dictionary(forKey: "positions")?[file] as? Double, old.isFinite, old > 5 {
+                options["start"] = String(old)
+            }
+        }
+        currentSession.finishLocalHook(hook, options: options)
+
+        let stampCopy = resolvedStamp
+        let recordCopy = resolvedRecord
+        let sessionID = ObjectIdentifier(currentSession)
+        Task { @MainActor [weak self] in
+            guard let self, self.session.map(ObjectIdentifier.init) == sessionID else { return }
+            Task { await OnlineMovieLibrary.shared.validate(file) }
+            self.savePosition()
+            self.localPreparationTask?.cancel()
+            guard wantsResume || wantsSelections else {
+                self.localMemoryContext = nil
+                return
+            }
+            self.localMemoryContext = stampCopy.map { (file, $0) }
+            if wantsSelections, let record = recordCopy, (record.externalSubtitle != nil || record.externalSecondarySubtitle != nil) {
+                self.pendingRestoredExternalSubtitles = (file, record.externalSubtitle, record.externalSecondarySubtitle)
+            } else {
+                self.pendingRestoredExternalSubtitles = nil
+            }
+            if stampCopy == nil && shouldResume {
+                self.osd.show("Playback memory unavailable · opening without resume", symbol: "info.circle")
+            }
+        }
+    }
     private func prepareLocalPlayback(_ file: String, hook: UInt64, session currentSession: MPVSession) {
         // Cached online fields never block decoder startup or trigger network requests.
         Task { await OnlineMovieLibrary.shared.validate(file) }
@@ -2806,6 +2999,19 @@ struct MediaTrack: Identifiable, Equatable {
         let position = overridePosition ?? (systemHDRActive ? systemHDRPlayback.currentPosition : self.position)
         let speed = overrideSpeed ?? (systemHDRActive && !systemHDRPlayback.isPaused ? systemHDRPlayback.playbackRate : self.speed)
         lastSave = ProcessInfo.processInfo.systemUptime
+        if loaded, let ms = activeMediaServerPlayback, path == ms.streamURL, position.isFinite, position > 0 {
+            let isPausedNow = paused
+            Task.detached(priority: .utility) {
+                await MediaServerAPI.reportJellyfinProgress(
+                    baseURL: ms.baseURL,
+                    token: ms.token,
+                    itemID: ms.itemID,
+                    positionSeconds: position,
+                    isPaused: isPausedNow,
+                    isStopped: false
+                )
+            }
+        }
         if loaded, resumePlayback, rememberNetworkProgress, let context = remotePlaybackContext,
            context.key == path, snapshot["seekable"] as? Bool == true, !networkReconnecting,
            snapshot["media-started"] as? Bool == true, snapshot["seeking"] as? Bool != true, scrubPath == nil, timeline.pendingSeek == nil {
@@ -2878,7 +3084,7 @@ struct MediaTrack: Identifiable, Equatable {
         transportArtwork = image
     }
 
-    func shutdown() { configureTask?.cancel(); configureTask = nil; applyTask?.cancel(); applyTask = nil; systemHDRPlayback.close(restoring: false); effectiveSourceTask?.cancel(); effectiveSourceTask = nil; effectiveSourceKey = ""; nextPrewarmTask?.cancel(); nextPrewarmTask = nil; nextPrewarmKey = ""; fsrPrewarmTask?.cancel(); fsrPrewarmTask = nil; fsrPrewarmKey = ""; effectiveSourceProfile = nil; effectiveSourceAnalyzing = false; preScaleActiveLabel = ""; preFPSActiveLabel = ""; srEffectActive = false; fiEffectActive = false; activeFIDisplayTag = ""; subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil; introOutroTask?.cancel(); introOutroTask = nil; introOutroRequestKey = ""; chapterAnalysisTask?.cancel(); chapterAnalysisTask = nil; chapterWriteTask?.cancel(); chapterWriteTask = nil; folderBatchTask?.cancel(); folderBatchTask = nil; folderBatchBusy = false; folderBatchPaused = false; folderBatchETA = ""; folderBatchItems = []; ManagedProcessRunner.terminateAll(); chapterAnalysisKey = ""; chapterAnalysisBusy = false; chapterWriteBusy = false; chapterAnalysisProgress = 0; chapterAnalysisEngineUsed = .native; chapterAnalysisAccuracyUsed = .balanced; chapterAnalysisStatus = ""; generatedChapters = []; chapterSummaries = [:]; tagRecommendationTask?.cancel(); tagRecommendationTask = nil; tagRecommendationKey = ""; tagRecommendationBusy = false; tagRecommendationProgress = 0; tagRecommendationEngineUsed = .native; tagRecommendationStatus = ""; recommendedTags = []; recommendedTagOverview = ""; selectedRecommendedTags = []; skipSegments = []; dismissedSkipSegmentIDs = []; autoSkippedSegmentIDs = []; mediaSwitch = MediaSwitchPresentation(); playbackGeometry.reset(); windowLifecycle.resetTransientState(); savePosition(); playbackActivity = .idle; resumeNotice = PlaybackResumeNotice(); resumedFrom = nil; remotePlaybackContext = nil; networkResumeStatus = ""; localPreparationTask?.cancel(); localPreparationTask = nil; localMemoryContext = nil; networkBuffering = false; networkReconnecting = false; networkRetryAvailable = false; networkRetryAttempt = 0; remoteMetadataDeferred = false; metadataContinuity = PlaybackContinuityGate(); performanceContinuity = PlaybackContinuityGate(); remoteResolution?.cancel(); remoteResolution = nil; remoteEntries.removeAll(); pendingRemote = nil; Task { await remoteMetadata.clear() }; mediaTitleNotice = MediaTitleNotice(); transportTitleHovered = false; transportTitle = ""; transportArtworkTask?.cancel(); transportArtworkTask = nil; transportArtworkPath = ""; transportArtwork = nil; mediaOpening = false; pendingNetwork = nil; showNetworkSheet = false; recordingMetrics = false; recordedMetricsSamples = 0; audioArtwork.clear(); audioOnly = false; hasMotionVideo = false; audioArtist = ""; audioAlbum = ""; cancelScrubbing(); seekPreviewTask?.cancel(); seekPreviewTask = nil; frameActions.close(); liveCaptions.stop(); liveCaptionPlacement = "off"; secondarySubtitleID = "no"; queuePopover = false; quickSettings = false; cancelFolderScan(); queueDateTask?.cancel(); customQueueOrder = []; queueDates = [:]; queueMembership = ""; queueDateMembership = ""; queueOrderRequest = ""; deferredSnapshot = nil; windowModes.prepareForShutdown(self); savePosition(); session?.shutdown(); fileDialogs.shutdown(); windowModes.resetAfterClose(self); session = nil; lastDecoderOption = ""; colorProfileTask?.cancel(); cachedPlaylist = nil; cachedChapters = nil; telemetry.reset(); timeline.reset(); enhancementWarming = false; loaded = false; adaptiveLightGlass = false; muted = false; queue = []; chapters = []; queueIndex = -1; path = ""; title = PlayerIdentity.displayName; paused = true; audioTracks = []; subtitles = []; audioID = "no"; subtitleID = "no"; srStatus = "Off"; fiStatus = "Off"; error = ""; skipResumePath = nil; lastPlan = ""; fileEpoch = ""; menuState.sync(from: self); nowPlaying.clear() }
+    func shutdown() { configureTask?.cancel(); configureTask = nil; applyTask?.cancel(); applyTask = nil; systemHDRPlayback.close(restoring: false); effectiveSourceTask?.cancel(); effectiveSourceTask = nil; effectiveSourceKey = ""; nextPrewarmTask?.cancel(); nextPrewarmTask = nil; nextPrewarmKey = ""; fsrPrewarmTask?.cancel(); fsrPrewarmTask = nil; fsrPrewarmKey = ""; effectiveSourceProfile = nil; effectiveSourceAnalyzing = false; preScaleActiveLabel = ""; preFPSActiveLabel = ""; srEffectActive = false; fiEffectActive = false; activeFIDisplayTag = ""; subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil; introOutroTask?.cancel(); introOutroTask = nil; introOutroRequestKey = ""; chapterAnalysisTask?.cancel(); chapterAnalysisTask = nil; chapterWriteTask?.cancel(); chapterWriteTask = nil; folderBatchTask?.cancel(); folderBatchTask = nil; folderBatchBusy = false; folderBatchPaused = false; folderBatchETA = ""; folderBatchItems = []; ManagedProcessRunner.terminateAll(); chapterAnalysisKey = ""; chapterAnalysisBusy = false; chapterWriteBusy = false; chapterAnalysisProgress = 0; chapterAnalysisEngineUsed = .native; chapterAnalysisAccuracyUsed = .balanced; chapterAnalysisStatus = ""; generatedChapters = []; chapterSummaries = [:]; tagRecommendationTask?.cancel(); tagRecommendationTask = nil; tagRecommendationKey = ""; tagRecommendationBusy = false; tagRecommendationProgress = 0; tagRecommendationEngineUsed = .native; tagRecommendationStatus = ""; recommendedTags = []; recommendedTagOverview = ""; selectedRecommendedTags = []; skipSegments = []; dismissedSkipSegmentIDs = []; autoSkippedSegmentIDs = []; mediaSwitch = MediaSwitchPresentation(); playbackGeometry.reset(); windowLifecycle.resetTransientState(); savePosition(); playbackActivity = .idle; resumeNotice = PlaybackResumeNotice(); resumedFrom = nil; remotePlaybackContext = nil; networkResumeStatus = ""; localPreparationTask?.cancel(); localPreparationTask = nil; localMemoryContext = nil; networkBuffering = false; networkReconnecting = false; networkRetryAvailable = false; networkRetryAttempt = 0; remoteMetadataDeferred = false; metadataContinuity = PlaybackContinuityGate(); performanceContinuity = PlaybackContinuityGate(); remoteResolution?.cancel(); remoteResolution = nil; remoteEntries.removeAll(); pendingRemote = nil; Task { await remoteMetadata.clear() }; mediaTitleNotice = MediaTitleNotice(); transportTitleHovered = false; transportTitle = ""; transportArtworkTask?.cancel(); transportArtworkTask = nil; transportArtworkPath = ""; transportArtwork = nil; mediaOpening = false; pendingNetwork = nil; showNetworkSheet = false; recordingMetrics = false; recordedMetricsSamples = 0; audioArtwork.clear(); audioOnly = false; hasMotionVideo = false; audioArtist = ""; audioAlbum = ""; cancelScrubbing(); seekPreviewTask?.cancel(); seekPreviewTask = nil; frameActions.close(); liveCaptions.stop(); liveCaptionPlacement = "off"; secondarySubtitleID = "no"; queuePopover = false; quickSettings = false; cancelFolderScan(); queueDateTask?.cancel(); customQueueOrder = []; queueDates = [:]; queueMembership = ""; queueDateMembership = ""; queueOrderRequest = ""; deferredSnapshot = nil; windowModes.prepareForShutdown(self); savePosition(); session?.shutdown(); fileDialogs.shutdown(); windowModes.resetAfterClose(self); session = nil; lastDecoderOption = ""; colorProfileTask?.cancel(); cachedPlaylist = nil; cachedChapters = nil; telemetry.reset(); timeline.reset(); enhancementWarming = false; loaded = false; adaptiveLightGlass = false; muted = false; queue = []; chapters = []; queueIndex = -1; path = ""; title = PlayerIdentity.displayName; paused = true; audioTracks = []; subtitles = []; audioID = "no"; subtitleID = "no"; srStatus = "Off"; fiStatus = "Off"; error = ""; skipResumePath = nil; lastAutoProfileKey = ""; autoProfileSummary = ""; lastPlan = ""; fileEpoch = ""; menuState.sync(from: self); nowPlaying.clear() }
 }
 private extension String { var nonempty: String? { isEmpty ? nil : self } }
 

@@ -3,6 +3,9 @@ import SwiftUI
 import Observation
 import Speech
 import AVFoundation
+#if canImport(Translation)
+import Translation
+#endif
 
 private struct CaptionPacket: Sendable {
     let data: Data
@@ -155,8 +158,12 @@ private actor CaptionRecognizer {
 
 @MainActor @Observable final class LiveCaptionController {
     private(set) var text = ""
+    private(set) var translatedText = ""
     private(set) var status = String(localized: "Off")
+    private(set) var translationStatus = ""
     private(set) var needsDownload = false
+    private(set) var activeSourceLanguage = "en-US"
+    private(set) var activeTranslationTarget = "off"
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var worker: CaptionRecognizer?
     @ObservationIgnored private var generation = UUID()
@@ -166,12 +173,50 @@ private actor CaptionRecognizer {
     @ObservationIgnored private var lastPosition = 0.0
     @ObservationIgnored private var lastClock = 0.0
     @ObservationIgnored private var recognizing = false
+    @ObservationIgnored private var translationCache: [String: String] = [:]
+
+    var isTranslationActive: Bool {
+        guard activeTranslationTarget != "off", !activeTranslationTarget.isEmpty else { return false }
+        let srcBase = activeSourceLanguage.split(separator: "-").first.map(String.init)?.lowercased() ?? ""
+        let dstBase = activeTranslationTarget.split(separator: "-").first.map(String.init)?.lowercased() ?? ""
+        if srcBase == "zh" && dstBase == "zh" {
+            return activeSourceLanguage.lowercased() != activeTranslationTarget.lowercased()
+        }
+        return !dstBase.isEmpty && srcBase != dstBase
+    }
+
+    func setTranslatedText(_ translated: String, forSource source: String) {
+        guard source == text else { return }
+        if !translated.isEmpty {
+            translationCache[source] = translated
+            if translationCache.count > 128 { translationCache.removeAll(keepingCapacity: true) }
+        }
+        if translatedText != translated { translatedText = translated }
+    }
+
+    func setTranslationStatus(_ status: String) {
+        if translationStatus != status { translationStatus = status }
+    }
+
+    func cachedTranslation(for source: String) -> String? {
+        translationCache[source]
+    }
 
     func update(session: MPVSession?, path: String, audio: String, language: String,
+                translationTarget: String = "off",
                 enabled: Bool, position: Double, paused: Bool, seeking: Bool, download: Bool = false) {
+        if activeSourceLanguage != language || activeTranslationTarget != translationTarget {
+            activeSourceLanguage = language
+            activeTranslationTarget = translationTarget
+            translationCache.removeAll(keepingCapacity: true)
+            translatedText = ""
+            translationStatus = ""
+        }
         let desired = enabled && !path.isEmpty && audio != "no" ? path + "|" + audio + "|" + language : ""
         if desired != key || download {
             stop()
+            activeSourceLanguage = language
+            activeTranslationTarget = translationTarget
             key = desired
             if !desired.isEmpty, let session { start(session: session, language: language, download: download) }
             else if enabled { status = String(localized: "Waiting for an audio track") }
@@ -183,7 +228,7 @@ private actor CaptionRecognizer {
         }
         let now = ProcessInfo.processInfo.systemUptime
         if seeking || (lastClock > 0 && abs(position - lastPosition) > max(2, (now - lastClock) * 4)) {
-            cues.removeAll(); text = ""
+            cues.removeAll(); text = ""; translatedText = ""
         }
         lastClock = now; lastPosition = position
         cues.removeAll { $0.end < position - 5 }
@@ -191,7 +236,14 @@ private actor CaptionRecognizer {
         // results can remain readable briefly; this is live ASR, not zero-latency subtitles.
         let current = cues.last { $0.start <= position + 0.15 && $0.end + 3 >= position }
         let next = seeking ? "" : current?.text ?? ""
-        if text != next { text = next }
+        if text != next {
+            text = next
+            if next.isEmpty || !isTranslationActive {
+                translatedText = ""
+            } else if let cached = translationCache[next] {
+                translatedText = cached
+            }
+        }
     }
     private func start(session: MPVSession, language: String, download: Bool) {
         self.session = session
@@ -244,7 +296,8 @@ private actor CaptionRecognizer {
         generation = UUID(); task?.cancel(); task = nil
         if let worker { Task { await worker.stop() } }; worker = nil
         session?.setCaptionAudioEnabled(false, handler: nil); session = nil
-        key = ""; cues.removeAll(); text = ""; status = String(localized: "Off"); needsDownload = false
+        key = ""; cues.removeAll(); text = ""; translatedText = ""; translationCache.removeAll()
+        status = String(localized: "Off"); translationStatus = ""; needsDownload = false
         lastClock = 0; recognizing = false
     }
 }
@@ -366,6 +419,17 @@ struct LiveCaptionOverlay: View {
         return .custom(family, size: size)
     }
 
+    private var translationFont: Font {
+        let scale = max(0.5, min(2.5, model.number("sub-scale") ?? 1.0))
+        let base = max(16.0, min(88.0, model.secondarySubtitleFontSize)) * scale
+        let size = CGFloat(compact ? base * 0.40 : base * 0.58)
+        let family = model.subtitleFont.trimmingCharacters(in: .whitespacesAndNewlines)
+        if family.isEmpty || family == "sans-serif" {
+            return .system(size: size, weight: .medium)
+        }
+        return .custom(family, size: size)
+    }
+
     var body: some View {
         VStack {
             if !isTop { Spacer(minLength: 0) }
@@ -373,24 +437,34 @@ struct LiveCaptionOverlay: View {
                 let isBox = model.subtitleBorderStyle == "box"
                 let shadowRadius: CGFloat = model.subtitleOutlineSize == "bold" ? 4.5 : model.subtitleOutlineSize == "thin" ? 1.5 : 3.0
                 let boxShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-                Text(captions.text)
-                    .font(captionFont)
-                    .foregroundStyle(SubtitleAppearance.color(from: activeColorHex))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(3).truncationMode(.head)
-                    .padding(.horizontal, isBox ? 14 : 6)
-                    .padding(.vertical, isBox ? 6 : 2)
-                    .shadow(color: isBox ? .clear : .black.opacity(0.95), radius: shadowRadius, x: 0, y: 1)
-                    .shadow(color: isBox ? .clear : .black.opacity(0.85), radius: shadowRadius * 0.6, x: 0, y: 0)
-                    .background {
-                        if isBox {
-                            boxShape
-                                .fill(Color.black.opacity(0.42))
-                                .glassEffect(.regular, in: boxShape)
-                        }
+                let spacing: CGFloat = model.bilingualSubtitleSpacing == "standard" ? (compact ? 4 : 6) : (compact ? 1 : 2)
+                VStack(spacing: spacing) {
+                    Text(captions.text)
+                        .font(captionFont)
+                        .foregroundStyle(SubtitleAppearance.color(from: activeColorHex))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3).truncationMode(.head)
+                    if captions.isTranslationActive && !captions.translatedText.isEmpty {
+                        Text(captions.translatedText)
+                            .font(translationFont)
+                            .foregroundStyle(SubtitleAppearance.color(from: model.secondarySubtitleColor))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3).truncationMode(.head)
                     }
-                    .padding(.horizontal, compact ? 20 : 54)
-                    .accessibilityLabel("Live captions: " + captions.text)
+                }
+                .padding(.horizontal, isBox ? 14 : 6)
+                .padding(.vertical, isBox ? 6 : 2)
+                .shadow(color: isBox ? .clear : .black.opacity(0.95), radius: shadowRadius, x: 0, y: 1)
+                .shadow(color: isBox ? .clear : .black.opacity(0.85), radius: shadowRadius * 0.6, x: 0, y: 0)
+                .background {
+                    if isBox {
+                        boxShape
+                            .fill(Color.black.opacity(0.42))
+                            .glassEffect(.regular, in: boxShape)
+                    }
+                }
+                .padding(.horizontal, compact ? 20 : 54)
+                .accessibilityLabel(captions.translatedText.isEmpty ? "Live captions: " + captions.text : "Live captions: " + captions.text + ", " + captions.translatedText)
             }
             if isTop { Spacer(minLength: 0) }
         }
@@ -398,6 +472,7 @@ struct LiveCaptionOverlay: View {
         .padding(.bottom, bottomPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .allowsHitTesting(false)
+        .modifier(LiveCaptionTranslationModifier(captions: captions, enabled: model.liveCaptionPlacement != "off"))
     }
 }
 
@@ -556,16 +631,102 @@ struct SubtitleControls: View {
             Text("German").tag("de-DE")
             Text("Spanish").tag("es-ES")
         }
+        Picker("Live Translation (Bilingual)", selection: $model.captionTranslationTarget) {
+            Text("Off (Original Only)").tag("off")
+            Text("简体中文").tag("zh-Hans")
+            Text("繁體中文").tag("zh-Hant")
+            Text("English").tag("en")
+            Text("日本語").tag("ja")
+            Text("한국어").tag("ko")
+            Text("Français").tag("fr")
+            Text("Deutsch").tag("de")
+            Text("Español").tag("es")
+        }
         if model.liveCaptionPlacement != "off" {
             Label(captions.status, systemImage: "waveform")
                 .font(.caption).foregroundStyle(.secondary)
+            if !captions.translationStatus.isEmpty {
+                Label(captions.translationStatus, systemImage: "translate")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if captions.needsDownload {
                 Button("Download Apple Speech Model", systemImage: "arrow.down.circle") { model.updateLiveCaptions(download: true) }
             } else {
                 Button("Restart Live Captions", systemImage: "arrow.clockwise") { model.liveCaptions.stop(); model.updateLiveCaptions() }
             }
         }
-        Text("Live captions use the selected audio track on this Mac; no microphone is recorded. Recognition has a delay and does not translate. Apple language support varies. Bitmap second subtitles may keep their original position.")
+        Text("Live captions and bilingual translation run on-device using Apple Speech and Apple Translation; no microphone is recorded. Language pack availability varies by macOS region.")
             .font(.caption).foregroundStyle(.secondary)
     }
+}
+
+/// Attaches Apple's on-device TranslationSession when live bilingual translation is active (macOS 15+).
+private struct LiveCaptionTranslationModifier: ViewModifier {
+    let captions: LiveCaptionController
+    let enabled: Bool
+
+    #if canImport(Translation)
+    @State private var configuration: TranslationSession.Configuration?
+    #endif
+
+    func body(content: Content) -> some View {
+        #if canImport(Translation)
+        if #available(macOS 15.0, *) {
+            content
+                .onAppear { syncConfiguration() }
+                .onChange(of: enabled) { _, _ in syncConfiguration() }
+                .onChange(of: captions.activeSourceLanguage) { _, _ in syncConfiguration() }
+                .onChange(of: captions.activeTranslationTarget) { _, _ in syncConfiguration() }
+                .onChange(of: captions.text) { _, newText in
+                    guard enabled, captions.isTranslationActive, !newText.isEmpty else { return }
+                    if let cached = captions.cachedTranslation(for: newText) {
+                        captions.setTranslatedText(cached, forSource: newText)
+                        return
+                    }
+                    configuration?.invalidate()
+                }
+                .translationTask(configuration) { session in
+                    guard enabled, captions.isTranslationActive else { return }
+                    let sourceText = await MainActor.run { captions.text }
+                    guard !sourceText.isEmpty else { return }
+                    if let cached = await MainActor.run(body: { captions.cachedTranslation(for: sourceText) }) {
+                        await MainActor.run { captions.setTranslatedText(cached, forSource: sourceText) }
+                        return
+                    }
+                    do {
+                        nonisolated(unsafe) let translator = session
+                        let response = try await translator.translate(sourceText)
+                        let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        await MainActor.run {
+                            captions.setTranslatedText(translated, forSource: sourceText)
+                            captions.setTranslationStatus(String(localized: "Translating · On-device"))
+                        }
+                    } catch {
+                        await MainActor.run {
+                            captions.setTranslationStatus(String(localized: "Translation pack unavailable or downloading"))
+                        }
+                    }
+                }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+
+    #if canImport(Translation)
+    private func syncConfiguration() {
+        guard #available(macOS 15.0, *) else { return }
+        guard enabled, captions.isTranslationActive else {
+            configuration = nil
+            captions.setTranslationStatus("")
+            return
+        }
+        let source = Locale.Language(identifier: captions.activeSourceLanguage)
+        let target = Locale.Language(identifier: captions.activeTranslationTarget)
+        configuration = TranslationSession.Configuration(source: source, target: target)
+        captions.setTranslationStatus(String(localized: "Translation Ready · On-device"))
+    }
+    #endif
 }

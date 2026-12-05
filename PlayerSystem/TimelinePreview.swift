@@ -126,12 +126,13 @@ actor TimelinePreviewGenerator {
                 guard let gen = generator else { return nil }
                 failed.removeValue(forKey: bucket)
                 let time = CMTime(seconds: Double(bucket) / 2, preferredTimescale: 600)
-                // Matroska is handled by the local demuxer when SDR is confirmed.
-                // Some AVFoundation importers return poster/stale frames instead of errors.
+                // Prefer in-process libavformat + VideoToolbox hardware decoding over
+                // spawning an external ffmpeg subprocess. Matroska skips AVFoundation
+                // directly because AVFoundation importers often return stale/poster frames.
                 let matroska = ["mkv", "webm", "mka"].contains(URL(fileURLWithPath: path).pathExtension.lowercased())
-                let skipAV = allowSDRFallback && (preferFallback || (matroska && FFmpegPreviewDecoder.executable != nil))
-                if matroska && allowSDRFallback && nativeReader == nil { nativeReader = LocalTimelineReader() }
-                let native = matroska && allowSDRFallback ? nativeReader : nil
+                let skipAV = preferFallback || matroska
+                if nativeReader == nil { nativeReader = LocalTimelineReader() }
+                let native = nativeReader
                 let task = Task<TimelineThumbnail?, Never>.detached(priority: .utility) {
                     if !skipAV {
                         let result = await mediaReadWithDeadline(seconds: 3, cancel: { gen.cancelAllCGImageGeneration() }) { () async -> TimelineThumbnail? in
@@ -141,10 +142,10 @@ actor TimelinePreviewGenerator {
                         }
                         if let result, TimelineThumbnail.isNear(result.seconds, target: time.seconds) { return result }
                     }
-                    guard !Task.isCancelled, allowSDRFallback else { return nil }
+                    guard !Task.isCancelled else { return nil }
                     if let native, let result = await native.decode(path: path, seconds: time.seconds),
                        TimelineThumbnail.isNear(result.seconds, target: time.seconds) { return result }
-                    guard !Task.isCancelled else { return nil }
+                    guard !Task.isCancelled, allowSDRFallback else { return nil }
                     guard let result = await FFmpegPreviewDecoder().decode(path: path, seconds: time.seconds),
                           TimelineThumbnail.isNear(result.seconds, target: time.seconds) else { return nil }
                     return result

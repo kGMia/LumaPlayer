@@ -27,6 +27,9 @@ import AVFoundation
             if chapterAnalysisEngineUsed == .vlmExperimental {
                 return String(localized: "\(generatedChapters.count) Chapters · Local VLM")
             }
+            if chapterAnalysisEngineUsed == .appleFoundationModels {
+                return String(localized: "\(generatedChapters.count) Chapters · Apple Intelligence")
+            }
             return chapterAnalysisAccuracyUsed == .high
                 ? String(localized: "\(generatedChapters.count) Chapters · High Quality")
                 : String(localized: "\(generatedChapters.count) Chapters Detected")
@@ -549,9 +552,14 @@ import AVFoundation
             return pct > 0 ? String(localized: "Analyzing… \(pct)%") : String(localized: "Analyzing…")
         }
         if !recommendedTags.isEmpty {
-            return tagRecommendationEngineUsed == .vlmExperimental
-                ? String(localized: "\(recommendedTags.count) Tags · Local VLM")
-                : String(localized: "\(recommendedTags.count) Tags · Cached")
+            switch tagRecommendationEngineUsed {
+            case .vlmExperimental:
+                return String(localized: "\(recommendedTags.count) Tags · Local VLM")
+            case .appleFoundationModels:
+                return String(localized: "\(recommendedTags.count) Tags · Apple Intelligence")
+            case .native:
+                return String(localized: "\(recommendedTags.count) Tags · Cached")
+            }
         }
         return String(localized: "Not Analyzed")
     }

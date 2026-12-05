@@ -137,51 +137,65 @@ import AVFoundation
         }
     }
 
-    /// Resource-gated background prewarm for the next local playlist item when its resolution differs
-    /// from the current video (same-resolution items already hit the <0.1ms warm session cache with 0 cost).
+    /// Resource-gated background prewarm for the next local playlist item (all containers via AVURLAsset/libavformat)
+    /// when its resolution differs from the current video: prewarms Apple FI and/or FSRCNNXMetal (.mpsgraphpackage).
     func prewarmNextPlaylistAppleFIIfNeeded() {
-        guard fi == "apple", master, !fallback, loaded, hasMotionVideo, !systemHDRActive,
+        let wantsAppleFI = (fi == "apple")
+        let wantsFSR = sr.hasPrefix("fsrcnnx_metal")
+        guard (wantsAppleFI || wantsFSR), master, !fallback, loaded, hasMotionVideo, !systemHDRActive,
               !paused, !windowTransition, !liveResizing, !enhancementWarming,
               scrubPath == nil, timeline.pendingSeek == nil,
               duration.isFinite, duration >= 30.0 else { return }
         let remaining = duration - position
-        guard remaining >= 3.0 && remaining <= 25.0 else { return }
+        guard remaining >= 3.0 && remaining <= 30.0 else { return }
         let nextIdx = queueIndex + 1
         guard nextIdx >= 0 && nextIdx < queue.count else { return }
         let nextPath = queue[nextIdx].filename
         guard nextPath.hasPrefix("/"), nextPath != path else { return }
-        // Only prewarm when current Apple FI is active and GPU has >=35% spare frame budget.
-        let fiMeta = meta("iive-fi")
-        guard fiMeta["state"] == "active" else { return }
-        if let p95 = Double(fiMeta["p95_processing_ms"] ?? ""),
-           let budget = Double(fiMeta["pair_budget_ms"] ?? ""),
-           p95.isFinite, budget.isFinite, budget > 0, p95 >= budget * 0.65 { return }
+        if wantsAppleFI {
+            let fiMeta = meta("iive-fi")
+            if let p95 = Double(fiMeta["p95_processing_ms"] ?? ""),
+               let budget = Double(fiMeta["pair_budget_ms"] ?? ""),
+               p95.isFinite, budget.isFinite, budget > 0, p95 >= budget * 0.70 { return }
+        }
         let curW = (source["w"] as? NSNumber)?.intValue ?? 0
         let curH = (source["h"] as? NSNumber)?.intValue ?? 0
         let factor = rifePerformance.effectiveFactor(appleFIFactor)
         let quality = effectiveAppleFIQuality
-        let key = "\(nextPath)|\(factor)|\(quality)"
+        let fsrTier: Int32 = (sr == "fsrcnnx_metal16") ? 16 : 8
+        let key = "\(nextPath)|\(wantsAppleFI ? "\(factor)|\(quality)" : "no-fi")|\(wantsFSR ? "fsr\(fsrTier)" : "no-sr")"
         guard key != nextPrewarmKey else { return }
         nextPrewarmKey = key
         nextPrewarmTask?.cancel()
         nextPrewarmTask = Task.detached(priority: .background) { [weak self] in
-            let url = URL(fileURLWithPath: nextPath)
-            let ext = url.pathExtension.lowercased()
-            guard ["mp4", "mov", "m4v"].contains(ext) else { return }
-            let asset = AVURLAsset(url: url)
-            guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-                  let naturalSize = try? await track.load(.naturalSize),
-                  let transform = try? await track.load(.preferredTransform) else { return }
+            var nw = 0, nh = 0
+            var pw: Int32 = 0, ph: Int32 = 0
+            if IIVELocalVideoPreview.probeVideoDimensions(forPath: nextPath, width: &pw, height: &ph), pw > 0, ph > 0 {
+                nw = Int(pw); nh = Int(ph)
+            } else {
+                let url = URL(fileURLWithPath: nextPath)
+                let asset = AVURLAsset(url: url)
+                if let track = try? await asset.loadTracks(withMediaType: .video).first,
+                   let naturalSize = try? await track.load(.naturalSize),
+                   let transform = try? await track.load(.preferredTransform) {
+                    let transformed = naturalSize.applying(transform)
+                    nw = Int(abs(transformed.width).rounded())
+                    nh = Int(abs(transformed.height).rounded())
+                }
+            }
             guard !Task.isCancelled else { return }
-            let transformed = naturalSize.applying(transform)
-            let nw = Int(abs(transformed.width).rounded())
-            let nh = Int(abs(transformed.height).rounded())
-            // Same resolution already reuses the live warm session with zero work.
+            // Same resolution already hits the warm in-memory / disk cache with zero work.
             guard nw >= 64, nh >= 64, (nw & 1) == 0, (nh & 1) == 0, nw <= 3840, nh <= 2160,
                   (nw != curW || nh != curH) else { return }
+            let finalW = Int32(nw), finalH = Int32(nh)
             await MainActor.run {
-                guard let self, !self.paused, self.fi == "apple", self.nextPrewarmKey == key else { return }
-                self.session?.prewarmAppleFI(withWidth: Int32(nw), height: Int32(nh), factor: Int32(factor), quality: quality, is10Bit: self.appleFIHDRSupported)
+                guard let self, !self.paused, self.nextPrewarmKey == key else { return }
+                if wantsAppleFI && self.fi == "apple" {
+                    self.session?.prewarmAppleFI(withWidth: finalW, height: finalH, factor: Int32(factor), quality: quality, is10Bit: self.appleFIHDRSupported)
+                }
+                if wantsFSR && self.sr.hasPrefix("fsrcnnx_metal") && finalW <= 2560 && finalH <= 1440 {
+                    self.session?.prewarmFSRCNNX(withWidth: finalW, height: finalH, tier: fsrTier)
+                }
             }
         }
     }

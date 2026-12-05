@@ -516,6 +516,7 @@
         }
       }
     },
+    "%lld Chapters · Apple Intelligence": {},
     "%lld Chapters · High Quality": {
       "localizations": {
         "zh-Hant": {
@@ -936,6 +937,7 @@
         }
       }
     },
+    "%lld Tags · Apple Intelligence": {},
     "%lld Tags · Cached": {
       "localizations": {
         "zh-Hant": {
@@ -1192,6 +1194,70 @@
         }
       }
     },
+    "4K · Native + Apple FI 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K · 原生画质 + Apple 2× 插帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K · 原生畫質 + Apple 2× 補幀"
+          }
+        }
+      }
+    },
+    "4K · Native Passthrough": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K · 原生直通"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K · 原生直通"
+          }
+        }
+      }
+    },
+    "4K HDR · Native + Apple FI 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K HDR · 原生画质 + Apple 2× 插帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K HDR · 原生畫質 + Apple 2× 補幀"
+          }
+        }
+      }
+    },
+    "4K HDR · Native Passthrough": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K HDR · 原生直通"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4K HDR · 原生直通"
+          }
+        }
+      }
+    },
     "48": {
       "localizations": {
         "zh-Hans": {
@@ -1440,6 +1506,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "1080p"
+          }
+        }
+      }
+    },
+    "1080p Dolby Vision · Native Passthrough": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p 杜比视界 · 原生直通"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p 杜比視界 · 原生直通"
+          }
+        }
+      }
+    },
+    "1080p HDR · MetalFX 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p HDR · MetalFX 2× 超分"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p HDR · MetalFX 2× 超分"
+          }
+        }
+      }
+    },
+    "1080p HDR · MetalFX 2× + Apple FI 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p HDR · MetalFX 2× + Apple 2× 插帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p HDR · MetalFX 2× + Apple 2× 補幀"
+          }
+        }
+      }
+    },
+    "1080p SDR · MetalFX 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p SDR · MetalFX 2× 超分"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p SDR · MetalFX 2× 超分"
+          }
+        }
+      }
+    },
+    "1080p SDR · MetalFX 2× + Apple FI 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p SDR · MetalFX 2× + Apple 2× 插帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1080p SDR · MetalFX 2× + Apple 2× 補幀"
           }
         }
       }
@@ -1812,6 +1958,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "行為"
+          }
+        }
+      }
+    },
+    "Active Auto-Profile: %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前智能预设：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前智慧預設：%@"
           }
         }
       }
@@ -2968,6 +3130,29 @@
         }
       }
     },
+    "Apple Intelligence · Foundation Models": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Intelligence · 端侧基础模型"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Intelligence · 端側基礎模型"
+          }
+        }
+      }
+    },
+    "Apple Intelligence is currently unavailable; will fall back to Apple Vision.": {},
+    "Apple Intelligence model is downloading or preparing; will fall back to Apple Vision until ready.": {},
+    "Apple Intelligence on-device model is ready (zero configuration).": {},
+    "Apple Intelligence returned no valid chapter response; summarized using Apple Vision.": {},
+    "Apple Intelligence returned no valid tags; recommended using Apple Vision.": {},
+    "Apple Intelligence unavailable; recommended using Apple Vision.": {},
+    "Apple Intelligence unavailable; summarized using Apple Vision.": {},
     "Apple MetalFX · 2× (SDR/HDR)": {
       "localizations": {
         "zh-Hant": {
@@ -3154,6 +3339,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "在開啟或重新連線至HTTP(S)媒體時套用。不會讀取播放佇列中隱藏項目的中繼資料；緩衝期間會優先處理播放。RTSP會保留現有設定。"
+          }
+        }
+      }
+    },
+    "Apply & Reload Window": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即应用并重载窗口"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即套用並重載視窗"
+          }
+        }
+      }
+    },
+    "Apply now in this window or restart Luma Player.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在当前窗口立即应用，或重启 Luma Player 生效。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在目前視窗立即套用，或重新啟動 Luma Player 生效。"
           }
         }
       }
@@ -4146,6 +4363,22 @@
         }
       }
     },
+    "Automatically selects optimal Super Resolution and Frame Interpolation presets based on source resolution, frame rate, and HDR format.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根据片源分辨率、帧率与 HDR 格式自动匹配最佳超分与插帧组合。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根據片源解析度、影格率與 HDR 格式自動匹配最佳超分與補幀組合。"
+          }
+        }
+      }
+    },
     "Automatically Skip Intro": {
       "localizations": {
         "zh-Hans": {
@@ -5057,6 +5290,7 @@
         }
       }
     },
+    "BT.2390": {},
     "BT.2390 (Recommended)": {
       "extractionState": "manual",
       "localizations": {
@@ -6750,6 +6984,22 @@
         }
       }
     },
+    "Clip": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "裁剪 Clip"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "裁切 Clip"
+          }
+        }
+      }
+    },
     "Close": {
       "localizations": {
         "zh-Hans": {
@@ -8148,6 +8398,22 @@
         }
       }
     },
+    "Debanding Filter (Reduce Color Banding)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "去色带滤镜（减少渐变断层）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "去色帶濾鏡（減少漸層斷層）"
+          }
+        }
+      }
+    },
     "Declared video bitrate": {
       "localizations": {
         "zh-Hans": {
@@ -8430,6 +8696,22 @@
         }
       }
     },
+    "Desaturate": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "去饱和 Desaturate"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "去飽和 Desaturate"
+          }
+        }
+      }
+    },
     "Deselect All": {
       "extractionState": "manual",
       "localizations": {
@@ -8614,6 +8896,7 @@
         }
       }
     },
+    "Deutsch": {},
     "Device": {
       "localizations": {
         "zh-Hans": {
@@ -9784,6 +10067,7 @@
         }
       }
     },
+    "Enable Apple Intelligence in System Settings to use Foundation Models; otherwise falls back to Apple Vision.": {},
     "Enable Audio Enhancement": {
       "localizations": {
         "zh-Hant": {
@@ -10557,6 +10841,7 @@
         }
       }
     },
+    "Español": {},
     "ETA %@": {
       "localizations": {
         "zh-Hant": {
@@ -12070,6 +12355,7 @@
         }
       }
     },
+    "Français": {},
     "French": {
       "localizations": {
         "zh-Hans": {
@@ -12369,6 +12655,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Gamma"
+          }
+        }
+      }
+    },
+    "Gamut Mapping": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "色域映射"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "色域對應"
           }
         }
       }
@@ -13882,6 +14184,22 @@
         }
       }
     },
+    "Layout": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "布局"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "佈局"
+          }
+        }
+      }
+    },
     "Layout & Appearance": {
       "localizations": {
         "zh-Hans": {
@@ -13934,6 +14252,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "限制以來源影片的解析度和容器記錄的影格率為準。超解析度也會根據來源顯示尺寸，判斷目前播放區域的放大倍率。"
+          }
+        }
+      }
+    },
+    "List View": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "列表视图"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "列表檢視"
           }
         }
       }
@@ -14022,7 +14356,9 @@
         }
       }
     },
+    "Live captions and bilingual translation run on-device using Apple Speech and Apple Translation; no microphone is recorded. Language pack availability varies by macOS region.": {},
     "Live captions use the selected audio track on this Mac; no microphone is recorded. Recognition has a delay and does not translate. Apple language support varies. Bitmap second subtitles may keep their original position.": {
+      "extractionState": "stale",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
@@ -14130,6 +14466,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "原況文字"
+          }
+        }
+      }
+    },
+    "Live Translation (Bilingual)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "实时双语听译"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "即時雙語聽譯"
           }
         }
       }
@@ -17929,6 +18281,7 @@
         }
       }
     },
+    "Off (Original Only)": {},
     "Ollama": {
       "localizations": {
         "zh-Hant": {
@@ -19570,6 +19923,22 @@
         }
       }
     },
+    "Perceptual (gpu-next Recommended)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "感知映射 Perceptual（gpu-next 推荐）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "感知對應 Perceptual（gpu-next 推薦）"
+          }
+        }
+      }
+    },
     "Performance Fallback": {
       "extractionState": "stale",
       "localizations": {
@@ -20635,6 +21004,22 @@
         }
       }
     },
+    "Playing": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "播放中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "播放中"
+          }
+        }
+      }
+    },
     "Playing in Mini Player": {
       "localizations": {
         "zh-Hans": {
@@ -20859,6 +21244,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "已清除封面快取。"
+          }
+        }
+      }
+    },
+    "Poster Wall": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "海报墙"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "海報牆"
           }
         }
       }
@@ -22169,6 +22570,8 @@
         }
       }
     },
+    "Recommended by Apple Intelligence (Foundation Models)": {},
+    "Recommended by Apple Intelligence (Foundation Models) · %@": {},
     "Recommended by Local VLM (%@)": {
       "localizations": {
         "zh-Hant": {
@@ -22405,6 +22808,7 @@
         }
       }
     },
+    "Refining tags with Apple Intelligence…": {},
     "Refresh": {
       "localizations": {
         "zh-Hans": {
@@ -23085,6 +23489,7 @@
         }
       }
     },
+    "Renderer · %@": {},
     "Rendering & Enhancement Diagnostics": {
       "localizations": {
         "zh-Hans": {
@@ -23225,6 +23630,7 @@
         }
       }
     },
+    "Requires macOS 26 with Apple Intelligence enabled; falls back to Apple Vision.": {},
     "Requires Resume Videos Where You Left Off in General. Stores up to 100 file identity hashes and positions; credentials and temporary download URLs are not included. Reopen the file from its network browser to resume.": {
       "localizations": {
         "zh-Hans": {
@@ -23516,7 +23922,6 @@
         }
       }
     },
-    "Restart Luma Player or open a new window to activate the selected renderer.": {},
     "Restart or Previous Item (⌥⌘←)": {
       "localizations": {
         "zh-Hans": {
@@ -25329,6 +25734,54 @@
           "stringUnit": {
             "state": "translated",
             "value": "截圖匯出播放位置的 SDR 原始影格，不包含字幕或 HDR 中繼資料。"
+          }
+        }
+      }
+    },
+    "SD/720p · FSRCNNX Fast": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SD/720p · FSRCNNX 快速超分"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SD/720p · FSRCNNX 快速超分"
+          }
+        }
+      }
+    },
+    "SD/720p · FSRCNNX Fast + Apple FI 2×": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SD/720p · FSRCNNX 快速超分 + Apple 2× 插帧"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SD/720p · FSRCNNX 快速超分 + Apple 2× 補幀"
+          }
+        }
+      }
+    },
+    "SD/720p Dolby Vision · Native": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SD/720p 杜比视界 · 原生"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SD/720p 杜比視界 · 原生"
           }
         }
       }
@@ -27381,6 +27834,22 @@
         }
       }
     },
+    "Smart Auto-Profile": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能场景预设"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智慧場景預設"
+          }
+        }
+      }
+    },
     "SMB / Network Volumes": {
       "localizations": {
         "zh-Hant": {
@@ -27873,6 +28342,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "速度%@×"
+          }
+        }
+      }
+    },
+    "Spline (gpu-next Recommended)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spline（gpu-next 推荐）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spline（gpu-next 推薦）"
+          }
+        }
+      }
+    },
+    "Spline tone mapping and Perceptual gamut mapping use libplacebo under Metal / Vulkan gpu-next and automatically fall back to BT.2390 / Desaturate in OpenGL compatibility mode.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spline 色调映射与 Perceptual 色域映射在 Metal / Vulkan gpu-next 下由 libplacebo 原生执行，在 OpenGL 兼容模式下会自动回退为 BT.2390 / Desaturate。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spline 色調對應與 Perceptual 色域對應在 Metal / Vulkan gpu-next 下由 libplacebo 原生執行，在 OpenGL 相容模式下會自動回退為 BT.2390 / Desaturate。"
           }
         }
       }
@@ -29302,6 +29803,8 @@
         }
       }
     },
+    "Summarized with Apple Intelligence (Foundation Models)": {},
+    "Summarized with Apple Intelligence (Foundation Models) · %@": {},
     "Summarized with Apple Vision · NFO Context": {
       "localizations": {
         "zh-Hant": {
@@ -29692,6 +30195,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "在主視窗與浮動迷你播放器之間切換 Luma Player。"
+          }
+        }
+      }
+    },
+    "Switch to List View": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换到列表视图"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換到列表檢視"
+          }
+        }
+      }
+    },
+    "Switch to Poster Wall": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换到海报墙视图"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切換到海報牆檢視"
           }
         }
       }
@@ -31272,6 +31807,7 @@
         }
       }
     },
+    "This Mac does not support Apple Intelligence; will fall back to Apple Vision.": {},
     "This media group requires a selected track.": {
       "extractionState": "manual",
       "localizations": {
@@ -32229,6 +32765,9 @@
         }
       }
     },
+    "Translating · On-device": {},
+    "Translation pack unavailable or downloading": {},
+    "Translation Ready · On-device": {},
     "Translucent Box": {
       "localizations": {
         "zh-Hans": {
@@ -34314,6 +34853,7 @@
         }
       }
     },
+    "한국어": {},
     "日本語": {
       "localizations": {
         "zh-Hant": {
@@ -34354,146 +34894,34 @@
         }
       }
     },
-    "Apply now in this window or restart Luma Player.": {
+    "Anime · Line-Art 2× + Apple FI 2×": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "可在当前窗口立即应用，或重启 Luma Player 生效。"
+            "value": "动漫 · 线条超分 2× + Apple 2× 插帧"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "可在目前視窗立即套用，或重新啟動 Luma Player 生效。"
+            "value": "動漫 · 線條超分 2× + Apple 2× 補幀"
           }
         }
       }
     },
-    "Apply & Reload Window": {
+    "Anime · Line-Art 2×": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "立即应用并重载窗口"
+            "value": "动漫 · 线条超分 2×"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "立即套用並重載視窗"
-          }
-        }
-      }
-    },
-    "Spline (gpu-next Recommended)": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Spline（gpu-next 推荐）"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Spline（gpu-next 推薦）"
-          }
-        }
-      }
-    },
-    "Gamut Mapping": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "色域映射"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "色域對應"
-          }
-        }
-      }
-    },
-    "Perceptual (gpu-next Recommended)": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "感知映射 Perceptual（gpu-next 推荐）"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "感知對應 Perceptual（gpu-next 推薦）"
-          }
-        }
-      }
-    },
-    "Desaturate": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "去饱和 Desaturate"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "去飽和 Desaturate"
-          }
-        }
-      }
-    },
-    "Clip": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "裁剪 Clip"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "裁切 Clip"
-          }
-        }
-      }
-    },
-    "Debanding Filter (Reduce Color Banding)": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "去色带滤镜（减少渐变断层）"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "去色帶濾鏡（減少漸層斷層）"
-          }
-        }
-      }
-    },
-    "Spline tone mapping and Perceptual gamut mapping use libplacebo under Metal / Vulkan gpu-next and automatically fall back to BT.2390 / Desaturate in OpenGL compatibility mode.": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Spline 色调映射与 Perceptual 色域映射在 Metal / Vulkan gpu-next 下由 libplacebo 原生执行，在 OpenGL 兼容模式下会自动回退为 BT.2390 / Desaturate。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Spline 色調對應與 Perceptual 色域對應在 Metal / Vulkan gpu-next 下由 libplacebo 原生執行，在 OpenGL 相容模式下會自動回退為 BT.2390 / Desaturate。"
+            "value": "動漫 · 線條超分 2×"
           }
         }
       }
