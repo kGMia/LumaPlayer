@@ -51,7 +51,7 @@ struct engine {
     int dropped_streak;
     uint64_t reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
     int width, height, sr_w, sr_h, bad, pairs, mode, sr_mode;
-    bool fallback, input_left, frc_random, is_10bit;
+    bool fallback, input_left, frc_random, is_10bit, prev_emitted;
     uint64_t shared_inputs, copied_inputs, normalized_inputs;
     const char *input_surface;
     const char *state;
@@ -116,7 +116,7 @@ static void clear_engine(struct engine *e, bool destroy) {
             if(e->mode==2||e->mode==3)iive_fsr_trim(e->stream);else iive_apple_trim(e->stream);
         }
     }
-    e->has_prev_sig=false;e->dropped_streak=0;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
+    e->has_prev_sig=false;e->prev_emitted=false;e->dropped_streak=0;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
 }
 static bool supported(struct mp_image *img, bool fi, int mode) {
     // Allow up to 60fps nominal_fps even in 4x mode because upstream pre-decimation
@@ -388,6 +388,11 @@ static void tail_with_pixels(struct engine *e, struct batch *b, CVPixelBufferRef
     }
 }
 static void tail(struct engine *e, struct batch *b) {
+    if (e->previous && e->prev_emitted) {
+        TA_FREEP(&e->previous);
+        e->prev_emitted = false;
+        return;
+    }
     if (e->previous && e->sr_stream && e->previous_pixels) {
         CVPixelBufferRef up = fused_sr_single(e, e->previous_pixels, 0.0f);
         if (up) { tail_with_pixels(e, b, up); return; }
@@ -415,7 +420,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool use_pre = (is_fsr && !use_hdr_p010 && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
     int sr_w = use_pre ? o->pre_w : img->w;
     int sr_h = use_pre ? o->pre_h : img->h;
-    if(e->stream && (img->w!=e->width || img->h!=e->height || sr_w!=e->sr_w || sr_h!=e->sr_h || use_hdr_p010!=e->is_10bit || !usable ||
+    if((e->stream || e->sr_stream || e->previous) && (img->w!=e->width || img->h!=e->height || sr_w!=e->sr_w || sr_h!=e->sr_h || use_hdr_p010!=e->is_10bit || !usable ||
         (e->previous && (img->pts<=e->previous->pts || img->pts-e->previous->pts>1.5 ||
         img->params.color.transfer!=e->previous->params.color.transfer ||
         img->params.color.primaries!=e->previous->params.color.primaries ||
@@ -431,20 +436,33 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     double start=seconds();
     if(!e->stream){
         e->width=img->w;e->height=img->h;e->sr_w=sr_w;e->sr_h=sr_h;e->is_10bit=use_hdr_p010;e->frc_random=true;
-        e->stream=is_fsr?iive_fsr_create(sr_w,sr_h,e->mode==2?8:16):(is_mfx?iive_apple_create_metalfx(img->w,img->h,o->scale,use_hdr_p010?1:0):(fi?iive_apple_create_fi_hdr(img->w,img->h,mult,o->quality,use_hdr_p010?1:0):iive_apple_create(img->w,img->h,0,o->scale)));
-        if (fi && e->stream && o->sr_mode > 0) {
-            float sr_sc = o->scale > 1.01f ? o->scale : 2.0f;
-            if (o->sr_mode == 1) e->sr_stream = iive_apple_create_metalfx(img->w, img->h, sr_sc, use_hdr_p010 ? 1 : 0);
-            else if (o->sr_mode == 2) e->sr_stream = iive_fsr_create(img->w, img->h, 8);
-            else if (o->sr_mode == 3) e->sr_stream = iive_fsr_create(img->w, img->h, 16);
-            e->sr_mode = e->sr_stream ? o->sr_mode : 0;
+        if (fi) {
+            if (o->sr_mode > 0 && !e->sr_stream) {
+                float sr_sc = o->scale > 1.01f ? o->scale : 2.0f;
+                if (o->sr_mode == 1) e->sr_stream = iive_apple_create_metalfx(img->w, img->h, sr_sc, use_hdr_p010 ? 1 : 0);
+                else if (o->sr_mode == 2) e->sr_stream = iive_fsr_create(img->w, img->h, 8);
+                else if (o->sr_mode == 3) e->sr_stream = iive_fsr_create(img->w, img->h, 16);
+                e->sr_mode = e->sr_stream ? o->sr_mode : 0;
+            }
+            int fi_state = 0;
+            e->stream = iive_apple_try_acquire_fi_hdr(img->w, img->h, mult, o->quality, use_hdr_p010 ? 1 : 0, &fi_state);
+            if (!e->stream && fi_state < 0) {
+                e->fallback = true; e->state = "unsupported-or-model-unavailable"; append(b, frame, false); return;
+            }
+        } else {
+            e->stream=is_fsr?iive_fsr_create(sr_w,sr_h,e->mode==2?8:16):(is_mfx?iive_apple_create_metalfx(img->w,img->h,o->scale,use_hdr_p010?1:0):iive_apple_create(img->w,img->h,0,o->scale));
         }
     }
-    if(!e->stream){e->fallback=true;e->state="unsupported-or-model-unavailable";append(b,frame,false);return;}
+    if(!fi && !e->stream){e->fallback=true;e->state="unsupported-or-model-unavailable";append(b,frame,false);return;}
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
     double phase=seconds();
     bool pre_sr_hit = (use_pre && e->cached_pre_sr && img->pts != MP_NOPTS_VALUE && e->cached_pre_pts != MP_NOPTS_VALUE && fabs(img->pts - e->cached_pre_pts) < 1e-5);
     CVPixelBufferRef input = pre_sr_hit ? NULL : (use_pre ? convert_input_scaled(e, img, sr_w, sr_h) : convert_input(e, img));
+    if (!pre_sr_hit && !input && fi && !e->stream) {
+        // Software-decoded frames need the FI engine's input pool; fall back to synchronous init.
+        e->stream = iive_apple_create_fi_hdr(img->w, img->h, mult, o->quality, use_hdr_p010 ? 1 : 0);
+        if (e->stream) input = convert_input(e, img);
+    }
     e->input_ms=(seconds()-phase)*1000;
     if(!pre_sr_hit && !input){tail(e,b);clear_engine(e,true);e->fallback=true;e->state="error-bypass";append(b,frame,false);return;}
     if(job_canceled(p,generation)){if(input)CVPixelBufferRelease(input);mp_frame_unref(&frame);return;}
@@ -489,10 +507,11 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     int local_interp_n = local_mult - 1;
     bool hold = cut || dup || backstep_preroll;
     if(fi && hold) e->frc_random = true;
-    bool needs_output=!fi || (e->previous && !hold && local_interp_n > 0);
+    bool fi_ready = !fi || (e->stream != NULL);
+    bool needs_output=!fi || (fi_ready && e->previous && !hold && local_interp_n > 0);
     struct mp_image *out=NULL;
     struct mp_image *fi_outs[3]={NULL,NULL,NULL};
-    CVPixelBufferRef fused_prev_sr=NULL;
+    CVPixelBufferRef fused_curr_sr=NULL;
     int fi_out_count=0;
     if(needs_output) {
         phase=seconds();
@@ -500,20 +519,20 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             CVPixelBufferRef fi_bufs[3]={NULL,NULL,NULL};
             int got = 0;
             if (e->sr_stream && e->sr_mode == 1) {
-                got = iive_apple_process_fi_metalfx(e->stream, e->sr_stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, true, split, &fused_prev_sr, fi_bufs, local_interp_n);
+                got = iive_apple_process_fi_metalfx(e->stream, e->sr_stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, true, split, &fused_curr_sr, fi_bufs, local_interp_n);
             } else {
                 got = iive_apple_process_fi_ex(e->stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, fi_bufs, local_interp_n);
                 if (got == local_interp_n && e->sr_stream && (e->sr_mode == 2 || e->sr_mode == 3)) {
                     CVPixelBufferRef batch_in[4] = {NULL, NULL, NULL, NULL};
                     CVPixelBufferRef batch_out[4] = {NULL, NULL, NULL, NULL};
                     int batch_n = 0;
-                    batch_in[batch_n++] = e->previous_pixels;
                     for (int k = 0; k < got; k++) batch_in[batch_n++] = fi_bufs[k];
+                    batch_in[batch_n++] = input;
                     int sr_got = iive_fsr_process_batch(e->sr_stream, batch_in, batch_n, 0, split, batch_out);
                     for (int k = 0; k < got; k++) { if (fi_bufs[k]) CVPixelBufferRelease(fi_bufs[k]); fi_bufs[k] = NULL; }
                     if (sr_got == batch_n) {
-                        fused_prev_sr = batch_out[0];
-                        for (int k = 0; k < got; k++) fi_bufs[k] = batch_out[k + 1];
+                        for (int k = 0; k < got; k++) fi_bufs[k] = batch_out[k];
+                        fused_curr_sr = batch_out[got];
                     } else {
                         for (int k = 0; k < sr_got; k++) if (batch_out[k]) CVPixelBufferRelease(batch_out[k]);
                         got = 0;
@@ -522,7 +541,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             }
             e->model_ms=(seconds()-phase)*1000;phase=seconds();
             if(job_canceled(p,generation)){
-                if(fused_prev_sr) CVPixelBufferRelease(fused_prev_sr);
+                if(fused_curr_sr) CVPixelBufferRelease(fused_curr_sr);
                 for(int k=0;k<got;k++) if(fi_bufs[k]) CVPixelBufferRelease(fi_bufs[k]);
                 if(input)CVPixelBufferRelease(input);mp_frame_unref(&frame);return;
             }
@@ -613,46 +632,101 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool missing_output = needs_output && (fi ? (fi_out_count != local_interp_n) : (!out));
     if(missing_output || e->bad>=8) {
         bool error=missing_output; talloc_free(out);
-        if(fused_prev_sr) CVPixelBufferRelease(fused_prev_sr);
+        if(fused_curr_sr) CVPixelBufferRelease(fused_curr_sr);
         for(int k=0;k<3;k++) talloc_free(fi_outs[k]);
         if(input)CVPixelBufferRelease(input);tail(e,b);clear_engine(e,true);
         e->fallback=true;e->state=error?"error-bypass":"degraded";append(b,frame,false);return;
     }
     if(fi) {
-        if(e->previous) {
-            double prev_pts = e->previous->pts;
-            double step = (img->pts - prev_pts) / (double)local_mult;
-            double eff_in_fps = (isfinite(dt) && dt >= 0.005 && dt <= 0.5) ? (1.0 / dt) : img->nominal_fps;
+        if(!fi_ready || !e->previous) {
+            // Zero-wait Frame-0 & warming passthrough: display immediately (with single-frame SR if fused)
+            // while VTFrameProcessor warms asynchronously in the background.
+            if (e->previous) {
+                if (!e->prev_emitted) tail(e, b);
+                else { TA_FREEP(&e->previous); e->prev_emitted = false; }
+            }
+            CVPixelBufferRef emit_pb = e->sr_stream ? fused_sr_single(e, input, split) : NULL;
+            if (!emit_pb) emit_pb = CVPixelBufferRetain(input);
+            struct mp_image *out_curr = iive_surface_wrap(emit_pb, img);
+            if (out_curr) append(b, (struct mp_frame){MP_FRAME_VIDEO, out_curr}, false);
+            if(e->previous_pixels) CVPixelBufferRelease(e->previous_pixels);
+            e->previous_pixels = input;
+            e->previous = img;
+            e->prev_emitted = true;
+            if(has_curr_sig){memcpy(e->prev_sig,curr_sig,384);e->has_prev_sig=true;}
+            else{e->has_prev_sig=false;}
+            e->state = fi_ready ? "active" : "warming";
+            return;
+        }
+        double prev_pts = e->previous->pts;
+        double step = (img->pts - prev_pts) / (double)local_mult;
+        double eff_in_fps = (isfinite(dt) && dt >= 0.005 && dt <= 0.5) ? (1.0 / dt) : img->nominal_fps;
+        if (e->sr_stream && !fused_curr_sr) {
+            fused_curr_sr = fused_sr_single(e, input, split);
+        }
+        struct mp_image *hold_template = (dup && !cut && !backstep_preroll) ? img : (e->previous ? e->previous : img);
+        if (!e->prev_emitted) {
             e->previous->nominal_fps = eff_in_fps * local_mult;
             e->previous->pkt_duration = step;
-            struct mp_image *template_img = e->previous;
-            if (e->sr_stream && !fused_prev_sr) {
-                fused_prev_sr = fused_sr_single(e, e->previous_pixels, split);
+            CVPixelBufferRef prev_sr = e->sr_stream ? fused_sr_single(e, e->previous_pixels, split) : NULL;
+            CVPixelBufferRef hold_prev_sr = (hold && !(dup && !cut && !backstep_preroll) && prev_sr) ? CVPixelBufferRetain(prev_sr) : NULL;
+            tail_with_pixels(e, b, prev_sr);
+            CVPixelBufferRef hold_pixels = NULL;
+            if (hold) {
+                hold_pixels = hold_prev_sr ? hold_prev_sr
+                    : ((dup && !cut && !backstep_preroll && fused_curr_sr) ? CVPixelBufferRetain(fused_curr_sr)
+                    : (e->sr_stream ? fused_sr_single(e, e->previous_pixels, split) : CVPixelBufferRetain(e->previous_pixels)));
+            } else if (hold_prev_sr) {
+                CVPixelBufferRelease(hold_prev_sr);
             }
-            CVPixelBufferRef hold_pixels = fused_prev_sr ? fused_prev_sr : e->previous_pixels;
-            struct mp_image *emitted_inter[3] = {NULL, NULL, NULL};
             for(int k=0;k<local_interp_n;k++) {
                 double fpts = prev_pts + step * (double)(k + 1);
-                struct mp_image *inter = hold ? iive_surface_wrap(CVPixelBufferRetain(hold_pixels), template_img) : fi_outs[k];
+                struct mp_image *inter = hold ? (hold_pixels ? iive_surface_wrap(CVPixelBufferRetain(hold_pixels), hold_template) : NULL) : fi_outs[k];
                 if(inter) {
                     inter->pts = fpts;
                     inter->dts = MP_NOPTS_VALUE;
                     inter->nominal_fps = eff_in_fps * local_mult;
                     inter->pkt_duration = step;
+                    append(b,(struct mp_frame){MP_FRAME_VIDEO,inter},!hold);
                 }
-                emitted_inter[k] = inter;
             }
-            tail_with_pixels(e, b, fused_prev_sr);
-            fused_prev_sr = NULL;
+            if (hold_pixels) CVPixelBufferRelease(hold_pixels);
+        } else {
+            CVPixelBufferRef hold_pixels = NULL;
+            if (hold) {
+                if (dup && !cut && !backstep_preroll && fused_curr_sr) {
+                    hold_pixels = CVPixelBufferRetain(fused_curr_sr);
+                } else if (e->sr_stream) {
+                    hold_pixels = fused_sr_single(e, e->previous_pixels, split);
+                }
+                if (!hold_pixels && e->previous_pixels) {
+                    hold_pixels = CVPixelBufferRetain(e->previous_pixels);
+                }
+            }
             for(int k=0;k<local_interp_n;k++) {
-                if(emitted_inter[k]) append(b,(struct mp_frame){MP_FRAME_VIDEO,emitted_inter[k]},!hold);
+                double fpts = prev_pts + step * (double)(k + 1);
+                struct mp_image *inter = hold ? (hold_pixels ? iive_surface_wrap(CVPixelBufferRetain(hold_pixels), hold_template) : NULL) : fi_outs[k];
+                if(inter) {
+                    inter->pts = fpts;
+                    inter->dts = MP_NOPTS_VALUE;
+                    inter->nominal_fps = eff_in_fps * local_mult;
+                    inter->pkt_duration = step;
+                    append(b,(struct mp_frame){MP_FRAME_VIDEO,inter},!hold);
+                }
             }
-        } else if (fused_prev_sr) {
-            CVPixelBufferRelease(fused_prev_sr);
-            fused_prev_sr = NULL;
+            if (hold_pixels) CVPixelBufferRelease(hold_pixels);
+            TA_FREEP(&e->previous);
+        }
+        CVPixelBufferRef curr_pb = fused_curr_sr ? fused_curr_sr : CVPixelBufferRetain(input);
+        fused_curr_sr = NULL;
+        struct mp_image *out_curr = iive_surface_wrap(curr_pb, img);
+        if (out_curr) {
+            out_curr->nominal_fps = eff_in_fps * local_mult;
+            out_curr->pkt_duration = step;
+            append(b, (struct mp_frame){MP_FRAME_VIDEO, out_curr}, false);
         }
         if(e->previous_pixels)CVPixelBufferRelease(e->previous_pixels);
-        e->previous_pixels=input;e->previous=img;
+        e->previous_pixels=input;e->previous=img;e->prev_emitted=true;
         if(has_curr_sig){memcpy(e->prev_sig,curr_sig,384);e->has_prev_sig=true;}
         else{e->has_prev_sig=false;}
         e->state=backstep_preroll?"backstep-preroll":cut?"scene-cut-hold":dup?"duplicate-hold":(fi_out_count>0)?"active":"warming";

@@ -11,6 +11,9 @@ void *iive_apple_create_metalfx(int width, int height, float scale, int is_10bit
 void *iive_apple_create_fi(int width, int height, int multiplier);
 void *iive_apple_create_fi_ex(int width, int height, int multiplier, int quality);
 void *iive_apple_create_fi_hdr(int width, int height, int multiplier, int quality, int is_10bit);
+// Non-blocking warm-cache pickup for FI: returns handle immediately if warm (*out_state=1),
+// kicks off background prewarm and returns NULL (*out_state=0) while warming, or *out_state=-1 on failure.
+void *iive_apple_try_acquire_fi_hdr(int width, int height, int multiplier, int quality, int is_10bit, int *out_state);
 CVPixelBufferRef iive_apple_input(void *handle);
 CVPixelBufferRef iive_apple_process(void *handle, CVPixelBufferRef current,
                                   CVPixelBufferRef previous, double pts, double previous_pts);
@@ -27,8 +30,8 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current,
 int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
                                   CVPixelBufferRef current, CVPixelBufferRef previous,
                                   double pts, double previous_pts, bool random_access,
-                                  bool include_prev, float split,
-                                  CVPixelBufferRef *out_prev,
+                                  bool include_curr, float split,
+                                  CVPixelBufferRef *out_curr,
                                   CVPixelBufferRef *outputs, int max_outputs);
 void iive_apple_trim(void *handle);
 void iive_apple_destroy(void *handle);

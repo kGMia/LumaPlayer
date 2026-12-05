@@ -171,6 +171,25 @@ private enum FSRExecutableCache {
             shouldSerialize = true
         }
 
+        if shouldSerialize, #available(macOS 14.0, *), let dir = cacheDirectory, let pkgURL = packageURL(for: key) {
+            // Serialize synchronously into a temp package before returning `compiled` for inference
+            // so `serialize(package:)` never races `encode(to:)` and partial writes cannot corrupt cache.
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: pkgURL.path) {
+                let tmpURL = dir.appendingPathComponent(pkgURL.lastPathComponent + ".\(UUID().uuidString.prefix(8)).tmp", isDirectory: true)
+                let serDesc = MPSGraphExecutableSerializationDescriptor()
+                serDesc.append = false
+                compiled.serialize(package: tmpURL, descriptor: serDesc)
+                if !fm.fileExists(atPath: pkgURL.path) {
+                    try? fm.moveItem(at: tmpURL, to: pkgURL)
+                } else {
+                    try? fm.removeItem(at: tmpURL)
+                }
+                diskQueue.async { pruneDiskCacheIfNeeded() }
+            }
+        }
+
         lock.lock()
         if entries[key] == nil {
             entries[key] = compiled
@@ -182,18 +201,6 @@ private enum FSRExecutableCache {
         }
         let resolved = entries[key] ?? compiled
         lock.unlock()
-
-        if shouldSerialize, #available(macOS 14.0, *), let dir = cacheDirectory, let pkgURL = packageURL(for: key) {
-            diskQueue.async {
-                let fm = FileManager.default
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                guard !fm.fileExists(atPath: pkgURL.path) else { return }
-                let serDesc = MPSGraphExecutableSerializationDescriptor()
-                serDesc.append = false
-                resolved.serialize(package: pkgURL, descriptor: serDesc)
-                pruneDiskCacheIfNeeded()
-            }
-        }
         return resolved
     }
 }

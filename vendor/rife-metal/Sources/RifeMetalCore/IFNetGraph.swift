@@ -141,11 +141,12 @@ public final class IFNetGraph {
         }
 
         let disableAutoLayout = ProcessInfo.processInfo.environment["IIVE_RIFE_DISABLE_AUTO_LAYOUT"] == "1"
+        let cacheEnabled = ProcessInfo.processInfo.environment["IIVE_RIFE_DISABLE_COMPILED_CACHE"] != "1"
+        let diskCacheEnabled = cacheEnabled && ProcessInfo.processInfo.environment["IIVE_RIFE_DISABLE_DISK_CACHE"] != "1"
         // Limit idle retention to one small inference shape and a bounded model
         // artifact. MPSGraph doesn't expose complete executable memory accounting;
         // these are admission limits, not a claim of an exact byte footprint.
-        let eligible = IFNetCompilationKey.accepts(width:intW, height:intH, modelBytes:weights.artifactByteCount) &&
-            ProcessInfo.processInfo.environment["IIVE_RIFE_DISABLE_COMPILED_CACHE"] != "1"
+        let eligible = cacheEnabled && IFNetCompilationKey.accepts(width:intW, height:intH, modelBytes:weights.artifactByteCount)
         var cachedProgram: IFNetCompiledProgram?
         if eligible {
             let key = IFNetCompilationKey(device:ObjectIdentifier(context.device),
@@ -154,6 +155,23 @@ public final class IFNetGraph {
             let checkout = IFNetCompiledProgram.cache.take(key)
             compilationKey = key; compilationTicket = checkout.ticket
             cachedProgram = checkout.value
+        }
+        let diskKey = IFNetDiskCache.DiskKey(
+            deviceID: context.device.registryID,
+            modelDigest: weights.compilationDigest,
+            width: width,
+            height: height,
+            scale: internalScale,
+            scaleList: weights.header.scaleList,
+            replacesStageMask: weights.header.replacesStageMask,
+            disableAutoLayout: disableAutoLayout
+        )
+        if cachedProgram == nil, diskCacheEnabled {
+            cachedProgram = IFNetDiskCache.load(
+                key: diskKey,
+                device: context.device,
+                descriptor: Self.compilationDescriptor(disableAutoLayout: disableAutoLayout)
+            )
         }
         let compileStart = ProcessInfo.processInfo.systemUptime
         if let cachedProgram {
@@ -203,6 +221,9 @@ public final class IFNetGraph {
             )
             compiledProgram = IFNetCompiledProgram(device:context.device, encoder:encoderExecutable,
                 stages:stageExecutables, flow:addFlowExecutable, mask:addMaskExecutable)
+            if diskCacheEnabled {
+                IFNetDiskCache.save(program: compiledProgram, key: diskKey)
+            }
         }
         preparationTiming.compileMS = compilationCacheHit ? 0 : (ProcessInfo.processInfo.systemUptime - compileStart) * 1000
         let probeStart = ProcessInfo.processInfo.systemUptime
@@ -450,7 +471,11 @@ public final class IFNetGraph {
                               targetTensors: [flow, mask, feat],
                               targetOperations: nil,
                               compilationDescriptor: Self.compilationDescriptor(disableAutoLayout:disableAutoLayout))
-        return CompiledStage(executable: exec, inputTensors: orderedInputs)
+        let feedOrder = exec.feedTensors ?? orderedInputs
+        let feedIndices: [Int] = feedOrder.map { feedTensor in
+            orderedInputs.firstIndex { $0 === feedTensor }!
+        }
+        return CompiledStage(executable: exec, feedIndices: feedIndices)
     }
 
     // MARK: - Inference orchestration
@@ -671,39 +696,21 @@ public final class IFNetGraph {
                 outFeatTD = featIsInSlotA ? featAccTD_B : featAccTD_A
             }
 
-            // Build the input table for this stage's executable.
-            let allInputPairs: [(MPSGraphTensor, MPSGraphTensorData)]
+            // Build the ordered input table for this stage's executable (index-mapped for disk-cached executables).
+            let orderedData: [MPSGraphTensorData]
             if i == 0 {
                 // Stage 0 inputs: [img0, img1, f0, f1, t]
-                allInputPairs = [
-                    (stage.inputTensors[0], img0IntTD),   // img0
-                    (stage.inputTensors[1], img1IntTD),   // img1
-                    (stage.inputTensors[2], f0TD),         // f0
-                    (stage.inputTensors[3], f1TD),         // f1
-                    (stage.inputTensors[4], tTD),          // t
-                ]
+                orderedData = [img0IntTD, img1IntTD, f0TD, f1TD, tTD]
             } else {
                 // Stage i>0 inputs: [img0, img1, t, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
-                // (img0/img1 are in orderedInputs but not fed to blockInput for i>0 — they are
-                //  still included in the feeds dict as they appear in orderedInputs.)
-                allInputPairs = [
-                    (stage.inputTensors[0], img0IntTD),    // img0 (unused in graph, satisfies feeds dict)
-                    (stage.inputTensors[1], img1IntTD),    // img1 (unused in graph, satisfies feeds dict)
-                    (stage.inputTensors[2], tTD),           // t
-                    (stage.inputTensors[3], warped0IntTD!), // warped0
-                    (stage.inputTensors[4], warped1IntTD!), // warped1
-                    (stage.inputTensors[5], wf0TD),         // wf0
-                    (stage.inputTensors[6], wf1TD),         // wf1
-                    (stage.inputTensors[7], accMaskTD!),    // prevMask
-                    (stage.inputTensors[8], accFeatTD!),    // prevFeat
-                    (stage.inputTensors[9], accFlowTD!),    // prevFlow
+                orderedData = [
+                    img0IntTD, img1IntTD, tTD,
+                    warped0IntTD!, warped1IntTD!,
+                    wf0TD, wf1TD,
+                    accMaskTD!, accFeatTD!, accFlowTD!,
                 ]
             }
-
-            let feedOrder = stage.executable.feedTensors ?? stage.inputTensors
-            let inputs: [MPSGraphTensorData] = feedOrder.map { feedTensor in
-                allInputPairs.first { $0.0 === feedTensor }!.1
-            }
+            let inputs: [MPSGraphTensorData] = stage.feedIndices.map { orderedData[$0] }
 
             if i == 0 {
                 // Stage 0: write directly into accumulator slot A.
@@ -1212,34 +1219,18 @@ public final class IFNetGraph {
                     outFeatTD = featIsInSlotA ? featAccTD_B : featAccTD_A
                 }
 
-                let allInputPairs: [(MPSGraphTensor, MPSGraphTensorData)]
+                let orderedData: [MPSGraphTensorData]
                 if i == 0 {
-                    allInputPairs = [
-                        (stage.inputTensors[0], img0IntTD),   // img0 (prev)
-                        (stage.inputTensors[1], img1IntTD),   // img1 (curr)
-                        (stage.inputTensors[2], f0TD),         // f0 (prev feat)
-                        (stage.inputTensors[3], f1TD),         // f1 (curr feat)
-                        (stage.inputTensors[4], tTD),          // t
-                    ]
+                    orderedData = [img0IntTD, img1IntTD, f0TD, f1TD, tTD]
                 } else {
-                    allInputPairs = [
-                        (stage.inputTensors[0], img0IntTD),    // img0 (unused in graph)
-                        (stage.inputTensors[1], img1IntTD),    // img1 (unused in graph)
-                        (stage.inputTensors[2], tTD),           // t
-                        (stage.inputTensors[3], warped0IntTD!), // warped0
-                        (stage.inputTensors[4], warped1IntTD!), // warped1
-                        (stage.inputTensors[5], wf0TD),         // wf0
-                        (stage.inputTensors[6], wf1TD),         // wf1
-                        (stage.inputTensors[7], accMaskTD!),    // prevMask
-                        (stage.inputTensors[8], accFeatTD!),    // prevFeat
-                        (stage.inputTensors[9], accFlowTD!),    // prevFlow
+                    orderedData = [
+                        img0IntTD, img1IntTD, tTD,
+                        warped0IntTD!, warped1IntTD!,
+                        wf0TD, wf1TD,
+                        accMaskTD!, accFeatTD!, accFlowTD!,
                     ]
                 }
-
-                let feedOrder = stage.executable.feedTensors ?? stage.inputTensors
-                let inputs: [MPSGraphTensorData] = feedOrder.map { feedTensor in
-                    allInputPairs.first { $0.0 === feedTensor }!.1
-                }
+                let inputs: [MPSGraphTensorData] = stage.feedIndices.map { orderedData[$0] }
 
                 if i == 0 {
                     _ = stage.executable.encode(to: mpsCB,

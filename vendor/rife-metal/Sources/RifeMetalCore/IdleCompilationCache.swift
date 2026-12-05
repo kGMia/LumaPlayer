@@ -89,7 +89,7 @@ struct IFNetCompilationKey: Hashable {
 
 struct IFNetCompiledStage {
     let executable: MPSGraphExecutable
-    let inputTensors: [MPSGraphTensor]
+    let feedIndices: [Int]
 }
 
 /// Compiled code/constants only: no command queue, frames, tensor data, texture
@@ -104,5 +104,154 @@ final class IFNetCompiledProgram {
     init(device: MTLDevice, encoder: MPSGraphExecutable, stages: [IFNetCompiledStage],
          flow: MPSGraphExecutable, mask: MPSGraphExecutable?) {
         self.device=device; self.encoder=encoder; self.stages=stages; self.flow=flow; self.mask=mask
+    }
+}
+
+/// Persistent `.mpsgraphpackage` disk cache for compiled IFNet programs.
+/// Eliminates multi-second MPSGraph recompilation on cold launch across all resolutions.
+enum IFNetDiskCache {
+    struct DiskKey {
+        let deviceID: UInt64
+        let modelDigest: String
+        let width: Int
+        let height: Int
+        let scale: Double
+        let scaleList: [Int]
+        let replacesStageMask: Bool
+        let disableAutoLayout: Bool
+    }
+
+    private struct Manifest: Codable {
+        let version: Int
+        let stageFeedIndices: [[Int]]
+        let hasMask: Bool
+    }
+
+    private static let manifestVersion = 1
+    private static let maxDiskPrograms = 8
+    private static let diskQueue = DispatchQueue(label: "org.iive.rife.diskcache", qos: .utility)
+
+    private static var cacheDirectory: URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.lumaplayer.app"
+        return caches.appendingPathComponent(bundleID, isDirectory: true)
+            .appendingPathComponent("mpsgraph", isDirectory: true)
+            .appendingPathComponent("rife", isDirectory: true)
+    }
+
+    private static func programDirectory(for key: DiskKey) -> URL? {
+        guard let dir = cacheDirectory else { return nil }
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osTag = "\(osVer.majorVersion)_\(osVer.minorVersion)_\(osVer.patchVersion)"
+        let digestPrefix = String(key.modelDigest.prefix(12))
+        let scaleTag = Int((key.scale * 100.0).rounded())
+        let scalesJoined = key.scaleList.map(String.init).joined(separator: "-")
+        let flags = "rm\(key.replacesStageMask ? 1 : 0)_al\(key.disableAutoLayout ? 0 : 1)"
+        let name = "rife_\(key.width)x\(key.height)_s\(scaleTag)_sl\(scalesJoined)_\(flags)_dev\(key.deviceID)_os\(osTag)_\(digestPrefix)"
+        return dir.appendingPathComponent(name, isDirectory: true)
+    }
+
+    private static func pruneIfNeeded() {
+        guard let dir = cacheDirectory else { return }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let entries = urls.filter { url in
+            url.lastPathComponent.hasPrefix("rife_") && !url.lastPathComponent.hasSuffix(".tmp")
+        }
+        guard entries.count > maxDiskPrograms else { return }
+        let sorted = entries.sorted {
+            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return a < b
+        }
+        for old in sorted.prefix(entries.count - maxDiskPrograms) {
+            try? fm.removeItem(at: old)
+        }
+    }
+
+    static func load(key: DiskKey, device: MTLDevice, descriptor: MPSGraphCompilationDescriptor) -> IFNetCompiledProgram? {
+        guard #available(macOS 14.0, *),
+              let progDir = programDirectory(for: key) else { return nil }
+        let fm = FileManager.default
+        let manifestURL = progDir.appendingPathComponent("manifest.json")
+        guard fm.fileExists(atPath: manifestURL.path),
+              let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+              manifest.version == manifestVersion,
+              manifest.stageFeedIndices.count == key.scaleList.count,
+              manifest.hasMask == !key.replacesStageMask else {
+            return nil
+        }
+
+        let encURL = progDir.appendingPathComponent("encoder.mpsgraphpackage", isDirectory: true)
+        let flowURL = progDir.appendingPathComponent("addFlow.mpsgraphpackage", isDirectory: true)
+        guard fm.fileExists(atPath: encURL.path), fm.fileExists(atPath: flowURL.path) else { return nil }
+        let encoder = MPSGraphExecutable(package: encURL, descriptor: descriptor)
+        let flow = MPSGraphExecutable(package: flowURL, descriptor: descriptor)
+
+        var stages: [IFNetCompiledStage] = []
+        stages.reserveCapacity(key.scaleList.count)
+        for i in 0..<key.scaleList.count {
+            let stageURL = progDir.appendingPathComponent("stage_\(i).mpsgraphpackage", isDirectory: true)
+            guard fm.fileExists(atPath: stageURL.path) else { return nil }
+            let stageExec = MPSGraphExecutable(package: stageURL, descriptor: descriptor)
+            stages.append(IFNetCompiledStage(executable: stageExec, feedIndices: manifest.stageFeedIndices[i]))
+        }
+
+        var mask: MPSGraphExecutable? = nil
+        if manifest.hasMask {
+            let maskURL = progDir.appendingPathComponent("addMask.mpsgraphpackage", isDirectory: true)
+            guard fm.fileExists(atPath: maskURL.path) else { return nil }
+            mask = MPSGraphExecutable(package: maskURL, descriptor: descriptor)
+        }
+
+        // Touch directory mtime for LRU pruning.
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: progDir.path)
+        return IFNetCompiledProgram(device: device, encoder: encoder, stages: stages, flow: flow, mask: mask)
+    }
+
+    /// Serializes compiled executables before any inference/probe encoding runs on them
+    /// (`MPSGraphExecutable` is single-owner and must not serialize concurrently with `encode(to:)`),
+    /// then prunes older entries asynchronously on `diskQueue`.
+    static func save(program: IFNetCompiledProgram, key: DiskKey) {
+        guard #available(macOS 14.0, *),
+              let rootDir = cacheDirectory,
+              let finalDir = programDirectory(for: key) else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        guard !fm.fileExists(atPath: finalDir.path) else { return }
+        let manifest = Manifest(
+            version: manifestVersion,
+            stageFeedIndices: program.stages.map(\.feedIndices),
+            hasMask: program.mask != nil
+        )
+        let tmpDir = rootDir.appendingPathComponent(finalDir.lastPathComponent + ".\(UUID().uuidString.prefix(8)).tmp", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            let serDesc = MPSGraphExecutableSerializationDescriptor()
+            serDesc.append = false
+            program.encoder.serialize(package: tmpDir.appendingPathComponent("encoder.mpsgraphpackage", isDirectory: true), descriptor: serDesc)
+            for (i, stage) in program.stages.enumerated() {
+                stage.executable.serialize(package: tmpDir.appendingPathComponent("stage_\(i).mpsgraphpackage", isDirectory: true), descriptor: serDesc)
+            }
+            program.flow.serialize(package: tmpDir.appendingPathComponent("addFlow.mpsgraphpackage", isDirectory: true), descriptor: serDesc)
+            if let mask = program.mask {
+                mask.serialize(package: tmpDir.appendingPathComponent("addMask.mpsgraphpackage", isDirectory: true), descriptor: serDesc)
+            }
+            let manifestData = try JSONEncoder().encode(manifest)
+            try manifestData.write(to: tmpDir.appendingPathComponent("manifest.json"), options: .atomic)
+            if !fm.fileExists(atPath: finalDir.path) {
+                try fm.moveItem(at: tmpDir, to: finalDir)
+            } else {
+                try? fm.removeItem(at: tmpDir)
+            }
+            diskQueue.async { pruneIfNeeded() }
+        } catch {
+            try? fm.removeItem(at: tmpDir)
+        }
     }
 }

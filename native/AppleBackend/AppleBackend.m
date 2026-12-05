@@ -621,9 +621,15 @@ static void *create_apple_engine(int w, int h, int fi, float scale, int multipli
         } else {
             BOOL lowLatencyOK = NO;
             if (@available(macOS 26.0, *)) {
-                if ([VTLowLatencyFrameInterpolationConfiguration isSupported] &&
-                    MAX(w,h) <= [VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1] &&
-                    (int64_t)w*h <= [VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1]) {
+                BOOL dimsSupported = NO;
+                if (@available(macOS 27.0, *)) {
+                    dimsSupported = [VTLowLatencyFrameInterpolationConfiguration isSupported] &&
+                        MAX(w,h) <= [VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1] &&
+                        (int64_t)w*h <= [VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];
+                } else {
+                    dimsSupported = [VTLowLatencyFrameInterpolationConfiguration isSupported] && w <= 8192 && h <= 4320;
+                }
+                if (dimsSupported) {
                     config = [[VTLowLatencyFrameInterpolationConfiguration alloc]
                         initWithFrameWidth:w frameHeight:h numberOfInterpolatedFrames:(mult - 1)];
                     lowLatencyOK = (config != nil);
@@ -781,41 +787,88 @@ void *iive_apple_create_fi_hdr(int w, int h, int multiplier, int quality, int is
     return create_apple_engine(w, h, 1, 1.0f, multiplier, quality, is_10bit != 0);
 }
 
-// Single-flight, background-QoS prewarm for an upcoming resolution (e.g. next playlist item).
-// Never runs concurrently, skips if already warm, and flushes pixel buffer pools immediately.
-static _Atomic(bool) g_prewarm_in_flight = false;
-void iive_apple_prewarm_fi_hdr(int w, int h, int multiplier, int quality, int is_10bit) {
-    if (w < 64 || h < 64 || (w & 1) || (h & 1) || w > 3840 || h > 2160) return;
+// Single-flight async prewarm for upcoming or first-frame FI sessions.
+// Tracks failed keys so unsupported configurations immediately report failure.
+static NSMutableSet<NSString *> *failed_prewarm_keys(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+static NSMutableSet<NSString *> *in_flight_prewarm_keys(void) {
+    static NSMutableSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ set = [NSMutableSet set]; });
+    return set;
+}
+static void schedule_fi_prewarm(int w, int h, int multiplier, int quality, int is_10bit, dispatch_qos_class_t qos) {
+    if (w < 64 || h < 64 || (w & 1) || (h & 1) || w > 8192 || h > 4320) return;
     BOOL b10 = (is_10bit != 0);
     int mult = (multiplier == 4) ? 4 : 2;
     int q = (quality >= 2) ? 2 : (quality == 1 ? 1 : 0);
     if (b10 && q == 0) q = 1;
     NSString *key = [NSString stringWithFormat:@"%dx%d|fi=1|s=100|m=%d|q=%d|b10=%d", w, h, mult, q, b10 ? 1 : 0];
     if (has_warm_engine(key)) return;
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&g_prewarm_in_flight, &expected, true)) return;
+    NSMutableSet<NSString *> *failed = failed_prewarm_keys();
+    @synchronized(failed) {
+        if ([failed containsObject:key]) return;
+    }
+    NSMutableSet<NSString *> *inFlight = in_flight_prewarm_keys();
+    @synchronized(inFlight) {
+        if ([inFlight containsObject:key] || inFlight.count >= 4) return;
+        [inFlight addObject:key];
+    }
     static dispatch_queue_t prewarmQueue = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         prewarmQueue = dispatch_queue_create("org.iive.apple.prewarm", attr);
     });
-    dispatch_async(prewarmQueue, ^{
+    dispatch_block_t work = dispatch_block_create_with_qos_class(0, qos, 0, ^{
         @autoreleasepool {
             if (!has_warm_engine(key)) {
                 void *handle = create_apple_engine(w, h, 1, 1.0f, mult, q, b10);
                 if (handle) {
-                    // iive_apple_destroy trims pools and parks the warm session into warm_engine_cache.
                     iive_apple_destroy(handle);
+                } else {
+                    @synchronized(failed) { [failed addObject:key]; }
                 }
             }
-            atomic_store(&g_prewarm_in_flight, false);
+            @synchronized(inFlight) { [inFlight removeObject:key]; }
         }
     });
+    dispatch_async(prewarmQueue, work);
+}
+void iive_apple_prewarm_fi_hdr(int w, int h, int multiplier, int quality, int is_10bit) {
+    schedule_fi_prewarm(w, h, multiplier, quality, is_10bit, QOS_CLASS_BACKGROUND);
 }
 void iive_apple_prewarm_fi(int w, int h, int multiplier, int quality) {
-    iive_apple_prewarm_fi_hdr(w, h, multiplier, quality, 0);
+    schedule_fi_prewarm(w, h, multiplier, quality, 0, QOS_CLASS_BACKGROUND);
 }
+void *iive_apple_try_acquire_fi_hdr(int w, int h, int multiplier, int quality, int is_10bit, int *out_state) { @autoreleasepool {
+    if (out_state) *out_state = -1;
+    if (w < 64 || h < 64 || (w & 1) || (h & 1) || w > 8192 || h > 4320) return NULL;
+    BOOL b10 = (is_10bit != 0);
+    int mult = (multiplier == 4) ? 4 : 2;
+    int q = (quality >= 2) ? 2 : (quality == 1 ? 1 : 0);
+    if (b10 && q == 0) q = 1;
+    NSString *key = [NSString stringWithFormat:@"%dx%d|fi=1|s=100|m=%d|q=%d|b10=%d", w, h, mult, q, b10 ? 1 : 0];
+    AppleEngine *warm = pop_warm_engine(key);
+    if (warm) {
+        if (out_state) *out_state = 1;
+        return (__bridge_retained void *)warm;
+    }
+    NSMutableSet<NSString *> *failed = failed_prewarm_keys();
+    @synchronized(failed) {
+        if ([failed containsObject:key]) {
+            if (out_state) *out_state = -1;
+            return NULL;
+        }
+    }
+    schedule_fi_prewarm(w, h, multiplier, quality, is_10bit, QOS_CLASS_USER_INITIATED);
+    if (out_state) *out_state = 0;
+    return NULL;
+}}
 
 CVPixelBufferRef iive_apple_input(void *handle) {
     if (!handle) return NULL;
@@ -847,13 +900,12 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
     CVPixelBufferRef ownedCurrRGBA = NULL;
     CVPixelBufferRef ownedPrevRGBA = NULL;
     CVPixelBufferPoolRef destPool = engine.usesRGBA16F ? engine.frcOutputs : engine.outputs;
+    BOOL prevCached = NO;
+    AppleMetalBridge *bridge = engine.usesRGBA16F ? [AppleMetalBridge shared] : nil;
 
-    id<MTLCommandBuffer> inCmd = nil;
     if (engine.usesRGBA16F) {
-        AppleMetalBridge *bridge = [AppleMetalBridge shared];
         if (!bridge || !engine.textureCache) return 0;
-
-        BOOL prevCached = (engine.cachedNV12 == previous && engine.cachedRGBA != NULL);
+        prevCached = (engine.cachedNV12 == previous && engine.cachedRGBA != NULL);
         if (prevCached) {
             procPrev = engine.cachedRGBA;
         } else {
@@ -862,35 +914,11 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
             }
             procPrev = ownedPrevRGBA;
         }
-
         if (CVPixelBufferPoolCreatePixelBuffer(NULL, engine.frcInputs, &ownedCurrRGBA) != kCVReturnSuccess || !ownedCurrRGBA) {
             if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
             return 0;
         }
         procCurr = ownedCurrRGBA;
-
-        inCmd = [bridge.queue commandBuffer];
-        if (!inCmd) {
-            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
-            CVPixelBufferRelease(ownedCurrRGBA);
-            return 0;
-        }
-        uint32_t matrixCode = detectYCbCrMatrixCode(current);
-        BOOL ok = YES;
-        if (!prevCached) {
-            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, inCmd, previous, procPrev, detectYCbCrMatrixCode(previous));
-        }
-        if (ok) {
-            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, inCmd, current, procCurr, matrixCode);
-        }
-        if (!ok) {
-            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
-            CVPixelBufferRelease(ownedCurrRGBA);
-            return 0;
-        }
-        // Commit input color conversion immediately so GPU executes in parallel with
-        // CPU-side output pool allocation and VTFrameProcessorParameters construction.
-        [inCmd commit];
         CVBufferPropagateAttachments(previous, procPrev);
         CVBufferPropagateAttachments(current, procCurr);
     }
@@ -900,7 +928,6 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
     NSMutableArray<VTFrameProcessorFrame *> *dests = [NSMutableArray arrayWithCapacity:genCount];
     for (int i = 0; i < genCount; i++) {
         if (CVPixelBufferPoolCreatePixelBuffer(NULL, destPool, &bufs[i]) || !bufs[i]) {
-            if (inCmd) [inCmd waitUntilCompleted];
             for (int j = 0; j < i; j++) if (bufs[j]) CVPixelBufferRelease(bufs[j]);
             if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
             if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
@@ -937,93 +964,79 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
              interpolationPhase:phases
               destinationFrames:dests];
     }
-
-    if (inCmd) {
-        [inCmd waitUntilCompleted];
-        if (inCmd.status != MTLCommandBufferStatusCompleted) {
-            for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
-            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
-            if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
-            return 0;
-        }
-    }
-
-    engine.timingValid = NO;
-    double inGpuMs = (inCmd && inCmd.GPUEndTime > inCmd.GPUStartTime) ? (inCmd.GPUEndTime - inCmd.GPUStartTime) * 1000.0 : 0.0;
-    CFAbsoluteTime procStart = CFAbsoluteTimeGetCurrent();
-    NSError *error = nil;
-    if (!parameters || ![engine.processor processWithParameters:parameters error:&error]) {
-        NSLog(@"IIVE Apple FI frame failed: %@", error);
+    if (!parameters) {
         for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
         if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
         if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
         return 0;
     }
-    double procMs = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0;
 
-    engine.hasSubmitted = YES;
-    engine.processedPairs++;
-
-    // Map reqCount outputs evenly across genCount generated frames.
-    CVPixelBufferRef selected[3] = {NULL, NULL, NULL};
-    BOOL used[3] = {NO, NO, NO};
+    int selIdx[3] = {0, 0, 0};
     for (int i = 0; i < reqCount; i++) {
-        int idx = (reqCount == genCount) ? i
+        selIdx[i] = (reqCount == genCount) ? i
             : (reqCount == 1 ? (genCount / 2) : (i * (genCount - 1) / (reqCount - 1)));
-        selected[i] = bufs[idx];
-        used[idx] = YES;
-    }
-    for (int i = 0; i < genCount; i++) {
-        if (!used[i] && bufs[i]) {
-            CVPixelBufferRelease(bufs[i]);
-            bufs[i] = NULL;
-        }
     }
 
+    engine.timingValid = NO;
     if (engine.usesRGBA16F) {
+        // True single-MTLCommandBuffer pipeline: NV12/P010 -> RGBA16F -> VTFrameProcessor -> NV12/P010
+        // in one GPU submission with a single CPU wait (eliminates 2 intermediate sync stalls).
+        CVPixelBufferPoolRef outPool = ensureOutputPool(engine);
+        CVPixelBufferRef nv12Outs[3] = {NULL, NULL, NULL};
+        id<MTLCommandBuffer> cmd = outPool ? [bridge.queue commandBuffer] : nil;
+        BOOL ok = (cmd != nil);
+        uint32_t matrixCode = detectYCbCrMatrixCode(current);
+        if (ok && !prevCached) {
+            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, cmd, previous, procPrev, detectYCbCrMatrixCode(previous));
+        }
+        if (ok) {
+            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, cmd, current, procCurr, matrixCode);
+        }
+        if (ok) {
+            [engine.processor processWithCommandBuffer:cmd parameters:parameters];
+        }
+        for (int i = 0; i < reqCount && ok; i++) {
+            if (CVPixelBufferPoolCreatePixelBuffer(NULL, outPool, &nv12Outs[i]) != kCVReturnSuccess || !nv12Outs[i]) {
+                ok = NO;
+                break;
+            }
+            ok = encodeRGBA16FToNV12(bridge, engine.textureCache, cmd, bufs[selIdx[i]], nv12Outs[i], matrixCode);
+        }
+        double waitMs = 0.0, gpuMs = 0.0;
+        if (ok) {
+            [cmd commit];
+            CFAbsoluteTime waitStart = CFAbsoluteTimeGetCurrent();
+            [cmd waitUntilCompleted];
+            waitMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0;
+            ok = (cmd.status == MTLCommandBufferStatusCompleted && !cmd.error);
+            if (ok && cmd.GPUEndTime > cmd.GPUStartTime) {
+                gpuMs = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000.0;
+            } else if (!ok) {
+                NSLog(@"IIVE Apple FI single-CB failed: %@", cmd.error);
+            }
+        }
+        for (int i = 0; i < genCount; i++) {
+            if (bufs[i]) CVPixelBufferRelease(bufs[i]);
+        }
+        if (!ok) {
+            for (int i = 0; i < reqCount; i++) if (nv12Outs[i]) CVPixelBufferRelease(nv12Outs[i]);
+            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+            if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+            return 0;
+        }
         if (engine.cachedNV12) CFRelease(engine.cachedNV12);
         if (engine.cachedRGBA) CFRelease(engine.cachedRGBA);
         engine.cachedNV12 = CVPixelBufferRetain(current);
         engine.cachedRGBA = ownedCurrRGBA;
         ownedCurrRGBA = NULL;
         if (ownedPrevRGBA) { CVPixelBufferRelease(ownedPrevRGBA); ownedPrevRGBA = NULL; }
-
-        AppleMetalBridge *bridge = [AppleMetalBridge shared];
-        CVPixelBufferPoolRef outPool = ensureOutputPool(engine);
-        CVPixelBufferRef nv12Outs[3] = {NULL, NULL, NULL};
-        id<MTLCommandBuffer> outCmd = outPool ? [bridge.queue commandBuffer] : nil;
-        BOOL outOK = (outCmd != nil);
-        uint32_t outMatrixCode = detectYCbCrMatrixCode(current);
-        for (int i = 0; i < reqCount && outOK; i++) {
-            if (CVPixelBufferPoolCreatePixelBuffer(NULL, outPool, &nv12Outs[i]) != kCVReturnSuccess || !nv12Outs[i]) {
-                outOK = NO;
-                break;
-            }
-            outOK = encodeRGBA16FToNV12(bridge, engine.textureCache, outCmd, selected[i], nv12Outs[i], outMatrixCode);
-        }
-        double outWaitMs = 0.0, outGpuMs = 0.0;
-        if (outOK) {
-            [outCmd commit];
-            CFAbsoluteTime outWaitStart = CFAbsoluteTimeGetCurrent();
-            [outCmd waitUntilCompleted];
-            outWaitMs = (CFAbsoluteTimeGetCurrent() - outWaitStart) * 1000.0;
-            outOK = (outCmd.status == MTLCommandBufferStatusCompleted);
-            if (outOK && outCmd.GPUEndTime > outCmd.GPUStartTime) {
-                outGpuMs = (outCmd.GPUEndTime - outCmd.GPUStartTime) * 1000.0;
-            }
-        }
-        for (int i = 0; i < reqCount; i++) {
-            if (selected[i]) CVPixelBufferRelease(selected[i]);
-        }
+        engine.hasSubmitted = YES;
+        engine.processedPairs++;
         if ((engine.processedPairs & 31) == 0 && engine.textureCache) {
             CVMetalTextureCacheFlush(engine.textureCache, 0);
         }
-        if (!outOK) {
-            for (int i = 0; i < reqCount; i++) if (nv12Outs[i]) CVPixelBufferRelease(nv12Outs[i]);
-            return 0;
-        }
-        engine.lastGpuMs = inGpuMs + procMs + outGpuMs;
-        engine.lastWaitMs = procMs + outWaitMs;
+        engine.lastGpuMs = gpuMs > 0 ? gpuMs : waitMs;
+        engine.lastWaitMs = waitMs;
         engine.timingValid = YES;
         for (int i = 0; i < reqCount; i++) {
             CVBufferPropagateAttachments(current, nv12Outs[i]);
@@ -1032,6 +1045,25 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
         return reqCount;
     }
 
+    CFAbsoluteTime procStart = CFAbsoluteTimeGetCurrent();
+    NSError *error = nil;
+    if (![engine.processor processWithParameters:parameters error:&error]) {
+        NSLog(@"IIVE Apple FI frame failed: %@", error);
+        for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
+        return 0;
+    }
+    double procMs = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0;
+    engine.hasSubmitted = YES;
+    engine.processedPairs++;
+    CVPixelBufferRef selected[3] = {NULL, NULL, NULL};
+    BOOL used[3] = {NO, NO, NO};
+    for (int i = 0; i < reqCount; i++) {
+        selected[i] = bufs[selIdx[i]];
+        used[selIdx[i]] = YES;
+    }
+    for (int i = 0; i < genCount; i++) {
+        if (!used[i] && bufs[i]) CVPixelBufferRelease(bufs[i]);
+    }
     engine.lastGpuMs = procMs;
     engine.lastWaitMs = procMs;
     engine.timingValid = YES;
@@ -1104,10 +1136,10 @@ static BOOL encodeMetalFXFromYUVBuffer(AppleMetalBridge *bridge,
 int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
                                   CVPixelBufferRef current, CVPixelBufferRef previous,
                                   double pts, double prev, bool random_access,
-                                  bool include_prev, float split,
-                                  CVPixelBufferRef *out_prev,
+                                  bool include_curr, float split,
+                                  CVPixelBufferRef *out_curr,
                                   CVPixelBufferRef *outputs, int max_outputs) { @autoreleasepool {
-    if (out_prev) *out_prev = NULL;
+    if (out_curr) *out_curr = NULL;
     if (!fi_handle || !mfx_handle || !current || !previous || !outputs || max_outputs <= 0) return 0;
     AppleEngine *engine = (__bridge AppleEngine *)fi_handle;
     AppleEngine *mfx = (__bridge AppleEngine *)mfx_handle;
@@ -1126,11 +1158,11 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
     CVPixelBufferRef ownedCurrRGBA = NULL;
     CVPixelBufferRef ownedPrevRGBA = NULL;
     CVPixelBufferPoolRef destPool = engine.usesRGBA16F ? engine.frcOutputs : engine.outputs;
+    BOOL prevCached = NO;
 
-    id<MTLCommandBuffer> inCmd = nil;
     if (engine.usesRGBA16F) {
         if (!engine.textureCache) return 0;
-        BOOL prevCached = (engine.cachedNV12 == previous && engine.cachedRGBA != NULL);
+        prevCached = (engine.cachedNV12 == previous && engine.cachedRGBA != NULL);
         if (prevCached) {
             procPrev = engine.cachedRGBA;
         } else {
@@ -1144,27 +1176,6 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
             return 0;
         }
         procCurr = ownedCurrRGBA;
-
-        inCmd = [bridge.queue commandBuffer];
-        if (!inCmd) {
-            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
-            CVPixelBufferRelease(ownedCurrRGBA);
-            return 0;
-        }
-        uint32_t matrixCode = detectYCbCrMatrixCode(current);
-        BOOL ok = YES;
-        if (!prevCached) {
-            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, inCmd, previous, procPrev, detectYCbCrMatrixCode(previous));
-        }
-        if (ok) {
-            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, inCmd, current, procCurr, matrixCode);
-        }
-        if (!ok) {
-            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
-            CVPixelBufferRelease(ownedCurrRGBA);
-            return 0;
-        }
-        [inCmd commit];
         CVBufferPropagateAttachments(previous, procPrev);
         CVBufferPropagateAttachments(current, procCurr);
     }
@@ -1174,7 +1185,6 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
     NSMutableArray<VTFrameProcessorFrame *> *dests = [NSMutableArray arrayWithCapacity:genCount];
     for (int i = 0; i < genCount; i++) {
         if (CVPixelBufferPoolCreatePixelBuffer(NULL, destPool, &bufs[i]) || !bufs[i]) {
-            if (inCmd) [inCmd waitUntilCompleted];
             for (int j = 0; j < i; j++) if (bufs[j]) CVPixelBufferRelease(bufs[j]);
             if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
             if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
@@ -1211,88 +1221,85 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
              interpolationPhase:phases
               destinationFrames:dests];
     }
-
-    if (inCmd) {
-        [inCmd waitUntilCompleted];
-        if (inCmd.status != MTLCommandBufferStatusCompleted) {
-            for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
-            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
-            if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
-            return 0;
-        }
-    }
-
-    engine.timingValid = NO;
-    double inGpuMs = (inCmd && inCmd.GPUEndTime > inCmd.GPUStartTime) ? (inCmd.GPUEndTime - inCmd.GPUStartTime) * 1000.0 : 0.0;
-    CFAbsoluteTime procStart = CFAbsoluteTimeGetCurrent();
-    NSError *error = nil;
-    if (!parameters || ![engine.processor processWithParameters:parameters error:&error]) {
-        NSLog(@"IIVE Fused Apple FI frame failed: %@", error);
+    if (!parameters) {
         for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
         if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
         if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
         return 0;
     }
-    double procMs = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0;
 
-    engine.hasSubmitted = YES;
-    engine.processedPairs++;
-    mfx.processedPairs++;
-
-    CVPixelBufferRef selected[3] = {NULL, NULL, NULL};
-    BOOL used[3] = {NO, NO, NO};
+    int selIdx[3] = {0, 0, 0};
     for (int i = 0; i < reqCount; i++) {
-        int idx = (reqCount == genCount) ? i
+        selIdx[i] = (reqCount == genCount) ? i
             : (reqCount == 1 ? (genCount / 2) : (i * (genCount - 1) / (reqCount - 1)));
-        selected[i] = bufs[idx];
-        used[idx] = YES;
-    }
-    for (int i = 0; i < genCount; i++) {
-        if (!used[i] && bufs[i]) { CVPixelBufferRelease(bufs[i]); bufs[i] = NULL; }
     }
 
-    // Single MTLCommandBuffer fuses MetalFX 2x SR + YUV pack for prev (if requested) and all interpolated frames.
-    // On RGBA16F FI paths (HDR10 10-bit / FRC), intermediate frames go straight from RGBA16F -> MetalFX
-    // with ZERO intermediate 4:2:0 subsampling loss!
-    id<MTLCommandBuffer> outCmd = [bridge.queue commandBuffer];
-    BOOL outOK = (outCmd != nil);
-    uint32_t outMatrixCode = detectYCbCrMatrixCode(current);
-    CVPixelBufferRef prevOut = NULL;
+    // True single-MTLCommandBuffer fused compute graph:
+    // [NV12/P010 -> RGBA16F] -> VTFrameProcessor FI -> MetalFX 2x SR (interpolated + curr) -> NV12/P010.
+    // One GPU commit, one CPU wait, zero intermediate 4:2:0 subsampling round-trip.
+    id<MTLCommandBuffer> cmd = [bridge.queue commandBuffer];
+    BOOL ok = (cmd != nil);
+    uint32_t matrixCode = detectYCbCrMatrixCode(current);
+    CVPixelBufferRef currOut = NULL;
     CVPixelBufferRef srOuts[3] = {NULL, NULL, NULL};
 
-    if (outOK && include_prev && out_prev) {
-        if (CVPixelBufferPoolCreatePixelBuffer(NULL, mfx.outputs, &prevOut) != kCVReturnSuccess || !prevOut) {
-            outOK = NO;
-        } else if (engine.usesRGBA16F) {
-            outOK = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, outCmd, procPrev, prevOut, detectYCbCrMatrixCode(previous), split);
-        } else {
-            outOK = encodeMetalFXFromYUVBuffer(bridge, mfx, outCmd, previous, prevOut, detectYCbCrMatrixCode(previous), split);
+    if (ok && engine.usesRGBA16F) {
+        if (!prevCached) {
+            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, cmd, previous, procPrev, detectYCbCrMatrixCode(previous));
+        }
+        if (ok) {
+            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, cmd, current, procCurr, matrixCode);
         }
     }
-    for (int i = 0; i < reqCount && outOK; i++) {
+    if (ok) {
+        [engine.processor processWithCommandBuffer:cmd parameters:parameters];
+    }
+    for (int i = 0; i < reqCount && ok; i++) {
         if (CVPixelBufferPoolCreatePixelBuffer(NULL, mfx.outputs, &srOuts[i]) != kCVReturnSuccess || !srOuts[i]) {
-            outOK = NO;
+            ok = NO;
             break;
         }
         if (engine.usesRGBA16F) {
-            outOK = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, outCmd, selected[i], srOuts[i], outMatrixCode, split);
+            ok = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, cmd, bufs[selIdx[i]], srOuts[i], matrixCode, split);
         } else {
-            outOK = encodeMetalFXFromYUVBuffer(bridge, mfx, outCmd, selected[i], srOuts[i], outMatrixCode, split);
+            ok = encodeMetalFXFromYUVBuffer(bridge, mfx, cmd, bufs[selIdx[i]], srOuts[i], matrixCode, split);
+        }
+    }
+    if (ok && include_curr && out_curr) {
+        if (CVPixelBufferPoolCreatePixelBuffer(NULL, mfx.outputs, &currOut) != kCVReturnSuccess || !currOut) {
+            ok = NO;
+        } else if (engine.usesRGBA16F) {
+            ok = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, cmd, procCurr, currOut, matrixCode, split);
+        } else {
+            ok = encodeMetalFXFromYUVBuffer(bridge, mfx, cmd, current, currOut, matrixCode, split);
         }
     }
 
-    double outWaitMs = 0.0, outGpuMs = 0.0;
-    if (outOK) {
-        [outCmd commit];
-        CFAbsoluteTime outWaitStart = CFAbsoluteTimeGetCurrent();
-        [outCmd waitUntilCompleted];
-        outWaitMs = (CFAbsoluteTimeGetCurrent() - outWaitStart) * 1000.0;
-        outOK = (outCmd.status == MTLCommandBufferStatusCompleted);
-        if (outOK && outCmd.GPUEndTime > outCmd.GPUStartTime) {
-            outGpuMs = (outCmd.GPUEndTime - outCmd.GPUStartTime) * 1000.0;
+    engine.timingValid = NO;
+    double waitMs = 0.0, gpuMs = 0.0;
+    if (ok) {
+        [cmd commit];
+        CFAbsoluteTime waitStart = CFAbsoluteTimeGetCurrent();
+        [cmd waitUntilCompleted];
+        waitMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0;
+        ok = (cmd.status == MTLCommandBufferStatusCompleted && !cmd.error);
+        if (ok && cmd.GPUEndTime > cmd.GPUStartTime) {
+            gpuMs = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000.0;
+        } else if (!ok) {
+            NSLog(@"IIVE Fused Apple FI+MetalFX single-CB failed: %@", cmd.error);
         }
     }
 
+    for (int i = 0; i < genCount; i++) {
+        if (bufs[i]) CVPixelBufferRelease(bufs[i]);
+    }
+    if (!ok) {
+        if (currOut) CVPixelBufferRelease(currOut);
+        for (int i = 0; i < reqCount; i++) if (srOuts[i]) CVPixelBufferRelease(srOuts[i]);
+        if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+        if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+        return 0;
+    }
     if (engine.usesRGBA16F) {
         if (engine.cachedNV12) CFRelease(engine.cachedNV12);
         if (engine.cachedRGBA) CFRelease(engine.cachedRGBA);
@@ -1301,25 +1308,20 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
         ownedCurrRGBA = NULL;
         if (ownedPrevRGBA) { CVPixelBufferRelease(ownedPrevRGBA); ownedPrevRGBA = NULL; }
     }
-    for (int i = 0; i < reqCount; i++) {
-        if (selected[i]) CVPixelBufferRelease(selected[i]);
-    }
+    engine.hasSubmitted = YES;
+    engine.processedPairs++;
+    mfx.processedPairs++;
     if ((engine.processedPairs & 31) == 0) {
         if (engine.textureCache) CVMetalTextureCacheFlush(engine.textureCache, 0);
         if (mfx.textureCache) CVMetalTextureCacheFlush(mfx.textureCache, 0);
     }
-    if (!outOK) {
-        if (prevOut) CVPixelBufferRelease(prevOut);
-        for (int i = 0; i < reqCount; i++) if (srOuts[i]) CVPixelBufferRelease(srOuts[i]);
-        return 0;
-    }
 
-    engine.lastGpuMs = inGpuMs + procMs + outGpuMs;
-    engine.lastWaitMs = procMs + outWaitMs;
+    engine.lastGpuMs = gpuMs > 0 ? gpuMs : waitMs;
+    engine.lastWaitMs = waitMs;
     engine.timingValid = YES;
-    if (prevOut && out_prev) {
-        CVBufferPropagateAttachments(previous, prevOut);
-        *out_prev = prevOut;
+    if (currOut && out_curr) {
+        CVBufferPropagateAttachments(current, currOut);
+        *out_curr = currOut;
     }
     for (int i = 0; i < reqCount; i++) {
         CVBufferPropagateAttachments(current, srOuts[i]);
