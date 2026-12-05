@@ -633,12 +633,15 @@ struct MediaTrack: Identifiable, Equatable {
     }
     var supportsSRComparison: Bool { ["fsrcnnx_metal8", "fsrcnnx_metal16", "metalfx"].contains(sr) }
     var isSRSplitActive: Bool {
-        let metadata = meta("iive-sr")
+        let fiMeta = meta("iive-fi")
+        let isFused = fiMeta["fused_sr"] == "yes"
+        let metadata = isFused ? fiMeta : meta("iive-sr")
+        let reportedBackend = (isFused ? metadata["sr_backend"] : metadata["backend"]) ?? ""
         let colorOK = (sr == "metalfx" || sr.hasPrefix("fsrcnnx_metal")) ? (sdr || appleFIHDRSupported) : metalSRColorSupported
         let backendOK: Bool = {
-            if sr == "metalfx" { return ["apple-metalfx", "apple-metalfx-hdr"].contains(metadata["backend"] ?? "") }
+            if sr == "metalfx" { return ["apple-metalfx", "apple-metalfx-hdr"].contains(reportedBackend) }
             let expected = sr == "fsrcnnx_metal16" ? "fsrcnnx16-mpsgraph" : "fsrcnnx8-mpsgraph"
-            return metadata["backend"] == expected
+            return reportedBackend == expected
         }()
         return srCompare && supportsSRComparison && master && !fallback && loaded && !miniPlayer && colorOK &&
             backendOK && ["active", "finished"].contains(metadata["state"] ?? "") &&
@@ -2351,9 +2354,10 @@ struct MediaTrack: Identifiable, Equatable {
         }
         applyAutoEnhancementProfileIfNeeded()
         apply()
-        if supportsSRComparison && (srCompare || meta("iive-sr")["split_ratio"] != nil) {
+        let splitMeta = (meta("iive-fi")["fused_sr"] == "yes") ? meta("iive-fi") : meta("iive-sr")
+        if supportsSRComparison && (srCompare || splitMeta["split_ratio"] != nil) {
             let expectedSplit = srCompare ? srSplitRatio : 0.0
-            if let reported = Double(meta("iive-sr")["split_ratio"] ?? ""),
+            if let reported = Double(splitMeta["split_ratio"] ?? ""),
                abs(reported - expectedSplit) > 0.005 {
                 session?.updateSplit(expectedSplit, expectedPath: path)
             }
@@ -2800,9 +2804,19 @@ struct MediaTrack: Identifiable, Equatable {
             // Assemble filter chain in optimal quality order:
             // 1) Pre-downscale (external for non-Metal SR; internal inside iive-fsrcnnx for Metal SR so Split Compare keeps original left side)
             // 2) Zero-copy native pre-decimation inside FI filter (supports both SDR & 10-bit HDR10) -> 3) FI -> 4) SR.
+            // When Apple FI + MetalFX/FSRCNNX run together without pre-downscale, fuse them into a single
+            // iive-apple graph node (zero RGBA16F->NV12->RGBA16F chroma loss for MetalFX; double-buffered batch SR for FSRCNNX).
+            let fusedSRArg: String? = (fiScheduled && !rifeScheduled && srScheduled && preScaleDims == nil) ? {
+                switch sr {
+                case "metalfx": return "metalfx"
+                case "fsrcnnx_metal8": return "fsrcnnx8"
+                case "fsrcnnx_metal16": return "fsrcnnx16"
+                default: return nil
+                }
+            }() : nil
             let fiLabel = rifeScheduled ? "iive-rife" : "iive-fi"
             let fiHealthy = fiScheduled && !isFilterFailedOrBypassed(fiLabel)
-            let srHealthy = srScheduled && (srFilterToInsert == nil || !isFilterFailedOrBypassed("iive-sr"))
+            let srHealthy = srScheduled && (fusedSRArg != nil ? fiHealthy : (srFilterToInsert == nil || !isFilterFailedOrBypassed("iive-sr")))
             nextSRActive = srHealthy
             nextFIActive = fiHealthy
             if !fiHealthy { nextFIDisplayTag = "" }
@@ -2817,8 +2831,17 @@ struct MediaTrack: Identifiable, Equatable {
                 nextPreFPSLabel = String(format: "%.3gfps", fps)
                 if let preFPSTag { nextFiStatus += " · \(preFPSTag) (Zero-Copy)" }
             }
-            if let fiFilterToInsert { filters.append(fiFilterToInsert) }
-            if let srFilterToInsert { filters.append(srFilterToInsert) }
+            if let fusedSRArg, let baseFI = fiFilterToInsert {
+                let splitArg = srCompare ? String(format: "%.3f", srSplitRatio) : "0.0"
+                filters.append("\(baseFI):sr=\(fusedSRArg):scale=2.0:split=\(splitArg)")
+                let fusedState = state("iive-fi")
+                let hdrTag = appleFIHDRSupported ? " · HDR10 P010" : ""
+                let splitTag = srCompare ? " · Split Compare" : ""
+                nextSrStatus = fusedState + (fusedSRArg == "metalfx" ? " · Fused MetalFX 2×\(hdrTag)\(splitTag)" : " · Fused MPSGraph 2×\(hdrTag)\(splitTag)")
+            } else {
+                if let fiFilterToInsert { filters.append(fiFilterToInsert) }
+                if let srFilterToInsert { filters.append(srFilterToInsert) }
+            }
         }
         if fiStatus != nextFiStatus { fiStatus = nextFiStatus }
         if srStatus != nextSrStatus { srStatus = nextSrStatus }

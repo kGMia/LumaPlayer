@@ -31,6 +31,23 @@ private func model(_ handle:UnsafeMutableRawPointer)->FSRCNNXModel {Unmanaged<FS
         return Unmanaged.passRetained(try model(handle).process(pixels,chromaLeft:left != 0,splitRatio:splitRatio)).toOpaque()
     }catch{return nil} }
 }
+@c(iive_fsr_process_batch) public func fsrProcessBatch(_ handle:UnsafeMutableRawPointer?,_ inputs:UnsafePointer<UnsafeRawPointer?>?,_ count:Int32,_ left:Int32,_ splitRatio:Float,_ outputs:UnsafeMutablePointer<UnsafeMutableRawPointer?>?)->Int32 {
+    guard let handle,let inputs,let outputs,count > 0 else { return 0 }
+    return autoreleasepool { do {
+        var batch:[CVPixelBuffer]=[]
+        batch.reserveCapacity(Int(count))
+        for i in 0..<Int(count) {
+            guard let ptr=inputs[i] else { return 0 }
+            batch.append(Unmanaged<CVPixelBuffer>.fromOpaque(ptr).takeUnretainedValue())
+        }
+        let results=try model(handle).processBatch(batch,chromaLeft:left != 0,splitRatio:splitRatio)
+        guard results.count == Int(count) else { return 0 }
+        for i in 0..<results.count {
+            outputs[i]=Unmanaged.passRetained(results[i]).toOpaque()
+        }
+        return Int32(results.count)
+    } catch { return 0 } }
+}
 @c(iive_fsr_destroy) public func fsrDestroy(_ handle:UnsafeMutableRawPointer?) {
     if let handle {Unmanaged<FSRCNNXModel>.fromOpaque(handle).release()}
 }

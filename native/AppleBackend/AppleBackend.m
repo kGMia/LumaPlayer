@@ -257,6 +257,13 @@ static void iive_apple_prewarm_metal(void) {
 @property (nonatomic, strong) id<MTLFXSpatialScaler> spatialScaler;
 @property (nonatomic, strong) id<MTLTexture> mfxInTex;
 @property (nonatomic, strong) id<MTLTexture> mfxOutTex;
+@property NSUInteger mfxInWidth;
+@property NSUInteger mfxInHeight;
+@property NSUInteger mfxOutWidth;
+@property NSUInteger mfxOutHeight;
+@property (nonatomic, copy) NSDictionary *inputPoolAttrs;
+@property (nonatomic, copy) NSDictionary *outputPoolAttrs;
+@property double outputPoolMaxAge;
 @property (nonatomic, copy) NSString *cacheKey;
 @property BOOL interpolation;
 @property BOOL isMetalFX;
@@ -356,6 +363,13 @@ typedef struct {
     uint32_t _pad;
 } FRCSplitParamsHost;
 
+static NSDictionary *makePoolPolicy(double maxAgeSeconds) {
+    return @{
+        (NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @0,
+        (NSString *)kCVPixelBufferPoolMaximumBufferAgeKey: @(maxAgeSeconds),
+    };
+}
+
 static NSDictionary *makeYUVAttributes(int w, int h, BOOL is10Bit) {
     OSType fmt = is10Bit
         ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -367,6 +381,51 @@ static NSDictionary *makeYUVAttributes(int w, int h, BOOL is10Bit) {
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
     };
+}
+
+static id<MTLTexture> ensureMetalFXInTex(AppleMetalBridge *bridge, AppleEngine *mfx) {
+    if (mfx.mfxInTex) return mfx.mfxInTex;
+    if (!bridge || !mfx.spatialScaler || !mfx.mfxInWidth || !mfx.mfxInHeight) return nil;
+    MTLTextureDescriptor *inDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:mfx.mfxInWidth height:mfx.mfxInHeight mipmapped:NO];
+    inDesc.storageMode = MTLStorageModePrivate;
+    inDesc.usage = mfx.spatialScaler.colorTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+    mfx.mfxInTex = [bridge.device newTextureWithDescriptor:inDesc];
+    return mfx.mfxInTex;
+}
+
+static id<MTLTexture> ensureMetalFXOutTex(AppleMetalBridge *bridge, AppleEngine *mfx) {
+    if (mfx.mfxOutTex) return mfx.mfxOutTex;
+    if (!bridge || !mfx.spatialScaler || !mfx.mfxOutWidth || !mfx.mfxOutHeight) return nil;
+    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:mfx.mfxOutWidth height:mfx.mfxOutHeight mipmapped:NO];
+    outDesc.storageMode = MTLStorageModePrivate;
+    outDesc.usage = mfx.spatialScaler.outputTextureUsage | MTLTextureUsageShaderRead;
+    mfx.mfxOutTex = [bridge.device newTextureWithDescriptor:outDesc];
+    return mfx.mfxOutTex;
+}
+
+static CVPixelBufferPoolRef ensureInputPool(AppleEngine *engine) {
+    if (engine.inputs) return engine.inputs;
+    if (!engine.inputPoolAttrs) return NULL;
+    CVPixelBufferPoolRef pool = NULL;
+    NSDictionary *policy = makePoolPolicy(0.25);
+    if (CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)policy, (__bridge CFDictionaryRef)engine.inputPoolAttrs, &pool) != kCVReturnSuccess) {
+        return NULL;
+    }
+    engine.inputs = pool;
+    return pool;
+}
+
+static CVPixelBufferPoolRef ensureOutputPool(AppleEngine *engine) {
+    if (engine.outputs) return engine.outputs;
+    if (!engine.outputPoolAttrs) return NULL;
+    CVPixelBufferPoolRef pool = NULL;
+    double age = engine.outputPoolMaxAge > 0 ? engine.outputPoolMaxAge : 0.25;
+    NSDictionary *policy = makePoolPolicy(age);
+    if (CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)policy, (__bridge CFDictionaryRef)engine.outputPoolAttrs, &pool) != kCVReturnSuccess) {
+        return NULL;
+    }
+    engine.outputs = pool;
+    return pool;
 }
 
 static NSDictionary *withMetalCompatibility(NSDictionary *attrs) {
@@ -626,21 +685,16 @@ static void *create_apple_engine(int w, int h, int fi, float scale, int multipli
         engine.textureCache = cache;
 
         NSDictionary *yuvAttrs = makeYUVAttributes(w, h, is10Bit);
-        CVPixelBufferPoolRef yuvIn = NULL, yuvOut = NULL;
-        if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)yuvAttrs, &yuvIn) != kCVReturnSuccess ||
-            CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)yuvAttrs, &yuvOut) != kCVReturnSuccess) {
-            if (yuvIn) CFRelease(yuvIn);
-            if (yuvOut) CFRelease(yuvOut);
-            return NULL;
-        }
-        engine.inputs = yuvIn;
-        engine.outputs = yuvOut;
+        engine.inputPoolAttrs = yuvAttrs;
+        engine.outputPoolAttrs = yuvAttrs;
+        engine.outputPoolMaxAge = is10Bit ? 0.20 : 0.25;
 
         NSDictionary *frcInAttrs = withMetalCompatibility(config.sourcePixelBufferAttributes);
         NSDictionary *frcOutAttrs = withMetalCompatibility(config.destinationPixelBufferAttributes);
+        NSDictionary *frcPolicy = makePoolPolicy(0.15);
         CVPixelBufferPoolRef frcIn = NULL, frcOut = NULL;
-        if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)frcInAttrs, &frcIn) != kCVReturnSuccess ||
-            CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)frcOutAttrs, &frcOut) != kCVReturnSuccess) {
+        if (CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)frcPolicy, (__bridge CFDictionaryRef)frcInAttrs, &frcIn) != kCVReturnSuccess ||
+            CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)frcPolicy, (__bridge CFDictionaryRef)frcOutAttrs, &frcOut) != kCVReturnSuccess) {
             if (frcIn) CFRelease(frcIn);
             if (frcOut) CFRelease(frcOut);
             return NULL;
@@ -648,12 +702,10 @@ static void *create_apple_engine(int w, int h, int fi, float scale, int multipli
         engine.frcInputs = frcIn;
         engine.frcOutputs = frcOut;
     } else {
-        CVPixelBufferPoolRef inputs = NULL, outputs = NULL;
-        CVReturn a = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)config.sourcePixelBufferAttributes, &inputs);
-        CVReturn b = CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)config.destinationPixelBufferAttributes, &outputs);
-        engine.inputs = inputs;
-        engine.outputs = outputs;
-        if (a || b) return NULL;
+        engine.inputPoolAttrs = config.sourcePixelBufferAttributes;
+        engine.outputPoolAttrs = config.destinationPixelBufferAttributes;
+        engine.outputPoolMaxAge = 0.25;
+        if (!ensureOutputPool(engine)) return NULL;
     }
 
     engine.processor = [VTFrameProcessor new];
@@ -693,24 +745,13 @@ void *iive_apple_create_metalfx(int w, int h, float scale, int is_10bit) { @auto
     id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:bridge.device];
     if (!scaler) return NULL;
 
-    MTLTextureDescriptor *inDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
-    inDesc.storageMode = MTLStorageModePrivate;
-    inDesc.usage = scaler.colorTextureUsage | MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
-    id<MTLTexture> inTex = [bridge.device newTextureWithDescriptor:inDesc];
-
-    MTLTextureDescriptor *outDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:(NSUInteger)outW height:(NSUInteger)outH mipmapped:NO];
-    outDesc.storageMode = MTLStorageModePrivate;
-    outDesc.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
-    id<MTLTexture> outTex = [bridge.device newTextureWithDescriptor:outDesc];
-    if (!inTex || !outTex) return NULL;
-
     CVMetalTextureCacheRef cache = NULL;
     if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, bridge.device, NULL, &cache) != kCVReturnSuccess || !cache) return NULL;
-    CVPixelBufferPoolRef yuvIn = NULL, yuvOut = NULL;
-    if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)makeYUVAttributes(w, h, b10), &yuvIn) != kCVReturnSuccess ||
-        CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)makeYUVAttributes(outW, outH, b10), &yuvOut) != kCVReturnSuccess) {
-        if (yuvIn) CFRelease(yuvIn);
-        if (yuvOut) CFRelease(yuvOut);
+    NSDictionary *outAttrs = makeYUVAttributes(outW, outH, b10);
+    BOOL isLargeOut = ((int64_t)outW * (int64_t)outH >= 3840LL * 2160LL) || b10;
+    NSDictionary *outPolicy = makePoolPolicy(isLargeOut ? 0.15 : 0.25);
+    CVPixelBufferPoolRef yuvOut = NULL;
+    if (CVPixelBufferPoolCreate(NULL, (__bridge CFDictionaryRef)outPolicy, (__bridge CFDictionaryRef)outAttrs, &yuvOut) != kCVReturnSuccess) {
         CFRelease(cache);
         return NULL;
     }
@@ -719,10 +760,14 @@ void *iive_apple_create_metalfx(int w, int h, float scale, int is_10bit) { @auto
     engine.isMetalFX = YES;
     engine.is10Bit = b10;
     engine.spatialScaler = scaler;
-    engine.mfxInTex = inTex;
-    engine.mfxOutTex = outTex;
+    engine.mfxInWidth = (NSUInteger)w;
+    engine.mfxInHeight = (NSUInteger)h;
+    engine.mfxOutWidth = (NSUInteger)outW;
+    engine.mfxOutHeight = (NSUInteger)outH;
+    engine.inputPoolAttrs = makeYUVAttributes(w, h, b10);
+    engine.outputPoolAttrs = outAttrs;
+    engine.outputPoolMaxAge = isLargeOut ? 0.15 : 0.25;
     engine.textureCache = cache;
-    engine.inputs = yuvIn;
     engine.outputs = yuvOut;
     return (__bridge_retained void *)engine;
 }}
@@ -775,8 +820,10 @@ void iive_apple_prewarm_fi(int w, int h, int multiplier, int quality) {
 CVPixelBufferRef iive_apple_input(void *handle) {
     if (!handle) return NULL;
     AppleEngine *engine = (__bridge AppleEngine *)handle;
+    CVPixelBufferPoolRef pool = ensureInputPool(engine);
+    if (!pool) return NULL;
     CVPixelBufferRef pixels = NULL;
-    CVPixelBufferPoolCreatePixelBuffer(NULL, engine.inputs, &pixels);
+    CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixels);
     return pixels;
 }
 
@@ -942,12 +989,13 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
         if (ownedPrevRGBA) { CVPixelBufferRelease(ownedPrevRGBA); ownedPrevRGBA = NULL; }
 
         AppleMetalBridge *bridge = [AppleMetalBridge shared];
+        CVPixelBufferPoolRef outPool = ensureOutputPool(engine);
         CVPixelBufferRef nv12Outs[3] = {NULL, NULL, NULL};
-        id<MTLCommandBuffer> outCmd = [bridge.queue commandBuffer];
+        id<MTLCommandBuffer> outCmd = outPool ? [bridge.queue commandBuffer] : nil;
         BOOL outOK = (outCmd != nil);
         uint32_t outMatrixCode = detectYCbCrMatrixCode(current);
         for (int i = 0; i < reqCount && outOK; i++) {
-            if (CVPixelBufferPoolCreatePixelBuffer(NULL, engine.outputs, &nv12Outs[i]) != kCVReturnSuccess || !nv12Outs[i]) {
+            if (CVPixelBufferPoolCreatePixelBuffer(NULL, outPool, &nv12Outs[i]) != kCVReturnSuccess || !nv12Outs[i]) {
                 outOK = NO;
                 break;
             }
@@ -967,7 +1015,7 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
         for (int i = 0; i < reqCount; i++) {
             if (selected[i]) CVPixelBufferRelease(selected[i]);
         }
-        if ((engine.processedPairs & 63) == 0 && engine.textureCache) {
+        if ((engine.processedPairs & 31) == 0 && engine.textureCache) {
             CVMetalTextureCacheFlush(engine.textureCache, 0);
         }
         if (!outOK) {
@@ -998,6 +1046,288 @@ int iive_apple_process_fi(void *handle, CVPixelBufferRef current, CVPixelBufferR
     return iive_apple_process_fi_ex(handle, current, previous, pts, prev, false, outputs, max_outputs);
 }
 
+static BOOL encodeMetalFXFromRGBA16FBuffer(AppleMetalBridge *bridge,
+                                           AppleEngine *mfx,
+                                           id<MTLCommandBuffer> cmd,
+                                           CVPixelBufferRef srcRGBA,
+                                           CVPixelBufferRef dstYUV,
+                                           uint32_t matrixCode,
+                                           float split) {
+    size_t inW = CVPixelBufferGetWidth(srcRGBA);
+    size_t inH = CVPixelBufferGetHeight(srcRGBA);
+    CVMetalTextureRef inRef = NULL;
+    if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, mfx.textureCache, srcRGBA, NULL,
+                                                  MTLPixelFormatRGBA16Float, inW, inH, 0, &inRef) != kCVReturnSuccess || !inRef) {
+        return NO;
+    }
+    id<MTLTexture> inTex = CVMetalTextureGetTexture(inRef);
+    id<MTLTexture> outTex = ensureMetalFXOutTex(bridge, mfx);
+    BOOL ok = (inTex != nil && outTex != nil);
+    if (ok) {
+        mfx.spatialScaler.colorTexture = inTex;
+        mfx.spatialScaler.outputTexture = outTex;
+        [mfx.spatialScaler encodeToCommandBuffer:cmd];
+        if (split > 0.001f) {
+            size_t outW = CVPixelBufferGetWidth(dstYUV);
+            uint32_t splitX = (uint32_t)lroundf((float)outW * fminf(1.0f, fmaxf(0.0f, split)));
+            ok = encodeSplitTextureToYUV(bridge, mfx.textureCache, cmd, outTex, inTex, dstYUV, matrixCode, splitX);
+        } else {
+            ok = encodeTextureToYUV(bridge, mfx.textureCache, cmd, outTex, dstYUV, matrixCode);
+        }
+    }
+    CFRelease(inRef);
+    return ok;
+}
+
+static BOOL encodeMetalFXFromYUVBuffer(AppleMetalBridge *bridge,
+                                       AppleEngine *mfx,
+                                       id<MTLCommandBuffer> cmd,
+                                       CVPixelBufferRef srcYUV,
+                                       CVPixelBufferRef dstYUV,
+                                       uint32_t matrixCode,
+                                       float split) {
+    id<MTLTexture> inTex = ensureMetalFXInTex(bridge, mfx);
+    id<MTLTexture> outTex = ensureMetalFXOutTex(bridge, mfx);
+    if (!inTex || !outTex) return NO;
+    if (!encodeYUVToTexture(bridge, mfx.textureCache, cmd, srcYUV, inTex, matrixCode)) return NO;
+    mfx.spatialScaler.colorTexture = inTex;
+    mfx.spatialScaler.outputTexture = outTex;
+    [mfx.spatialScaler encodeToCommandBuffer:cmd];
+    if (split > 0.001f) {
+        size_t outW = CVPixelBufferGetWidth(dstYUV);
+        uint32_t splitX = (uint32_t)lroundf((float)outW * fminf(1.0f, fmaxf(0.0f, split)));
+        return encodeSplitTextureToYUV(bridge, mfx.textureCache, cmd, outTex, inTex, dstYUV, matrixCode, splitX);
+    }
+    return encodeTextureToYUV(bridge, mfx.textureCache, cmd, outTex, dstYUV, matrixCode);
+}
+
+int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
+                                  CVPixelBufferRef current, CVPixelBufferRef previous,
+                                  double pts, double prev, bool random_access,
+                                  bool include_prev, float split,
+                                  CVPixelBufferRef *out_prev,
+                                  CVPixelBufferRef *outputs, int max_outputs) { @autoreleasepool {
+    if (out_prev) *out_prev = NULL;
+    if (!fi_handle || !mfx_handle || !current || !previous || !outputs || max_outputs <= 0) return 0;
+    AppleEngine *engine = (__bridge AppleEngine *)fi_handle;
+    AppleEngine *mfx = (__bridge AppleEngine *)mfx_handle;
+    AppleMetalBridge *bridge = [AppleMetalBridge shared];
+    if (!engine.interpolation || !mfx.isMetalFX || !bridge || !mfx.spatialScaler || !mfx.textureCache) return 0;
+
+    int mult = engine.multiplier == 4 ? 4 : 2;
+    int fullCount = mult - 1;
+    int reqCount = max_outputs < fullCount ? max_outputs : fullCount;
+    if (reqCount <= 0) return 0;
+    int genCount = (engine.quality > 0) ? reqCount : fullCount;
+    int phaseDenom = genCount + 1;
+
+    CVPixelBufferRef procCurr = current;
+    CVPixelBufferRef procPrev = previous;
+    CVPixelBufferRef ownedCurrRGBA = NULL;
+    CVPixelBufferRef ownedPrevRGBA = NULL;
+    CVPixelBufferPoolRef destPool = engine.usesRGBA16F ? engine.frcOutputs : engine.outputs;
+
+    id<MTLCommandBuffer> inCmd = nil;
+    if (engine.usesRGBA16F) {
+        if (!engine.textureCache) return 0;
+        BOOL prevCached = (engine.cachedNV12 == previous && engine.cachedRGBA != NULL);
+        if (prevCached) {
+            procPrev = engine.cachedRGBA;
+        } else {
+            if (CVPixelBufferPoolCreatePixelBuffer(NULL, engine.frcInputs, &ownedPrevRGBA) != kCVReturnSuccess || !ownedPrevRGBA) {
+                return 0;
+            }
+            procPrev = ownedPrevRGBA;
+        }
+        if (CVPixelBufferPoolCreatePixelBuffer(NULL, engine.frcInputs, &ownedCurrRGBA) != kCVReturnSuccess || !ownedCurrRGBA) {
+            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+            return 0;
+        }
+        procCurr = ownedCurrRGBA;
+
+        inCmd = [bridge.queue commandBuffer];
+        if (!inCmd) {
+            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+            CVPixelBufferRelease(ownedCurrRGBA);
+            return 0;
+        }
+        uint32_t matrixCode = detectYCbCrMatrixCode(current);
+        BOOL ok = YES;
+        if (!prevCached) {
+            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, inCmd, previous, procPrev, detectYCbCrMatrixCode(previous));
+        }
+        if (ok) {
+            ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, inCmd, current, procCurr, matrixCode);
+        }
+        if (!ok) {
+            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+            CVPixelBufferRelease(ownedCurrRGBA);
+            return 0;
+        }
+        [inCmd commit];
+        CVBufferPropagateAttachments(previous, procPrev);
+        CVBufferPropagateAttachments(current, procCurr);
+    }
+
+    CVPixelBufferRef bufs[3] = {NULL, NULL, NULL};
+    NSMutableArray<NSNumber *> *phases = [NSMutableArray arrayWithCapacity:genCount];
+    NSMutableArray<VTFrameProcessorFrame *> *dests = [NSMutableArray arrayWithCapacity:genCount];
+    for (int i = 0; i < genCount; i++) {
+        if (CVPixelBufferPoolCreatePixelBuffer(NULL, destPool, &bufs[i]) || !bufs[i]) {
+            if (inCmd) [inCmd waitUntilCompleted];
+            for (int j = 0; j < i; j++) if (bufs[j]) CVPixelBufferRelease(bufs[j]);
+            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+            if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+            return 0;
+        }
+        double frac = (double)(i + 1) / (double)phaseDenom;
+        [phases addObject:@((float)frac)];
+        double framePts = prev + (pts - prev) * frac;
+        VTFrameProcessorFrame *dest = [[VTFrameProcessorFrame alloc] initWithBuffer:bufs[i] presentationTimeStamp:CMTimeMakeWithSeconds(framePts, 1000000)];
+        [dests addObject:dest];
+    }
+
+    VTFrameProcessorFrame *currFrame = [[VTFrameProcessorFrame alloc] initWithBuffer:procCurr presentationTimeStamp:CMTimeMakeWithSeconds(pts, 1000000)];
+    VTFrameProcessorFrame *prevFrame = [[VTFrameProcessorFrame alloc] initWithBuffer:procPrev presentationTimeStamp:CMTimeMakeWithSeconds(prev, 1000000)];
+    id<VTFrameProcessorParameters> parameters = nil;
+    if (engine.quality > 0) {
+        if (@available(macOS 15.4, *)) {
+            VTFrameRateConversionParametersSubmissionMode mode =
+                (random_access || !engine.hasSubmitted)
+                    ? VTFrameRateConversionParametersSubmissionModeRandom
+                    : VTFrameRateConversionParametersSubmissionModeSequential;
+            parameters = [[VTFrameRateConversionParameters alloc]
+                initWithSourceFrame:prevFrame
+                          nextFrame:currFrame
+                        opticalFlow:nil
+                 interpolationPhase:phases
+                     submissionMode:mode
+                  destinationFrames:dests];
+        }
+    } else {
+        parameters = [[VTLowLatencyFrameInterpolationParameters alloc]
+            initWithSourceFrame:currFrame
+                  previousFrame:prevFrame
+             interpolationPhase:phases
+              destinationFrames:dests];
+    }
+
+    if (inCmd) {
+        [inCmd waitUntilCompleted];
+        if (inCmd.status != MTLCommandBufferStatusCompleted) {
+            for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
+            if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+            if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+            return 0;
+        }
+    }
+
+    engine.timingValid = NO;
+    double inGpuMs = (inCmd && inCmd.GPUEndTime > inCmd.GPUStartTime) ? (inCmd.GPUEndTime - inCmd.GPUStartTime) * 1000.0 : 0.0;
+    CFAbsoluteTime procStart = CFAbsoluteTimeGetCurrent();
+    NSError *error = nil;
+    if (!parameters || ![engine.processor processWithParameters:parameters error:&error]) {
+        NSLog(@"IIVE Fused Apple FI frame failed: %@", error);
+        for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
+        if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
+        if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+        return 0;
+    }
+    double procMs = (CFAbsoluteTimeGetCurrent() - procStart) * 1000.0;
+
+    engine.hasSubmitted = YES;
+    engine.processedPairs++;
+    mfx.processedPairs++;
+
+    CVPixelBufferRef selected[3] = {NULL, NULL, NULL};
+    BOOL used[3] = {NO, NO, NO};
+    for (int i = 0; i < reqCount; i++) {
+        int idx = (reqCount == genCount) ? i
+            : (reqCount == 1 ? (genCount / 2) : (i * (genCount - 1) / (reqCount - 1)));
+        selected[i] = bufs[idx];
+        used[idx] = YES;
+    }
+    for (int i = 0; i < genCount; i++) {
+        if (!used[i] && bufs[i]) { CVPixelBufferRelease(bufs[i]); bufs[i] = NULL; }
+    }
+
+    // Single MTLCommandBuffer fuses MetalFX 2x SR + YUV pack for prev (if requested) and all interpolated frames.
+    // On RGBA16F FI paths (HDR10 10-bit / FRC), intermediate frames go straight from RGBA16F -> MetalFX
+    // with ZERO intermediate 4:2:0 subsampling loss!
+    id<MTLCommandBuffer> outCmd = [bridge.queue commandBuffer];
+    BOOL outOK = (outCmd != nil);
+    uint32_t outMatrixCode = detectYCbCrMatrixCode(current);
+    CVPixelBufferRef prevOut = NULL;
+    CVPixelBufferRef srOuts[3] = {NULL, NULL, NULL};
+
+    if (outOK && include_prev && out_prev) {
+        if (CVPixelBufferPoolCreatePixelBuffer(NULL, mfx.outputs, &prevOut) != kCVReturnSuccess || !prevOut) {
+            outOK = NO;
+        } else if (engine.usesRGBA16F) {
+            outOK = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, outCmd, procPrev, prevOut, detectYCbCrMatrixCode(previous), split);
+        } else {
+            outOK = encodeMetalFXFromYUVBuffer(bridge, mfx, outCmd, previous, prevOut, detectYCbCrMatrixCode(previous), split);
+        }
+    }
+    for (int i = 0; i < reqCount && outOK; i++) {
+        if (CVPixelBufferPoolCreatePixelBuffer(NULL, mfx.outputs, &srOuts[i]) != kCVReturnSuccess || !srOuts[i]) {
+            outOK = NO;
+            break;
+        }
+        if (engine.usesRGBA16F) {
+            outOK = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, outCmd, selected[i], srOuts[i], outMatrixCode, split);
+        } else {
+            outOK = encodeMetalFXFromYUVBuffer(bridge, mfx, outCmd, selected[i], srOuts[i], outMatrixCode, split);
+        }
+    }
+
+    double outWaitMs = 0.0, outGpuMs = 0.0;
+    if (outOK) {
+        [outCmd commit];
+        CFAbsoluteTime outWaitStart = CFAbsoluteTimeGetCurrent();
+        [outCmd waitUntilCompleted];
+        outWaitMs = (CFAbsoluteTimeGetCurrent() - outWaitStart) * 1000.0;
+        outOK = (outCmd.status == MTLCommandBufferStatusCompleted);
+        if (outOK && outCmd.GPUEndTime > outCmd.GPUStartTime) {
+            outGpuMs = (outCmd.GPUEndTime - outCmd.GPUStartTime) * 1000.0;
+        }
+    }
+
+    if (engine.usesRGBA16F) {
+        if (engine.cachedNV12) CFRelease(engine.cachedNV12);
+        if (engine.cachedRGBA) CFRelease(engine.cachedRGBA);
+        engine.cachedNV12 = CVPixelBufferRetain(current);
+        engine.cachedRGBA = ownedCurrRGBA;
+        ownedCurrRGBA = NULL;
+        if (ownedPrevRGBA) { CVPixelBufferRelease(ownedPrevRGBA); ownedPrevRGBA = NULL; }
+    }
+    for (int i = 0; i < reqCount; i++) {
+        if (selected[i]) CVPixelBufferRelease(selected[i]);
+    }
+    if ((engine.processedPairs & 31) == 0) {
+        if (engine.textureCache) CVMetalTextureCacheFlush(engine.textureCache, 0);
+        if (mfx.textureCache) CVMetalTextureCacheFlush(mfx.textureCache, 0);
+    }
+    if (!outOK) {
+        if (prevOut) CVPixelBufferRelease(prevOut);
+        for (int i = 0; i < reqCount; i++) if (srOuts[i]) CVPixelBufferRelease(srOuts[i]);
+        return 0;
+    }
+
+    engine.lastGpuMs = inGpuMs + procMs + outGpuMs;
+    engine.lastWaitMs = procMs + outWaitMs;
+    engine.timingValid = YES;
+    if (prevOut && out_prev) {
+        CVBufferPropagateAttachments(previous, prevOut);
+        *out_prev = prevOut;
+    }
+    for (int i = 0; i < reqCount; i++) {
+        CVBufferPropagateAttachments(current, srOuts[i]);
+        outputs[i] = srOuts[i];
+    }
+    return reqCount;
+}}
+
 CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current, float split) { @autoreleasepool {
     if (!handle || !current) return NULL;
     AppleEngine *engine = (__bridge AppleEngine *)handle;
@@ -1006,22 +1336,25 @@ CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current
     }
     AppleMetalBridge *bridge = [AppleMetalBridge shared];
     if (!bridge || !engine.spatialScaler || !engine.textureCache) return NULL;
+    id<MTLTexture> inTex = ensureMetalFXInTex(bridge, engine);
+    id<MTLTexture> outTex = ensureMetalFXOutTex(bridge, engine);
+    if (!inTex || !outTex) return NULL;
     CVPixelBufferRef output = NULL;
     if (CVPixelBufferPoolCreatePixelBuffer(NULL, engine.outputs, &output) != kCVReturnSuccess || !output) return NULL;
     id<MTLCommandBuffer> cmd = [bridge.queue commandBuffer];
     if (!cmd) { CVPixelBufferRelease(output); return NULL; }
     uint32_t matrixCode = detectYCbCrMatrixCode(current);
-    BOOL ok = encodeYUVToTexture(bridge, engine.textureCache, cmd, current, engine.mfxInTex, matrixCode);
+    BOOL ok = encodeYUVToTexture(bridge, engine.textureCache, cmd, current, inTex, matrixCode);
     if (ok) {
-        engine.spatialScaler.colorTexture = engine.mfxInTex;
-        engine.spatialScaler.outputTexture = engine.mfxOutTex;
+        engine.spatialScaler.colorTexture = inTex;
+        engine.spatialScaler.outputTexture = outTex;
         [engine.spatialScaler encodeToCommandBuffer:cmd];
         if (split > 0.001f) {
             size_t outW = CVPixelBufferGetWidth(output);
             uint32_t splitX = (uint32_t)lroundf((float)outW * fminf(1.0f, fmaxf(0.0f, split)));
-            ok = encodeSplitTextureToYUV(bridge, engine.textureCache, cmd, engine.mfxOutTex, engine.mfxInTex, output, matrixCode, splitX);
+            ok = encodeSplitTextureToYUV(bridge, engine.textureCache, cmd, outTex, inTex, output, matrixCode, splitX);
         } else {
-            ok = encodeTextureToYUV(bridge, engine.textureCache, cmd, engine.mfxOutTex, output, matrixCode);
+            ok = encodeTextureToYUV(bridge, engine.textureCache, cmd, outTex, output, matrixCode);
         }
     }
     engine.timingValid = NO;
@@ -1038,7 +1371,7 @@ CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current
         }
     }
     engine.processedPairs++;
-    if ((engine.processedPairs & 63) == 0 && engine.textureCache) {
+    if ((engine.processedPairs & 31) == 0 && engine.textureCache) {
         CVMetalTextureCacheFlush(engine.textureCache, 0);
     }
     if (!ok) { CVPixelBufferRelease(output); return NULL; }
@@ -1091,11 +1424,13 @@ void iive_apple_trim(void *handle) {
     if (!handle) return;
     AppleEngine *engine = (__bridge AppleEngine *)handle;
     engine.hasSubmitted = NO;
+    engine.mfxInTex = nil;
+    engine.mfxOutTex = nil;
     if (engine.cachedNV12) { CFRelease(engine.cachedNV12); engine.cachedNV12 = NULL; }
     if (engine.cachedRGBA) { CFRelease(engine.cachedRGBA); engine.cachedRGBA = NULL; }
     if (engine.textureCache) CVMetalTextureCacheFlush(engine.textureCache, 0);
     if (engine.frcInputs) CVPixelBufferPoolFlush(engine.frcInputs, kCVPixelBufferPoolFlushExcessBuffers);
     if (engine.frcOutputs) CVPixelBufferPoolFlush(engine.frcOutputs, kCVPixelBufferPoolFlushExcessBuffers);
-    CVPixelBufferPoolFlush(engine.inputs, kCVPixelBufferPoolFlushExcessBuffers);
-    CVPixelBufferPoolFlush(engine.outputs, kCVPixelBufferPoolFlushExcessBuffers);
+    if (engine.inputs) CVPixelBufferPoolFlush(engine.inputs, kCVPixelBufferPoolFlushExcessBuffers);
+    if (engine.outputs) CVPixelBufferPoolFlush(engine.outputs, kCVPixelBufferPoolFlushExcessBuffers);
 }

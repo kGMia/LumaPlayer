@@ -28,7 +28,7 @@
 #include "iive_queue_budget.h"
 #include "iive_preroll.h"
 #define CAPACITY 16
-struct opts { int mode, factor, quality, max_fps, pre_decimate, max_drop, prefetch, pre_w, pre_h; float scale; float split; bool fallback; };
+struct opts { int mode, factor, quality, max_fps, pre_decimate, max_drop, prefetch, pre_w, pre_h, sr_mode; float scale; float split; bool fallback; };
 struct batch {struct mp_frame frames[CAPACITY]; bool synthesized[CAPACITY]; double enqueued[CAPACITY]; int count;};
 struct engine {
     struct mp_sws_context *sws;
@@ -37,6 +37,7 @@ struct engine {
     bool timing_valid;
     double gpu_span_ms, cpu_wait_ms;
     void *stream;
+    void *sr_stream;
     struct mp_image *previous;
     CVPixelBufferRef previous_pixels, cached_input, cached_output;
     CVPixelBufferPoolRef split_pool;
@@ -49,7 +50,7 @@ struct engine {
     bool has_prev_sig;
     int dropped_streak;
     uint64_t reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
-    int width, height, sr_w, sr_h, bad, pairs, mode;
+    int width, height, sr_w, sr_h, bad, pairs, mode, sr_mode;
     bool fallback, input_left, frc_random, is_10bit;
     uint64_t shared_inputs, copied_inputs, normalized_inputs;
     const char *input_surface;
@@ -100,10 +101,20 @@ static void clear_engine(struct engine *e, bool destroy) {
     if(destroy){
         if(e->split_pool){CVPixelBufferPoolRelease(e->split_pool);e->split_pool=NULL;}
         e->split_pool_w=e->split_pool_h=0;
+        if(e->sr_stream){
+            if(e->sr_mode==2||e->sr_mode==3)iive_fsr_destroy(e->sr_stream);else iive_apple_destroy(e->sr_stream);
+            e->sr_stream=NULL;
+        }
+        e->sr_mode=0;
         if(e->mode==2||e->mode==3)iive_fsr_destroy(e->stream);else iive_apple_destroy(e->stream);
         e->stream=NULL;iive_surface_normalizer_destroy(&e->normalizer);
-    } else if(e->stream) {
-        if(e->mode==2||e->mode==3)iive_fsr_trim(e->stream);else iive_apple_trim(e->stream);
+    } else {
+        if(e->sr_stream){
+            if(e->sr_mode==2||e->sr_mode==3)iive_fsr_trim(e->sr_stream);else iive_apple_trim(e->sr_stream);
+        }
+        if(e->stream){
+            if(e->mode==2||e->mode==3)iive_fsr_trim(e->stream);else iive_apple_trim(e->stream);
+        }
     }
     e->has_prev_sig=false;e->dropped_streak=0;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
 }
@@ -357,15 +368,31 @@ static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cu
         *is_relaxed_dup = (*is_dup) || (quiet_blocks >= 16 && subtle_pan_blocks < 7);
     }
 }
-static void tail(struct engine *e, struct batch *b) {
+static CVPixelBufferRef fused_sr_single(struct engine *e, CVPixelBufferRef src, float split) {
+    if (!e->sr_stream || !src) return NULL;
+    return (e->sr_mode == 1)
+        ? iive_apple_process_split(e->sr_stream, src, split)
+        : iive_fsr_process_split(e->sr_stream, src, 0, split);
+}
+static void tail_with_pixels(struct engine *e, struct batch *b, CVPixelBufferRef override_pixels) {
     if(e->previous){
         struct mp_image *out=e->previous;
-        if(e->previous_pixels){
-            struct mp_image *wrapped=iive_surface_wrap(CVPixelBufferRetain(e->previous_pixels),out);
+        CVPixelBufferRef src_pb = override_pixels ? override_pixels : (e->previous_pixels ? CVPixelBufferRetain(e->previous_pixels) : NULL);
+        if(src_pb){
+            struct mp_image *wrapped=iive_surface_wrap(src_pb,out);
             if(wrapped){talloc_free(out);out=wrapped;}
         }
         append(b,(struct mp_frame){MP_FRAME_VIDEO,out},false);e->previous=NULL;
+    } else if (override_pixels) {
+        CVPixelBufferRelease(override_pixels);
     }
+}
+static void tail(struct engine *e, struct batch *b) {
+    if (e->previous && e->sr_stream && e->previous_pixels) {
+        CVPixelBufferRef up = fused_sr_single(e, e->previous_pixels, 0.0f);
+        if (up) { tail_with_pixels(e, b, up); return; }
+    }
+    tail_with_pixels(e, b, NULL);
 }
 // Reset may race a model compile/conversion. Check between expensive stages;
 // already-submitted GPU work is allowed to finish and is discarded by the worker.
@@ -402,7 +429,17 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
         e->preroll_bypassed++;e->state="seek-preroll";append(b,frame,false);return;
     }
     double start=seconds();
-    if(!e->stream){e->width=img->w;e->height=img->h;e->sr_w=sr_w;e->sr_h=sr_h;e->is_10bit=use_hdr_p010;e->frc_random=true;e->stream=is_fsr?iive_fsr_create(sr_w,sr_h,e->mode==2?8:16):(is_mfx?iive_apple_create_metalfx(img->w,img->h,o->scale,use_hdr_p010?1:0):(fi?iive_apple_create_fi_hdr(img->w,img->h,mult,o->quality,use_hdr_p010?1:0):iive_apple_create(img->w,img->h,0,o->scale)));}
+    if(!e->stream){
+        e->width=img->w;e->height=img->h;e->sr_w=sr_w;e->sr_h=sr_h;e->is_10bit=use_hdr_p010;e->frc_random=true;
+        e->stream=is_fsr?iive_fsr_create(sr_w,sr_h,e->mode==2?8:16):(is_mfx?iive_apple_create_metalfx(img->w,img->h,o->scale,use_hdr_p010?1:0):(fi?iive_apple_create_fi_hdr(img->w,img->h,mult,o->quality,use_hdr_p010?1:0):iive_apple_create(img->w,img->h,0,o->scale)));
+        if (fi && e->stream && o->sr_mode > 0) {
+            float sr_sc = o->scale > 1.01f ? o->scale : 2.0f;
+            if (o->sr_mode == 1) e->sr_stream = iive_apple_create_metalfx(img->w, img->h, sr_sc, use_hdr_p010 ? 1 : 0);
+            else if (o->sr_mode == 2) e->sr_stream = iive_fsr_create(img->w, img->h, 8);
+            else if (o->sr_mode == 3) e->sr_stream = iive_fsr_create(img->w, img->h, 16);
+            e->sr_mode = e->sr_stream ? o->sr_mode : 0;
+        }
+    }
     if(!e->stream){e->fallback=true;e->state="unsupported-or-model-unavailable";append(b,frame,false);return;}
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
     double phase=seconds();
@@ -455,14 +492,37 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool needs_output=!fi || (e->previous && !hold && local_interp_n > 0);
     struct mp_image *out=NULL;
     struct mp_image *fi_outs[3]={NULL,NULL,NULL};
+    CVPixelBufferRef fused_prev_sr=NULL;
     int fi_out_count=0;
     if(needs_output) {
         phase=seconds();
         if(fi) {
             CVPixelBufferRef fi_bufs[3]={NULL,NULL,NULL};
-            int got = iive_apple_process_fi_ex(e->stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, fi_bufs, local_interp_n);
+            int got = 0;
+            if (e->sr_stream && e->sr_mode == 1) {
+                got = iive_apple_process_fi_metalfx(e->stream, e->sr_stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, true, split, &fused_prev_sr, fi_bufs, local_interp_n);
+            } else {
+                got = iive_apple_process_fi_ex(e->stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, fi_bufs, local_interp_n);
+                if (got == local_interp_n && e->sr_stream && (e->sr_mode == 2 || e->sr_mode == 3)) {
+                    CVPixelBufferRef batch_in[4] = {NULL, NULL, NULL, NULL};
+                    CVPixelBufferRef batch_out[4] = {NULL, NULL, NULL, NULL};
+                    int batch_n = 0;
+                    batch_in[batch_n++] = e->previous_pixels;
+                    for (int k = 0; k < got; k++) batch_in[batch_n++] = fi_bufs[k];
+                    int sr_got = iive_fsr_process_batch(e->sr_stream, batch_in, batch_n, 0, split, batch_out);
+                    for (int k = 0; k < got; k++) { if (fi_bufs[k]) CVPixelBufferRelease(fi_bufs[k]); fi_bufs[k] = NULL; }
+                    if (sr_got == batch_n) {
+                        fused_prev_sr = batch_out[0];
+                        for (int k = 0; k < got; k++) fi_bufs[k] = batch_out[k + 1];
+                    } else {
+                        for (int k = 0; k < sr_got; k++) if (batch_out[k]) CVPixelBufferRelease(batch_out[k]);
+                        got = 0;
+                    }
+                }
+            }
             e->model_ms=(seconds()-phase)*1000;phase=seconds();
             if(job_canceled(p,generation)){
+                if(fused_prev_sr) CVPixelBufferRelease(fused_prev_sr);
                 for(int k=0;k<got;k++) if(fi_bufs[k]) CVPixelBufferRelease(fi_bufs[k]);
                 if(input)CVPixelBufferRelease(input);mp_frame_unref(&frame);return;
             }
@@ -553,6 +613,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool missing_output = needs_output && (fi ? (fi_out_count != local_interp_n) : (!out));
     if(missing_output || e->bad>=8) {
         bool error=missing_output; talloc_free(out);
+        if(fused_prev_sr) CVPixelBufferRelease(fused_prev_sr);
         for(int k=0;k<3;k++) talloc_free(fi_outs[k]);
         if(input)CVPixelBufferRelease(input);tail(e,b);clear_engine(e,true);
         e->fallback=true;e->state=error?"error-bypass":"degraded";append(b,frame,false);return;
@@ -565,7 +626,10 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             e->previous->nominal_fps = eff_in_fps * local_mult;
             e->previous->pkt_duration = step;
             struct mp_image *template_img = e->previous;
-            CVPixelBufferRef hold_pixels = e->previous_pixels;
+            if (e->sr_stream && !fused_prev_sr) {
+                fused_prev_sr = fused_sr_single(e, e->previous_pixels, split);
+            }
+            CVPixelBufferRef hold_pixels = fused_prev_sr ? fused_prev_sr : e->previous_pixels;
             struct mp_image *emitted_inter[3] = {NULL, NULL, NULL};
             for(int k=0;k<local_interp_n;k++) {
                 double fpts = prev_pts + step * (double)(k + 1);
@@ -578,10 +642,14 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
                 }
                 emitted_inter[k] = inter;
             }
-            tail(e,b);
+            tail_with_pixels(e, b, fused_prev_sr);
+            fused_prev_sr = NULL;
             for(int k=0;k<local_interp_n;k++) {
                 if(emitted_inter[k]) append(b,(struct mp_frame){MP_FRAME_VIDEO,emitted_inter[k]},!hold);
             }
+        } else if (fused_prev_sr) {
+            CVPixelBufferRelease(fused_prev_sr);
+            fused_prev_sr = NULL;
         }
         if(e->previous_pixels)CVPixelBufferRelease(e->previous_pixels);
         e->previous_pixels=input;e->previous=img;
@@ -772,6 +840,11 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
         mp_tags_set_str(tags,"factor",p->opts->factor==4?"4x":"2x");
         mp_tags_set_str(tags,"quality",(p->is_10bit&&p->opts->quality==0)?"normal":(p->opts->quality==2?"quality":p->opts->quality==1?"normal":"low_latency"));
         mp_tags_set_str(tags,"hdr_p010",p->is_10bit?"yes":"no");
+        mp_tags_set_str(tags,"fused_sr",p->opts->sr_mode>0?"yes":"no");
+        if(p->opts->sr_mode>0) {
+            const char *sr_b = p->opts->sr_mode==1?(p->is_10bit?"apple-metalfx-hdr":"apple-metalfx"):(p->opts->sr_mode==3?"fsrcnnx16-mpsgraph":"fsrcnnx8-mpsgraph");
+            mp_tags_set_str(tags,"sr_backend",sr_b);
+        }
     }
     mp_tags_set_str(tags,"shared_inputs",mp_tprintf(32,"%llu",(unsigned long long)p->shared_inputs));
     mp_tags_set_str(tags,"copied_inputs",mp_tprintf(32,"%llu",(unsigned long long)p->copied_inputs));
@@ -853,9 +926,10 @@ static const struct m_option options[]={
     {"max_fps",OPT_INT(max_fps),M_RANGE(0,240)},
     {"pre_decimate",OPT_INT(pre_decimate),M_RANGE(0,2)},
     {"max_drop",OPT_INT(max_drop),M_RANGE(1,14)},
+    {"sr",OPT_CHOICE(sr_mode,{"off",0},{"metalfx",1},{"fsrcnnx8",2},{"fsrcnnx16",3})},
     {"fallback",OPT_BOOL(fallback)}, {0}
 };
-static const struct opts defaults={.mode=0,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.fallback=true};
+static const struct opts defaults={.mode=0,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true};
 const struct mp_user_filter_entry vf_iive_apple={
     .desc={.name="iive-apple",.description="Apple low-latency SDR super resolution / midpoint interpolation",
     .priv_size=sizeof(struct opts),.priv_defaults=&defaults,.options=options},.create=create,

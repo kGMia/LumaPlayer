@@ -451,12 +451,16 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     if (![[self property:@"path"] isEqual:_splitPath]) return NO;
     id filters=[self property:@"vf"];
     if ([filters isKindOfClass:NSArray.class]) for (NSDictionary *filter in filters) {
-        if ([filter[@"label"] isEqual:@"iive-sr"] &&
-            ([filter[@"name"] isEqual:@"iive-fsrcnnx"] || [filter[@"name"] isEqual:@"iive-apple"])) {
-            id metadata=[self property:@"vf-metadata/iive-sr"];
+        NSString *label = filter[@"label"];
+        BOOL isSRFilter = [label isEqual:@"iive-sr"] &&
+            ([filter[@"name"] isEqual:@"iive-fsrcnnx"] || [filter[@"name"] isEqual:@"iive-apple"]);
+        BOOL isFusedFI = [label isEqual:@"iive-fi"] && [filter[@"name"] isEqual:@"iive-apple"];
+        if (isSRFilter || isFusedFI) {
+            id metadata=[self property:[@"vf-metadata/" stringByAppendingString:label]];
+            if (isFusedFI && (![metadata isKindOfClass:NSDictionary.class] || ![metadata[@"fused_sr"] isEqual:@"yes"])) continue;
             id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
             if ([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005) return NO;
-            return [self send:@[@"vf-command",@"iive-sr",@"split",@(_splitTarget).stringValue]]>=0;
+            return [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
         }
     }
     return NO;

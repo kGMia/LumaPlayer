@@ -198,22 +198,24 @@ private enum FSRExecutableCache {
     }
 }
 
-/// Synchronous per-worker GPU workspace with pre-bound tensor descriptors.
-/// One slot is sufficient because process waits for GPU completion before returning.
+/// Double-buffered per-worker GPU workspace with pre-bound tensor descriptors.
+/// Two ring slots allow CPU command encoding for Frame N+1 to overlap GPU execution of Frame N.
 public final class FSRCNNXModel {
     public let width: Int, height: Int
     let weights: FSRWeights
     private let device: MTLDevice, queue: MTLCommandQueue
     private let executable: MPSGraphExecutable
-    private let slot: BufferSlot
-    private let inflightSemaphore = DispatchSemaphore(value: 1)
+    private let slots: [BufferSlot]
+    private var slotIndex = 0
+    private let inflightSemaphore = DispatchSemaphore(value: 2)
     private var frameCount: UInt64 = 0
     // Serial caller. GPU span includes scheduling gaps between graph submissions;
     // it is not shader-only time and overlaps the CPU wait below.
     public private(set) var lastTiming: (gpuSpanMS: Double, cpuWaitMS: Double)?
     private let readLuma: MTLComputePipelineState, writeNV12: MTLComputePipelineState
     private let cache: CVMetalTextureCache
-    private let inputs: CVPixelBufferPool, outputs: CVPixelBufferPool
+    private var inputs8Bit: CVPixelBufferPool?
+    private var outputs8Bit: CVPixelBufferPool?
     private var inputs10Bit: CVPixelBufferPool?
     private var outputs10Bit: CVPixelBufferPool?
     public init(device: MTLDevice, width: Int, height: Int, tier: FSRCNNXTier = .fast8) throws {
@@ -221,13 +223,18 @@ public final class FSRCNNXModel {
               let queue = device.makeCommandQueue() else {throw FSRError.unavailable("Invalid dimensions or GPU queue")}
         let inShape: [NSNumber] = [1, NSNumber(value: height), NSNumber(value: width), 1]
         let outShape: [NSNumber] = [1, NSNumber(value: height), NSNumber(value: width), 4]
-        guard let input = device.makeBuffer(length: width * height * 2, options: .storageModePrivate),
-              let output = device.makeBuffer(length: width * height * 4 * 2, options: .storageModePrivate) else {
-            throw FSRError.unavailable("Invalid dimensions or GPU memory")
+        var builtSlots: [BufferSlot] = []
+        builtSlots.reserveCapacity(2)
+        for _ in 0..<2 {
+            guard let input = device.makeBuffer(length: width * height * 2, options: .storageModePrivate),
+                  let output = device.makeBuffer(length: width * height * 4 * 2, options: .storageModePrivate) else {
+                throw FSRError.unavailable("Invalid dimensions or GPU memory")
+            }
+            builtSlots.append(BufferSlot(input: input, output: output,
+                inputData: MPSGraphTensorData(input, shape: inShape, dataType: .float16),
+                outputData: MPSGraphTensorData(output, shape: outShape, dataType: .float16)))
         }
-        slot=BufferSlot(input:input,output:output,
-            inputData:MPSGraphTensorData(input,shape:inShape,dataType:.float16),
-            outputData:MPSGraphTensorData(output,shape:outShape,dataType:.float16))
+        slots = builtSlots
         self.device=device;self.queue=queue;self.width=width;self.height=height
         weights=try FSRWeights.load(tier)
         let shaderSource = """
@@ -292,11 +299,6 @@ public final class FSRCNNXModel {
         var textureCache:CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(nil,nil,device,nil,&textureCache)==kCVReturnSuccess,let textureCache else {throw FSRError.unavailable("Texture cache")}
         cache=textureCache
-        inputs=try Self.pool(width,height)
-        // Retain a small warm output pool across seek/trim. This is an estimate,
-        // not a resident-memory cap; large outputs keep the old zero minimum.
-        let keepOutputs = UInt64(width*2) * UInt64(height*2) * 3 <= 32 * 1024 * 1024 ? 2 : 0
-        outputs=try Self.pool(width*2,height*2,minimum:keepOutputs)
         let cacheKey = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue, weightsSHA: weights.sha256)
         let loadedWeights = weights
         executable = try FSRExecutableCache.executable(for: cacheKey) {
@@ -395,37 +397,52 @@ public final class FSRCNNXModel {
         let attrs:[CFString:Any]=[kCVPixelBufferWidthKey:w,kCVPixelBufferHeightKey:h,
             kCVPixelBufferPixelFormatTypeKey:pixelFormat,
             kCVPixelBufferIOSurfacePropertiesKey:[:],kCVPixelBufferMetalCompatibilityKey:true]
-        let policy=[kCVPixelBufferPoolMinimumBufferCountKey:minimum] as CFDictionary
-        guard CVPixelBufferPoolCreate(nil,policy,attrs as CFDictionary,&pool)==kCVReturnSuccess,let pool else {throw FSRError.unavailable("Pixel pool")}
+        let isLarge = (UInt64(w) * UInt64(h) >= 3840 * 2160) || tenBit
+        let policy:[CFString:Any]=[
+            kCVPixelBufferPoolMinimumBufferCountKey:minimum,
+            kCVPixelBufferPoolMaximumBufferAgeKey:(isLarge ? 0.20 : 0.30)
+        ]
+        guard CVPixelBufferPoolCreate(nil,policy as CFDictionary,attrs as CFDictionary,&pool)==kCVReturnSuccess,let pool else {throw FSRError.unavailable("Pixel pool")}
         return pool
     }
     private func allocate(_ pool:CVPixelBufferPool)throws->CVPixelBuffer {
         var out:CVPixelBuffer?
-        let limits=[kCVPixelBufferPoolAllocationThresholdKey:12] as CFDictionary
+        let limits=[kCVPixelBufferPoolAllocationThresholdKey:10] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limits,&out)==kCVReturnSuccess,let out else {throw FSRError.unavailable("Pixel pool capacity")}
         return out
     }
     private func inputPool(tenBit: Bool) throws -> CVPixelBufferPool {
-        guard tenBit else { return inputs }
-        if let existing = inputs10Bit { return existing }
-        let created = try Self.pool(width, height, minimum: 0, tenBit: true)
-        inputs10Bit = created
+        if tenBit {
+            if let existing = inputs10Bit { return existing }
+            let created = try Self.pool(width, height, minimum: 0, tenBit: true)
+            inputs10Bit = created
+            return created
+        }
+        if let existing = inputs8Bit { return existing }
+        let created = try Self.pool(width, height, minimum: 0, tenBit: false)
+        inputs8Bit = created
         return created
     }
     private func outputPool(tenBit: Bool) throws -> CVPixelBufferPool {
-        guard tenBit else { return outputs }
-        if let existing = outputs10Bit { return existing }
-        let created = try Self.pool(width * 2, height * 2, minimum: 0, tenBit: true)
-        outputs10Bit = created
+        if tenBit {
+            if let existing = outputs10Bit { return existing }
+            let created = try Self.pool(width * 2, height * 2, minimum: 0, tenBit: true)
+            outputs10Bit = created
+            return created
+        }
+        if let existing = outputs8Bit { return existing }
+        let keepOutputs = UInt64(width * 2) * UInt64(height * 2) <= 1920 * 1080 ? 2 : 0
+        let created = try Self.pool(width * 2, height * 2, minimum: keepOutputs, tenBit: false)
+        outputs8Bit = created
         return created
     }
     /// Worker boundary only; outstanding output frames retain their own surfaces.
     public func releaseUnusedResources() {
-        inflightSemaphore.wait()
-        defer { inflightSemaphore.signal() }
+        for _ in 0..<slots.count { inflightSemaphore.wait() }
+        defer { for _ in 0..<slots.count { inflightSemaphore.signal() } }
         CVMetalTextureCacheFlush(cache, 0)
-        CVPixelBufferPoolFlush(inputs, .excessBuffers)
-        CVPixelBufferPoolFlush(outputs, .excessBuffers)
+        if let inputs8Bit { CVPixelBufferPoolFlush(inputs8Bit, .excessBuffers) }
+        if let outputs8Bit { CVPixelBufferPoolFlush(outputs8Bit, .excessBuffers) }
         if let inputs10Bit { CVPixelBufferPoolFlush(inputs10Bit, .excessBuffers) }
         if let outputs10Bit { CVPixelBufferPoolFlush(outputs10Bit, .excessBuffers) }
     }
@@ -445,55 +462,90 @@ public final class FSRCNNXModel {
         encoder.dispatchThreads(MTLSize(width:w,height:h,depth:1),threadsPerThreadgroup:MTLSize(width:x,height:y,depth:1))
     }
     public func process(_ pixels:CVPixelBuffer, chromaLeft:Bool=false, splitRatio:Float=0.0)throws->CVPixelBuffer {
-        lastTiming = nil
-        let fmt=CVPixelBufferGetPixelFormatType(pixels)
-        let isTenBit=(fmt==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
-        guard CVPixelBufferGetWidth(pixels)==width,CVPixelBufferGetHeight(pixels)==height,
-              (fmt==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || isTenBit) else {throw FSRError.unavailable("Expected fixed-size 420v or x420")}
-        inflightSemaphore.wait()
-        defer { inflightSemaphore.signal() }
-        frameCount &+= 1
-        let shouldFlushCache = (frameCount & 63) == 0
-        if shouldFlushCache { CVMetalTextureCacheFlush(cache, 0) }
-        let output=try allocate(try outputPool(tenBit: isTenBit))
-        let y=try plane(pixels,0,tenBit:isTenBit),uv=try plane(pixels,1,tenBit:isTenBit)
-        let oy=try plane(output,0,tenBit:isTenBit,writable:true),ouv=try plane(output,1,tenBit:isTenBit,writable:true)
-        defer{withExtendedLifetime((y,uv,oy,ouv,pixels,output)) {}}
-        guard let cb=queue.makeCommandBuffer() else {throw FSRError.unavailable("Command buffer")}
-        let command=MPSCommandBuffer(commandBuffer:cb)
-        var inputScale:Float = isTenBit ? (257.0 / 256.0) : 1.0
-        guard let read=command.commandBuffer.makeComputeCommandEncoder() else {throw FSRError.unavailable("Input encoder")}
-        read.setTexture(y.1,index:0);read.setBuffer(slot.input,offset:0,index:0)
-        read.setBytes(&inputScale,length:MemoryLayout<Float>.size,index:1)
-        dispatch(read,readLuma,width,height);read.endEncoding()
-        executable.encode(to:command,inputs:[slot.inputData],results:[slot.outputData],executionDescriptor:nil)
-        guard let write=command.commandBuffer.makeComputeCommandEncoder() else {throw FSRError.unavailable("Output encoder")}
-        write.setBuffer(slot.output,offset:0,index:0)
-        write.setTexture(uv.1,index:0)
-        write.setTexture(oy.1,index:1)
-        write.setTexture(ouv.1,index:2)
-        write.setTexture(y.1,index:3)
-        let clampedSplit = max(0.0, min(1.0, splitRatio))
-        var chromaParams=SIMD4<Float>(chromaLeft ? 0.25 : 0.0, inputScale, clampedSplit, 0.0)
-        write.setBytes(&chromaParams,length:MemoryLayout<SIMD4<Float>>.size,index:1)
-        dispatch(write,writeNV12,width,height);write.endEncoding()
-        // MPSGraph may commitAndContinue internally. The original buffer marks
-        // the start; the current root marks completion of ALL graph work.
-        let final=command.rootCommandBuffer
-        command.commit()
-        let waitStart=ProcessInfo.processInfo.systemUptime
-        command.waitUntilCompleted()
-        let waitMS=(ProcessInfo.processInfo.systemUptime-waitStart)*1000
-        if let error=final.error ?? cb.error {throw error}
-        let start=cb.gpuStartTime,end=final.gpuEndTime
-        if start.isFinite,end.isFinite,start>0,end>=start {
-            lastTiming=((end-start)*1000,waitMS)
+        guard let out = try processBatch([pixels], chromaLeft: chromaLeft, splitRatio: splitRatio).first else {
+            throw FSRError.unavailable("Empty FSR output")
         }
-        // Recycled surfaces must not inherit optional attachments from an old frame.
-        CVBufferRemoveAllAttachments(output)
-        CVBufferPropagateAttachments(pixels,output)
-        CVBufferSetAttachment(output,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
-        CVBufferSetAttachment(output,kCVImageBufferChromaLocationBottomFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
-        return output
+        return out
+    }
+    /// Double-buffered asynchronous batch submission: overlaps CPU command encoding of frame N+1
+    /// with GPU execution of frame N across the 2 ring slots, waiting once at the batch tail.
+    public func processBatch(_ batch:[CVPixelBuffer], chromaLeft:Bool=false, splitRatio:Float=0.0)throws->[CVPixelBuffer] {
+        lastTiming = nil
+        guard !batch.isEmpty else { return [] }
+        let clampedSplit = max(0.0, min(1.0, splitRatio))
+        var pending: [(cb: MTLCommandBuffer, final: MTLCommandBuffer, src: CVPixelBuffer, dst: CVPixelBuffer,
+                       textures: (CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture))] = []
+        pending.reserveCapacity(batch.count)
+        var firstError: Error? = nil
+        for pixels in batch {
+            let fmt = CVPixelBufferGetPixelFormatType(pixels)
+            let isTenBit = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            guard CVPixelBufferGetWidth(pixels) == width, CVPixelBufferGetHeight(pixels) == height,
+                  (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || isTenBit) else {
+                firstError = FSRError.unavailable("Expected fixed-size 420v or x420")
+                break
+            }
+            inflightSemaphore.wait()
+            let slot = slots[slotIndex]
+            slotIndex = (slotIndex + 1) % slots.count
+            frameCount &+= 1
+            if (frameCount & 31) == 0 { CVMetalTextureCacheFlush(cache, 0) }
+            do {
+                let output = try allocate(try outputPool(tenBit: isTenBit))
+                let y = try plane(pixels, 0, tenBit: isTenBit), uv = try plane(pixels, 1, tenBit: isTenBit)
+                let oy = try plane(output, 0, tenBit: isTenBit, writable: true), ouv = try plane(output, 1, tenBit: isTenBit, writable: true)
+                guard let cb = queue.makeCommandBuffer() else { throw FSRError.unavailable("Command buffer") }
+                let command = MPSCommandBuffer(commandBuffer: cb)
+                var inputScale: Float = isTenBit ? (257.0 / 256.0) : 1.0
+                guard let read = command.commandBuffer.makeComputeCommandEncoder() else { throw FSRError.unavailable("Input encoder") }
+                read.setTexture(y.1, index: 0); read.setBuffer(slot.input, offset: 0, index: 0)
+                read.setBytes(&inputScale, length: MemoryLayout<Float>.size, index: 1)
+                dispatch(read, readLuma, width, height); read.endEncoding()
+                executable.encode(to: command, inputs: [slot.inputData], results: [slot.outputData], executionDescriptor: nil)
+                guard let write = command.commandBuffer.makeComputeCommandEncoder() else { throw FSRError.unavailable("Output encoder") }
+                write.setBuffer(slot.output, offset: 0, index: 0)
+                write.setTexture(uv.1, index: 0)
+                write.setTexture(oy.1, index: 1)
+                write.setTexture(ouv.1, index: 2)
+                write.setTexture(y.1, index: 3)
+                var chromaParams = SIMD4<Float>(chromaLeft ? 0.25 : 0.0, inputScale, clampedSplit, 0.0)
+                write.setBytes(&chromaParams, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
+                dispatch(write, writeNV12, width, height); write.endEncoding()
+                let final = command.rootCommandBuffer
+                let sem = inflightSemaphore
+                final.addCompletedHandler { _ in sem.signal() }
+                command.commit()
+                pending.append((cb, final, pixels, output, (y.0, uv.0, oy.0, ouv.0)))
+            } catch {
+                inflightSemaphore.signal()
+                firstError = error
+                break
+            }
+        }
+        let waitStart = ProcessInfo.processInfo.systemUptime
+        if let last = pending.last {
+            last.final.waitUntilCompleted()
+        }
+        let waitMS = (ProcessInfo.processInfo.systemUptime - waitStart) * 1000
+        if let firstError { throw firstError }
+        for item in pending {
+            if let err = item.final.error ?? item.cb.error { throw err }
+        }
+        if let first = pending.first, let last = pending.last {
+            let start = first.cb.gpuStartTime, end = last.final.gpuEndTime
+            if start.isFinite, end.isFinite, start > 0, end >= start {
+                lastTiming = ((end - start) * 1000, waitMS)
+            }
+        }
+        var results: [CVPixelBuffer] = []
+        results.reserveCapacity(pending.count)
+        for item in pending {
+            CVBufferRemoveAllAttachments(item.dst)
+            CVBufferPropagateAttachments(item.src, item.dst)
+            CVBufferSetAttachment(item.dst, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, .shouldPropagate)
+            CVBufferSetAttachment(item.dst, kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocation_Center, .shouldPropagate)
+            results.append(item.dst)
+        }
+        return results
     }
 }

@@ -14,6 +14,8 @@ CVPixelBufferRef iive_fsr_process(void *handle, CVPixelBufferRef input);
 CVPixelBufferRef iive_fsr_process_chroma(void *handle, CVPixelBufferRef input, int32_t left);
 // Same as iive_fsr_process_chroma, with optional splitRatio in [0, 1] rendering original luma on the left.
 CVPixelBufferRef iive_fsr_process_split(void *handle, CVPixelBufferRef input, int32_t left, float split_ratio);
+// Double-buffered async batch SR: overlaps GPU execution across count frames, returning count +1 outputs.
+int32_t iive_fsr_process_batch(void *handle, const CVPixelBufferRef *inputs, int32_t count, int32_t left, float split_ratio, CVPixelBufferRef *outputs);
 void iive_fsr_destroy(void *handle);
 // Serial worker, after inference: reclaim idle surfaces without recompiling.
 void iive_fsr_trim(void *handle);

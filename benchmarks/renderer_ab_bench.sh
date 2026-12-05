@@ -109,6 +109,8 @@ if [[ "$AI_SUITE" == "1" ]]; then
   run_case "HDR10 AI · OpenGL EDR + MetalFX 2x SR"  opengl   auto 1 "$TARGET" ""           0 "" "@iive-sr:iive-apple=mode=metalfx:scale=2.0"
   run_case "HDR10 AI · gpu-next + FSRCNNX Fast 2x"  gpu-next auto 1 "$TARGET" "$CACHE_HDR" 0 "" "@iive-sr:iive-fsrcnnx=tier=fast"
   run_case "HDR10 AI · OpenGL EDR + FSRCNNX Fast 2x" opengl  auto 1 "$TARGET" ""           0 "" "@iive-sr:iive-fsrcnnx=tier=fast"
+  run_case "HDR10 AI · gpu-next + Fused Apple FI 2x + MetalFX 2x" gpu-next auto 1 "$TARGET" "$CACHE_HDR" 0 "" "@iive-fi:iive-apple=mode=fi:factor=2x:quality=normal:sr=metalfx:scale=2.0"
+  run_case "HDR10 AI · gpu-next + Fused Apple FI 2x + FSRCNNX Fast 2x" gpu-next auto 1 "$TARGET" "$CACHE_HDR" 0 "" "@iive-fi:iive-apple=mode=fi:factor=2x:quality=normal:sr=fsrcnnx8:scale=2.0"
 elif [[ -n "$CUSTOM_INPUT" ]]; then
   rm -rf "$CACHE_HDR" && mkdir -p "$CACHE_HDR"
   run_case "Custom · gpu-next (cold, hwdec=auto)" gpu-next auto 1 "$CUSTOM_INPUT" "$CACHE_HDR" 0
