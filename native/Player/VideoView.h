@@ -7,7 +7,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface VideoView : NSOpenGLView
+@interface VideoView : NSView
 @property (nonatomic, copy, nullable) void (^onSingleClick)(void);
 @property (nonatomic, copy, nullable) void (^onDoubleClick)(void);
 @property (nonatomic, copy, nullable) void (^onScrollVolume)(double delta);
@@ -32,6 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setEDRHeadroom:(double)headroom targetPeakNits:(double)peakNits;
 - (void)setICCProfileData:(NSData * _Nullable)data completion:(void (^ _Nonnull)(BOOL accepted))completion;
 - (void)requestImmediateRedraw;
+- (void)setPreferredContentFPS:(double)fps paused:(BOOL)paused;
 @property (nonatomic, readonly) BOOL isMetalGPUNextActive;
 - (nullable id)prepareMetalGPUNextLayer;
 - (void)cancelMetalGPUNextLayer;

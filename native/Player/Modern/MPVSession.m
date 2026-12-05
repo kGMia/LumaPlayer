@@ -134,10 +134,12 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     // Use the OS-supplied certificate bundle; certificate verification stays on.
     if([NSBundle.mainBundle URLForResource:@"RuntimeDependencies" withExtension:@"json"])
         mpv_set_option_string(mpv,"tls-ca-file","/etc/ssl/cert.pem");
+    NSString *savedDecoder = [NSUserDefaults.standardUserDefaults stringForKey:@"decoder"];
+    NSString *initialHwdec = ([@[@"auto", @"videotoolbox-copy"] containsObject:savedDecoder]) ? savedDecoder : @"no";
     for(NSArray *pair in @[
         @[@"config",@"no"],
         @[@"audio-display",@"no"],
-        @[@"hwdec",@"no"],
+        @[@"hwdec",initialHwdec],
         @[@"hwdec-codecs",@"all"],
         @[@"idle",@"yes"],
         @[@"keep-open",@"yes"],
@@ -222,6 +224,8 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
                 }
                 mpv_set_option_string(candidate, "target-colorspace-hint", "yes");
                 mpv_set_option_string(candidate, "tone-mapping", "spline");
+                mpv_set_option_string(candidate, "hdr-compute-peak", "yes");
+                mpv_set_option_string(candidate, "hdr-peak-percentile", "99.995");
                 mpv_set_option_string(candidate, "gamut-mapping-mode", "perceptual");
                 mpv_set_option_string(candidate, "hwdec-interop", "auto");
                 if (mpv_initialize(candidate) >= 0) {
@@ -1073,14 +1077,11 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
             return;
         }
         id paused=[self property:@"pause"];
-        if(changed||shaderChanged) {
-            BOOL resume=self->_warmState==IIVEWarmResume || (self->_warmState==IIVEWarmIdle &&
-                [paused isKindOfClass:NSNumber.class] && ![paused boolValue]);
-            self->_warmState=resume?IIVEWarmResume:IIVEWarmStayPaused;
+        BOOL isPaused=[paused isKindOfClass:NSNumber.class] && [paused boolValue];
+        if((changed||shaderChanged) && isPaused && self->_warmState==IIVEWarmIdle) {
+            self->_warmState=IIVEWarmStayPaused;
             self->_warmDeadline=NSProcessInfo.processInfo.systemUptime+20;
             if(firstPlan)self->_switchTiming.warm_start=NSProcessInfo.processInfo.systemUptime;
-            if([self send:@[@"set",@"pause",@"yes"]]>=0)self->_observed[@"pause"]=@YES;
-            else self->_warmState=IIVEWarmIdle;
         }
         if(changed) {
             id current=[self property:@"vf"];
@@ -1091,8 +1092,12 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
             for(NSString *filter in filters)[self send:@[@"vf",@"add",filter]];
             self->_filters=[filters copy];self->_lastSpeed=0;
             self->_observed[@"vf"]=[self property:@"vf"];
-            id pts=[self property:@"time-pos"];
-            if([pts isKindOfClass:NSNumber.class] && [self send:@[@"seek",[pts stringValue],@"absolute+exact"]]>=0)self->_filterRebuildSeeks++;
+            // Seamless attach while playing: only issue an exact refresh seek when paused
+            // so live playback never suffers a pause + GOP re-decode stall on first frame.
+            if(isPaused) {
+                id pts=[self property:@"time-pos"];
+                if([pts isKindOfClass:NSNumber.class] && [self send:@[@"seek",[pts stringValue],@"absolute+exact"]]>=0)self->_filterRebuildSeeks++;
+            }
         }
         if(![self->_shader isEqual:shader] && (shader || self->_shader)) {
             if(self->_shader)[self send:@[@"change-list",@"glsl-shaders",@"remove",self->_shader]];
@@ -1275,7 +1280,8 @@ static NSArray *sanitizedFilterList(id rawVF) {
             } else if([key isKindOfClass:NSString.class] && [key hasPrefix:@"/"] && self.onPrepareLocal) {
                 uint64_t ticket=hook->id;
                 _pendingNetworkHook=@(ticket);
-                dispatch_async(dispatch_get_main_queue(),^{if(!self->_closed && self.onPrepareLocal)self.onPrepareLocal(key,ticket);});
+                void (^prepareLocal)(NSString *, uint64_t) = self.onPrepareLocal;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),^{if(!self->_closed && prepareLocal)prepareLocal(key,ticket);});
                 // An unavailable mounted file must not strand mpv's load hook.
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),_queue,^{
                     if(self->_mpv && [self->_pendingNetworkHook isEqual:@(ticket)]) {

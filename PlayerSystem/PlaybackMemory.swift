@@ -84,7 +84,8 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
     private let legacyKey = "localPlaybackMemory.v1"
     private let dbURL: URL
     nonisolated(unsafe) private var db: OpaquePointer?
-    private var records: [String: PlaybackMemoryRecord] = [:]
+    private let recordsLock = NSLock()
+    nonisolated(unsafe) private var records: [String: PlaybackMemoryRecord] = [:]
 
     init(defaults: UserDefaults = .standard, databaseURL: URL? = nil) {
         self.defaults = defaults
@@ -225,10 +226,14 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
     }
 
     private func pruneIfNeeded() {
-        guard records.count > Self.pruneThreshold else { return }
-        let retained = records.sorted { $0.value.updated > $1.value.updated }.prefix(Self.maxRecords)
-        records = Dictionary(uniqueKeysWithValues: retained.map { ($0.key, $0.value) })
-        guard let db else { return }
+        recordsLock.lock()
+        let needsPrune = records.count > Self.pruneThreshold
+        if needsPrune {
+            let retained = records.sorted { $0.value.updated > $1.value.updated }.prefix(Self.maxRecords)
+            records = Dictionary(uniqueKeysWithValues: retained.map { ($0.key, $0.value) })
+        }
+        recordsLock.unlock()
+        guard needsPrune, let db else { return }
         let sql = """
         DELETE FROM playback_memory
         WHERE path NOT IN (
@@ -238,37 +243,66 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
         sqlite3_exec(db, sql, nil, nil, nil)
     }
 
+    /// Thread-safe read-only lookup for mpv's background `on_load` hook without hopping to MainActor.
+    nonisolated func threadSafeRecord(for path: String, stamp: PlaybackFileStamp) -> PlaybackMemoryRecord? {
+        guard path.hasPrefix("/") else { return nil }
+        recordsLock.lock()
+        let record = records[path]
+        recordsLock.unlock()
+        guard let record, record.stamp == stamp else { return nil }
+        return record
+    }
+
     func record(for path: String, stamp: PlaybackFileStamp) -> PlaybackMemoryRecord? {
-        guard path.hasPrefix("/"), let record = records[path] else { return nil }
+        guard path.hasPrefix("/") else { return nil }
+        recordsLock.lock()
+        let record = records[path]
+        recordsLock.unlock()
+        guard let record else { return nil }
         guard record.stamp == stamp else { remove(path); return nil }
         return record
     }
 
     func savedPosition(for path: String) -> Double? {
-        guard path.hasPrefix("/"), let pos = records[path]?.position, pos.isFinite, pos > 5 else { return nil }
+        guard path.hasPrefix("/") else { return nil }
+        recordsLock.lock()
+        let pos = records[path]?.position
+        recordsLock.unlock()
+        guard let pos, pos.isFinite, pos > 5 else { return nil }
         return pos
     }
 
     func save(_ record: PlaybackMemoryRecord, for path: String) {
         guard path.hasPrefix("/"), record.position.isFinite, record.position >= 0, record.speed.isFinite else { return }
+        recordsLock.lock()
         if let old = records[path], old.stamp == record.stamp,
            old.position == record.position, old.speed == record.speed,
            old.audio == record.audio, old.subtitle == record.subtitle,
            old.secondarySubtitle == record.secondarySubtitle,
            old.externalSubtitle == record.externalSubtitle,
-           old.externalSecondarySubtitle == record.externalSecondarySubtitle { return }
+           old.externalSecondarySubtitle == record.externalSecondarySubtitle {
+            recordsLock.unlock()
+            return
+        }
         records[path] = record
+        recordsLock.unlock()
         upsertSQLite(record, for: path)
         pruneIfNeeded()
     }
 
     func remove(_ path: String) {
-        guard records.removeValue(forKey: path) != nil else { return }
+        recordsLock.lock()
+        let removed = records.removeValue(forKey: path)
+        recordsLock.unlock()
+        guard removed != nil else { return }
         deleteSQLite(path)
     }
 
     func resetPosition(for path: String) {
-        guard let old = records[path], old.position != 0 else { return }
+        recordsLock.lock()
+        let old = records[path]
+        recordsLock.unlock()
+        guard let old, old.position != 0 else { return }
         let updated = PlaybackMemoryRecord(
             stamp: old.stamp,
             updated: Date(),
@@ -280,12 +314,16 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
             externalSubtitle: old.externalSubtitle,
             externalSecondarySubtitle: old.externalSecondarySubtitle
         )
+        recordsLock.lock()
         records[path] = updated
+        recordsLock.unlock()
         upsertSQLite(updated, for: path)
     }
 
     func clear() {
+        recordsLock.lock()
         records.removeAll()
+        recordsLock.unlock()
         defaults.removeObject(forKey: legacyKey)
         if let db {
             sqlite3_exec(db, "DELETE FROM playback_memory;", nil, nil, nil)

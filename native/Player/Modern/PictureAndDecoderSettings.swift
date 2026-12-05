@@ -99,7 +99,8 @@ extension PlayerModel {
                         ["set", "target-trc", "auto"],
                         ["set", "target-peak", String(peakNits)],
                         ["set", "tone-mapping", toneMap],
-                        ["set", "hdr-compute-peak", "no"],
+                        ["set", "hdr-compute-peak", "yes"],
+                        ["set", "hdr-peak-percentile", "99.995"],
                         ["set", "gamut-mapping-mode", gamutMap]
                     ]
                     let accepted = await session.configureColorOutput(commands)
@@ -171,7 +172,7 @@ extension PlayerModel {
                 ["set", "target-trc", "auto"],
                 ["set", "target-peak", "auto"],
                 ["set", "tone-mapping", toneMap],
-                ["set", "hdr-compute-peak", "no"],
+                ["set", "hdr-compute-peak", isMetalGPUNext ? "yes" : "no"],
                 ["set", "gamut-mapping-mode", gamutMap]
             ]
             if isMetalGPUNext {

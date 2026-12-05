@@ -47,7 +47,17 @@ static NSString *const kIIVEVideoViewEDRShaderSource = @
 "    float3 mapped = softKneeEDR(px.rgb * u.exposureScale, u.kneeStart, u.maxHeadroom);\n"
 "    dst.write(half4(half3(mapped), half(px.a)), gid);\n"
 "}\n";
+@interface IIVEOpenGLHostView : NSOpenGLView
+@end
+
+@implementation IIVEOpenGLHostView
+- (NSView *)hitTest:(NSPoint)point { return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)preservesContentDuringLiveResize { return YES; }
+@end
+
 @interface VideoView () {
+    IIVEOpenGLHostView *_glView;
     mpv_render_context *_render;
     dispatch_queue_t _queue;
     dispatch_source_t _updates;
@@ -80,6 +90,7 @@ static NSString *const kIIVEVideoViewEDRShaderSource = @
     double _drawMaxMS, _swapMaxMS, _contextWaitMaxMS, _submitGapMaxMS, _lastSubmitTime, _lastSubmitGapMS;
     struct iive_submit_probe _mediaSubmitProbe;
     BOOL _edrSurfaceAvailable;
+    BOOL _edrPresenterInitialized;
     atomic_bool _edrSurfaceEnabled;
     _Atomic(double) _edrHeadroom;
     _Atomic(double) _edrPeakNits;
@@ -91,6 +102,10 @@ static NSString *const kIIVEVideoViewEDRShaderSource = @
     atomic_bool _metalGPUNextActive;
     CGSize _lastGPUNextDrawableSize;
     double _lastGPUNextDisplayFPS;
+    CADisplayLink *_vrrDisplayLink API_AVAILABLE(macos(14.0));
+    double _preferredContentFPS;
+    BOOL _contentPaused;
+    double _activeVRRTargetFPS;
     dispatch_queue_t _edrPresentQueue;
     CVPixelBufferRef _edrBuffers[IIVE_EDR_SLOT_COUNT];
     GLuint _edrGLTextures[IIVE_EDR_SLOT_COUNT];
@@ -108,8 +123,42 @@ static NSString *const kIIVEMetalLayerDidChangeDisplayFPSNotification = @"IIVEMe
 static void *resolveGL(void *ctx,const char *name){return dlsym(RTLD_DEFAULT,name);}
 static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_source_t)ctx,1);}
 @implementation VideoView
+- (nullable NSOpenGLContext *)glContext {
+    return _glView.openGLContext;
+}
+- (BOOL)ensureOpenGLHostView {
+    if (_glView && _glView.openGLContext) {
+        if (!_edrPresenterInitialized) {
+            _edrPresenterInitialized = YES;
+            _edrSurfaceAvailable = [self setupMetalEDRPresenter];
+            [self syncEDRLayerGeometry];
+        }
+        return YES;
+    }
+    // Standard nonlinear RGBA8 OpenGL drawable for SDR; native CAMetalLayer
+    // (Extended Linear Display P3 RGBA16F via zero-copy IOSurface) handles HDR/EDR.
+    NSOpenGLPixelFormatAttribute attrs[] = {
+        NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core,
+        NSOpenGLPFAAccelerated, NSOpenGLPFADoubleBuffer, 0
+    };
+    NSOpenGLPixelFormat *fmt = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+    if (!fmt) return NO;
+    IIVEOpenGLHostView *host = [[IIVEOpenGLHostView alloc] initWithFrame:self.bounds pixelFormat:fmt];
+    if (!host || !host.openGLContext) return NO;
+    host.wantsBestResolutionOpenGLSurface = YES;
+    host.wantsExtendedDynamicRangeOpenGLSurface = NO;
+    host.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self addSubview:host positioned:NSWindowBelow relativeTo:nil];
+    _glView = host;
+    if (!_edrPresenterInitialized) {
+        _edrPresenterInitialized = YES;
+        _edrSurfaceAvailable = [self setupMetalEDRPresenter];
+    }
+    [self syncEDRLayerGeometry];
+    return YES;
+}
 - (BOOL)setupMetalEDRPresenter {
-    _mtlDevice = MTLCreateSystemDefaultDevice();
+    if (!_mtlDevice) _mtlDevice = MTLCreateSystemDefaultDevice();
     if (!_mtlDevice) return NO;
     _mtlQueue = [_mtlDevice newCommandQueue];
     if (!_mtlQueue) return NO;
@@ -185,52 +234,60 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
                                                                        @"h": @((int)targetDrawable.height)}];
         }
         if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
-            NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
-            double fps = 60.0;
-            if (@available(macOS 12.0, *)) {
-                NSInteger maxFPS = screen.maximumFramesPerSecond;
-                if (maxFPS >= 24 && maxFPS <= 240) fps = (double)maxFPS;
-            }
-            if (fabs(fps - _lastGPUNextDisplayFPS) > 0.5) {
-                _lastGPUNextDisplayFPS = fps;
-                [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerDidChangeDisplayFPSNotification
-                                                                  object:_gpuNextLayer
-                                                                userInfo:@{@"fps": @(fps)}];
+            [self updateProMotionDisplayLink];
+            if (_activeVRRTargetFPS <= 0.0) {
+                NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+                double fps = 60.0;
+                if (@available(macOS 12.0, *)) {
+                    NSInteger maxFPS = screen.maximumFramesPerSecond;
+                    if (maxFPS >= 24 && maxFPS <= 240) fps = (double)maxFPS;
+                }
+                if (fabs(fps - _lastGPUNextDisplayFPS) > 0.5) {
+                    _lastGPUNextDisplayFPS = fps;
+                    [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerDidChangeDisplayFPSNotification
+                                                                      object:_gpuNextLayer
+                                                                    userInfo:@{@"fps": @(fps)}];
+                }
             }
         }
     }
 }
 - (instancetype)initWithFrame:(NSRect)frame {
-    // Standard nonlinear RGBA8 OpenGL drawable for SDR; native CAMetalLayer
-    // (Extended Linear Display P3 RGBA16F via zero-copy IOSurface) handles HDR/EDR.
-    NSOpenGLPixelFormatAttribute attrs[]={
-        NSOpenGLPFAOpenGLProfile,NSOpenGLProfileVersion3_2Core,
-        NSOpenGLPFAAccelerated,NSOpenGLPFADoubleBuffer,0
-    };
-    NSOpenGLPixelFormat *fmt=[[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
-    self=[super initWithFrame:frame pixelFormat:fmt];
-    if(self){
-        atomic_store(&_edrSurfaceEnabled,false);
-        atomic_store(&_edrHeadroom,1.0);
-        atomic_store(&_edrPeakNits,203.0);
-
-        self.wantsBestResolutionOpenGLSurface=YES;
-        self.wantsExtendedDynamicRangeOpenGLSurface=NO;
-        self.wantsLayer=YES;
-        self.layerContentsRedrawPolicy=NSViewLayerContentsRedrawDuringViewResize;
-        self.layerContentsPlacement=NSViewLayerContentsPlacementScaleAxesIndependently;
-        _edrSurfaceAvailable=[self setupMetalEDRPresenter];
-        [self syncEDRLayerGeometry];
-        _queue=dispatch_queue_create("org.iive.render",DISPATCH_QUEUE_SERIAL);
-        _edrPresentQueue=dispatch_queue_create("org.iive.edr.present",DISPATCH_QUEUE_SERIAL);
-        _timingLock=[NSLock new];
-        atomic_store(&_presentationLuminance,NAN);
+    // Pure NSView host: default vo=gpu-next runs on a lightweight CAMetalLayer with
+    // zero CGL context allocation. OpenGL + Metal EDR presenter are lazily created
+    // only if startRenderer: is invoked for OpenGL compatibility / fallback mode.
+    self = [super initWithFrame:frame];
+    if (self) {
+        atomic_store(&_edrSurfaceEnabled, false);
+        atomic_store(&_edrHeadroom, 1.0);
+        atomic_store(&_edrPeakNits, 203.0);
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
+        self.layerContentsPlacement = NSViewLayerContentsPlacementScaleAxesIndependently;
+        _queue = dispatch_queue_create("org.iive.render", DISPATCH_QUEUE_SERIAL);
+        _edrPresentQueue = dispatch_queue_create("org.iive.edr.present", DISPATCH_QUEUE_SERIAL);
+        _timingLock = [NSLock new];
+        atomic_store(&_presentationLuminance, NAN);
     }
     return self;
 }
 - (void)layout {
     [super layout];
+    if (_glView) {
+        _glView.frame = self.bounds;
+    }
     [self syncEDRLayerGeometry];
+    if (_glView && !atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        [self reshape];
+    }
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    if (_glView && !atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+        [self reshape];
+    } else {
+        [self updatePixelSize];
+    }
 }
 - (BOOL)preservesContentDuringLiveResize {
     return YES;
@@ -337,12 +394,15 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     }
 }
 - (BOOL)startRenderer:(mpv_handle *)mpv {
-    [self.openGLContext setView:self];[self.openGLContext update];
-    [self.openGLContext makeCurrentContext];GLint interval=1;[self.openGLContext setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
+    if (![self ensureOpenGLHostView]) return NO;
+    NSOpenGLContext *glCtx = self.glContext;
+    if (!glCtx) return NO;
+    [glCtx setView:_glView];[glCtx update];
+    [glCtx makeCurrentContext];GLint interval=1;[glCtx setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
     [NSOpenGLContext clearCurrentContext];
     __block int result;
     dispatch_sync(_queue,^{
-        [self.openGLContext makeCurrentContext];
+        [glCtx makeCurrentContext];
         mpv_opengl_init_params gl={.get_proc_address=resolveGL};
         int advanced=1;
         mpv_render_param params[]={{MPV_RENDER_PARAM_API_TYPE,MPV_RENDER_API_TYPE_OPENGL},{MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,&gl},{MPV_RENDER_PARAM_ADVANCED_CONTROL,&advanced},{0}};
@@ -371,7 +431,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     [self reshape];
 }
 - (void)reshape {
-    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire)) {
+    if (atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire) || !_glView) {
         [self updatePixelSize];
         return;
     }
@@ -381,7 +441,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         [self updatePixelSize];
         return;
     }
-    CGLContextObj gl=self.openGLContext.CGLContextObj;
+    CGLContextObj gl=self.glContext.CGLContextObj;
     if(atomic_load(&_inLiveResize)) {
         CFTimeInterval now=CACurrentMediaTime();
         // Throttle OpenGL drawable reallocation during live window dragging to ~30 Hz
@@ -391,13 +451,13 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         }
         _lastLiveReshapeTime=now;
         if(gl)CGLLockContext(gl);
-        [super reshape];
+        [_glView reshape];
         if(gl)CGLUnlockContext(gl);
         [self updatePixelSize];
         return;
     }
     if(gl)CGLLockContext(gl);
-    [super reshape];
+    [_glView reshape];
     if(gl)CGLUnlockContext(gl);
     [self updatePixelSize];
 }
@@ -425,16 +485,17 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     }
 }
 - (void)renderFrame {
-    if(!_render || atomic_load(&_windowTransition))return;
+    NSOpenGLContext *glCtx = self.glContext;
+    if(!_render || !glCtx || atomic_load(&_windowTransition))return;
     // Lock-free epoch capture before rendering: avoids acquiring _timingLock twice per frame.
     uint64_t observedEpoch=atomic_load_explicit(&_armedMediaEpoch,memory_order_acquire);
     double renderBegan=observedEpoch?NSProcessInfo.processInfo.systemUptime:0;
     atomic_store(&_renderingFrame,true);
     struct iive_render_event event={0};
     double phaseStart=iive_profile_seconds();
-    [self.openGLContext makeCurrentContext];
+    [glCtx makeCurrentContext];
     event.ms[IIVE_CURRENT]=(iive_profile_seconds()-phaseStart)*1000;
-    CGLContextObj context=self.openGLContext.CGLContextObj;
+    CGLContextObj context=glCtx.CGLContextObj;
     double contextWaitStart=iive_profile_seconds();
     CGLLockContext(context);
     double contextWaitMS=(iive_profile_seconds()-contextWaitStart)*1000;
@@ -442,7 +503,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         // Disable VSync blocking during live window resize so flushBuffer never stalls
         // the main thread's CGLLockContext in -[VideoView reshape].
         GLint interval=atomic_load(&_inLiveResize)?0:1;
-        [self.openGLContext setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
+        [glCtx setValues:&interval forParameter:NSOpenGLContextParameterSwapInterval];
     }
     event.ms[IIVE_CONTEXT_WAIT]=contextWaitMS;
     if(atomic_load_explicit(&_sampleLuminance,memory_order_relaxed)) {
@@ -527,7 +588,7 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
                     event.ms[IIVE_LUMA_ENQUEUE]=(iive_profile_seconds()-phaseStart)*1000;
                 }
                 double swapStart=iive_profile_seconds();
-                [self.openGLContext flushBuffer];
+                [glCtx flushBuffer];
                 swapMS=(iive_profile_seconds()-swapStart)*1000;
                 phaseStart=iive_profile_seconds();
                 mpv_render_context_report_swap(_render);
@@ -675,12 +736,13 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
 // This timer only collects a pending PBO. It must not run mpv update/render or
 // cause an extra presentation. Normal frames also collect completed readbacks.
 - (void)pollPresentationLuminance {
-    if(!_render || !_lumaFence || !atomic_load(&_sampleLuminance) ||
+    NSOpenGLContext *glCtx = self.glContext;
+    if(!_render || !glCtx || !_lumaFence || !atomic_load(&_sampleLuminance) ||
        atomic_load(&_windowTransition) || atomic_load(&_inLiveResize))return;
     double start=iive_profile_seconds();
     atomic_store(&_renderingFrame,true);
-    [self.openGLContext makeCurrentContext];
-    CGLContextObj context=self.openGLContext.CGLContextObj;
+    [glCtx makeCurrentContext];
+    CGLContextObj context=glCtx.CGLContextObj;
     CGLLockContext(context);
     [self collectPresentationLuminance];
     CGLUnlockContext(context);[NSOpenGLContext clearCurrentContext];
@@ -770,12 +832,15 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     }
     // The same context now targets another NSWindow's drawable. Preserve all
     // mpv GPU resources, but explicitly refresh the surface before drawing.
-    CGLContextObj gl=self.openGLContext.CGLContextObj;
-    if(gl)CGLLockContext(gl);
-    [self.openGLContext setView:self];
-    [self.openGLContext update];
-    [super reshape];
-    if(gl)CGLUnlockContext(gl);
+    NSOpenGLContext *glCtx = self.glContext;
+    if (_glView && glCtx) {
+        CGLContextObj gl = glCtx.CGLContextObj;
+        if (gl) CGLLockContext(gl);
+        [glCtx setView:_glView];
+        [glCtx update];
+        [_glView reshape];
+        if (gl) CGLUnlockContext(gl);
+    }
     [self updatePixelSize];
     atomic_store(&_windowTransition,false);
     atomic_store(&_redraw,true);
@@ -915,8 +980,82 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     atomic_store(&_pixelHeight, MAX(1, (int)size.size.height));
     return _gpuNextLayer;
 }
+- (void)vrrDisplayLinkTick:(id)sender {
+    (void)sender;
+    // Lightweight ProMotion VRR cadence anchor; MoltenVK owns _gpuNextLayer drawables.
+}
+- (void)stopProMotionDisplayLink {
+    if (@available(macOS 14.0, *)) {
+        if (_vrrDisplayLink) {
+            [_vrrDisplayLink invalidate];
+            _vrrDisplayLink = nil;
+        }
+    }
+    _activeVRRTargetFPS = 0.0;
+}
+static double iiveSelectVRRRefreshRate(double contentFPS, double screenMaxFPS) {
+    if (contentFPS <= 24.5) return fmin(screenMaxFPS, 48.0);
+    if (contentFPS <= 25.5) return fmin(screenMaxFPS, 50.0);
+    if (contentFPS <= 30.5) return fmin(screenMaxFPS, 60.0);
+    if (contentFPS <= 48.5) return fmin(screenMaxFPS, 48.0);
+    if (contentFPS <= 50.5) return fmin(screenMaxFPS, 50.0);
+    if (contentFPS <= 60.5) return fmin(screenMaxFPS, 60.0);
+    return fmin(screenMaxFPS, fmax(48.0, round(contentFPS)));
+}
+- (void)updateProMotionDisplayLink {
+    if (![NSThread isMainThread]) {
+        __weak VideoView *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf updateProMotionDisplayLink]; });
+        return;
+    }
+    if (!atomic_load_explicit(&_metalGPUNextActive, memory_order_acquire) ||
+        _contentPaused || !isfinite(_preferredContentFPS) || _preferredContentFPS < 10.0 || !self.window) {
+        [self stopProMotionDisplayLink];
+        return;
+    }
+    if (@available(macOS 14.0, *)) {
+        NSScreen *screen = self.window.screen ?: NSScreen.mainScreen;
+        double maxFPS = (double)screen.maximumFramesPerSecond;
+        if (maxFPS <= 65.0) {
+            [self stopProMotionDisplayLink];
+            return;
+        }
+        double target = iiveSelectVRRRefreshRate(_preferredContentFPS, maxFPS);
+        if (_vrrDisplayLink && fabs(target - _activeVRRTargetFPS) < 0.5) {
+            return;
+        }
+        if (!_vrrDisplayLink) {
+            _vrrDisplayLink = [self displayLinkWithTarget:self selector:@selector(vrrDisplayLinkTick:)];
+            [_vrrDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        }
+        float minRate = (float)fmax(24.0, target - 1.0);
+        float maxRate = (float)fmin(maxFPS, target + 1.0);
+        _vrrDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(minRate, maxRate, (float)target);
+        _activeVRRTargetFPS = target;
+        if (_gpuNextLayer && fabs(target - _lastGPUNextDisplayFPS) > 0.5) {
+            _lastGPUNextDisplayFPS = target;
+            [NSNotificationCenter.defaultCenter postNotificationName:kIIVEMetalLayerDidChangeDisplayFPSNotification
+                                                              object:_gpuNextLayer
+                                                            userInfo:@{@"fps": @(target)}];
+        }
+    }
+}
+- (void)setPreferredContentFPS:(double)fps paused:(BOOL)paused {
+    double safeFPS = (isfinite(fps) && fps >= 10.0 && fps <= 240.0) ? fps : 0.0;
+    if (fabs(safeFPS - _preferredContentFPS) < 0.25 && paused == _contentPaused) {
+        return;
+    }
+    _preferredContentFPS = safeFPS;
+    _contentPaused = paused;
+    [self updateProMotionDisplayLink];
+}
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self updateProMotionDisplayLink];
+}
 - (void)cancelMetalGPUNextLayer {
     atomic_store_explicit(&_metalGPUNextActive, false, memory_order_release);
+    [self stopProMotionDisplayLink];
     if (_gpuNextLayer) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -971,7 +1110,8 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     [cmd commit];
 }}
 - (BOOL)supportsExtendedDynamicRangeSurface {
-    return _edrSurfaceAvailable;
+    if (_edrPresenterInitialized) return _edrSurfaceAvailable;
+    return (_mtlDevice ?: MTLCreateSystemDefaultDevice()) != nil;
 }
 - (void)setEDRHeadroom:(double)headroom targetPeakNits:(double)peakNits {
     double safeHeadroom = (isfinite(headroom) && headroom >= 1.0) ? headroom : 1.0;
@@ -994,6 +1134,10 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
         }
         return;
     }
+    if (enabled && !_edrPresenterInitialized) {
+        _edrPresenterInitialized = YES;
+        _edrSurfaceAvailable = [self setupMetalEDRPresenter];
+    }
     BOOL next = (enabled && _edrSurfaceAvailable);
     BOOL prev = atomic_exchange_explicit(&_edrSurfaceEnabled, next ? true : false, memory_order_acq_rel);
     [self syncEDRLayerGeometry];
@@ -1015,9 +1159,10 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     NSData *profile=[data copy];
     dispatch_async(_queue, ^{
         BOOL accepted=NO;
-        if(self->_render) {
-            [self.openGLContext makeCurrentContext];
-            CGLContextObj gl=self.openGLContext.CGLContextObj;CGLLockContext(gl);
+        NSOpenGLContext *glCtx = self.glContext;
+        if(self->_render && glCtx) {
+            [glCtx makeCurrentContext];
+            CGLContextObj gl=glCtx.CGLContextObj;CGLLockContext(gl);
             mpv_byte_array bytes={.data=(void *)profile.bytes,.size=profile.length};
             mpv_render_param parameter={MPV_RENDER_PARAM_ICC_PROFILE,&bytes};
             accepted=mpv_render_context_set_parameter(self->_render,parameter)>=0;
@@ -1037,17 +1182,28 @@ static void update(void *ctx){dispatch_source_merge_data((__bridge dispatch_sour
     if(!_render)return;
     mpv_render_context_set_update_callback(_render,NULL,NULL);
     dispatch_source_cancel(_updates);
+    NSOpenGLContext *glCtx = self.glContext;
     dispatch_sync(_queue,^{
-        [self.openGLContext makeCurrentContext];
+        if (glCtx) [glCtx makeCurrentContext];
         [self destroyEDRSlotsGL];
         [self destroyLuminanceSampler];
         mpv_render_context_free(self->_render);self->_render=NULL;
-        [NSOpenGLContext clearCurrentContext];
+        if (glCtx) [NSOpenGLContext clearCurrentContext];
     });
     _updates=nil;
+    if (_glView) {
+        IIVEOpenGLHostView *host = _glView;
+        _glView = nil;
+        if ([NSThread isMainThread]) {
+            [host removeFromSuperview];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{ [host removeFromSuperview]; });
+        }
+    }
 }
 - (void)dealloc {
     [self cancelPendingSingleClick];
+    [self stopProMotionDisplayLink];
 }
 @end
 
