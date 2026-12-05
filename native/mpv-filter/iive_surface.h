@@ -27,3 +27,6 @@ CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *image);
 bool iive_surface_supported_input(const struct mp_image *image);
 // Scales/converts a software or VideoToolbox hardware frame into dst via mp_sws_scale.
 int iive_surface_scale_input(struct mp_sws_context *sws, struct mp_image *dst, struct mp_image *src);
+// Extracts a 6x4 interior luma signature (384 bytes) via Metal GPU without locking IOSurface on CPU;
+// falls back to CPU read only for non-IOSurface buffers.
+bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef buf, uint8_t sig[384]);

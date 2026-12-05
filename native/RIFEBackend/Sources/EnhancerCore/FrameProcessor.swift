@@ -87,12 +87,13 @@ public final class FrameProcessor {
   }
   return false
  }
- public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false) throws -> [VideoFrame] {
+ public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false,precomputedSignature:[UInt8]?=nil) throws -> [VideoFrame] {
   lastTiming=nil
   guard pts.isNumeric,CVPixelBufferGetWidth(pixels)==width,CVPixelBufferGetHeight(pixels)==height,[kCVPixelFormatType_32BGRA,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange].contains(CVPixelBufferGetPixelFormatType(pixels)) else {throw BackendError.invalid("Expected fixed-size BGRA8, NV12, or P010 and numeric PTS")}
+  let validPreSig=(precomputedSignature?.count == 384) ? precomputedSignature : nil
   guard let (prev,prevPTS)=previous else {
    if preroll { needsPrerollRebase=true }
-   else { _=try stream.push(pixels,timesteps:[]);previousSignature=Self.signature(pixels) }
+   else { _=try stream.push(pixels,timesteps:[]);previousSignature=validPreSig ?? Self.signature(pixels) }
    previous=(pixels,pts);return []
   }
   guard CVPixelBufferGetPixelFormatType(prev)==CVPixelBufferGetPixelFormatType(pixels) else {throw BackendError.invalid("Reset stream before changing input format")}
@@ -123,19 +124,20 @@ public final class FrameProcessor {
    previousSignature=Self.signature(prev);needsPrerollRebase=false
   }
   if preparation != nil {
-   previous=(pixels,pts);previousSignature=Self.signature(pixels)
+   previous=(pixels,pts);previousSignature=validPreSig ?? Self.signature(pixels)
    return schedule.map {VideoFrame(pixels:prev,pts:$0.pts,synthesized:false)}
   }
   if fallback {
    previous=(pixels,pts);previousSignature=nil
    return [VideoFrame(pixels:prev,pts:prevPTS,synthesized:false)]
   }
-  let signature=Self.signature(pixels)
+  let signature=validPreSig ?? Self.signature(pixels)
   let analysis=Self.analyzeInterior(previousSignature,signature)
   // Match Apple FI's 6x4 interior block-grid analysis: ignore outer watermark/ticker margins,
-  // avoid 3x chroma dilution on slow motion, and allow VFR/mpdecimate 4x intervals up to 0.35s
-  // (up to 16 ticks) without falsely triggering scene-cut static holds.
-  let cut=(analysis.mean>42.0 && analysis.normMean>28.0) || span>0.35 || (fixedFactor==0 && schedule.count>16)
+  // scale cut threshold in dark/night scenes (avgLuma < 55) so low-key cuts aren't missed,
+  // and allow VFR/mpdecimate 4x intervals up to 0.35s without false scene-cut holds.
+  let lumaScale=min(1.0, max(0.38, analysis.avgLuma / 55.0))
+  let cut=(analysis.mean>42.0*lumaScale && analysis.normMean>28.0*lumaScale) || span>0.35 || (fixedFactor==0 && schedule.count>16)
   let strictDup=(analysis.trimmedMean<0.45) && (analysis.maxBlockMad<2.2) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<5)
   let grainyStatic=(analysis.trimmedMean<0.95) && (analysis.maxBlockShift<0.75) && (analysis.movingBlocks<=1) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<4)
   let duplicate=strictDup || grainyStatic
@@ -222,11 +224,12 @@ public final class FrameProcessor {
    count=index
   }
  }
- static func analyzeInterior(_ a:[UInt8]?,_ b:[UInt8]?)->(mean:Double, normMean:Double, trimmedMean:Double, maxBlockMad:Double, maxBlockShift:Double, movingBlocks:Int, strongBlocks:Int, subtlePanBlocks:Int) {
-  guard let a,let b,a.count==384,b.count==384 else{return (255.0, 255.0, 255.0, 255.0, 255.0, 24, 24, 24)}
-  var sumDiff=0
-  for i in 0..<384 { sumDiff+=Int(a[i])-Int(b[i]) }
+ static func analyzeInterior(_ a:[UInt8]?,_ b:[UInt8]?)->(mean:Double, normMean:Double, trimmedMean:Double, maxBlockMad:Double, maxBlockShift:Double, movingBlocks:Int, strongBlocks:Int, subtlePanBlocks:Int, avgLuma:Double) {
+  guard let a,let b,a.count==384,b.count==384 else{return (255.0, 255.0, 255.0, 255.0, 255.0, 24, 24, 24, 128.0)}
+  var sumDiff=0, sumLuma=0
+  for i in 0..<384 { let av=Int(a[i]), bv=Int(b[i]); sumDiff+=av-bv; sumLuma+=av+bv }
   let delta=Double(sumDiff)/384.0
+  let avgLuma=Double(sumLuma)/768.0
   var totalMad=0.0, totalNorm=0.0, max1=0.0, max2=0.0, maxShift=0.0
   var movingBlocks=0, strongBlocks=0, subtlePanBlocks=0
   for blk in 0..<24 {
@@ -251,6 +254,6 @@ public final class FrameProcessor {
    if mad>=3.2 || sigPx>=5 { strongBlocks+=1 }
    if bshift>=0.45 { subtlePanBlocks+=1 }
   }
-  return (totalMad/24.0, totalNorm/24.0, (totalMad-max1-max2)/22.0, max1, maxShift, movingBlocks, strongBlocks, subtlePanBlocks)
+  return (totalMad/24.0, totalNorm/24.0, (totalMad-max1-max2)/22.0, max1, maxShift, movingBlocks, strongBlocks, subtlePanBlocks, avgLuma)
  }
 }

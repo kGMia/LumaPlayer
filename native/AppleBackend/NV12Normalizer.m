@@ -10,6 +10,8 @@
 @property id<MTLDevice> device;
 @property id<MTLCommandQueue> queue;
 @property id<MTLComputePipelineState> pipeline;
+@property id<MTLComputePipelineState> lumaSigPipeline;
+@property id<MTLBuffer> lumaSigBuffer;
 @property CVMetalTextureCacheRef textures;
 @property uint64_t frameCount;
 @end
@@ -22,15 +24,15 @@
 }
 @end
 
-static id<MTLComputePipelineState> cachedNormalizePipeline(id<MTLDevice> device) {
+static id<MTLLibrary> cachedNormalizeLibrary(id<MTLDevice> device) {
     static NSLock *cacheLock = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{ cacheLock = [NSLock new]; });
     static uint64_t cachedRegistryID = 0;
-    static id<MTLComputePipelineState> cachedPipeline = nil;
+    static id<MTLLibrary> cachedLib = nil;
     [cacheLock lock];
-    if (cachedPipeline && cachedRegistryID == device.registryID) {
-        id<MTLComputePipelineState> result = cachedPipeline;
+    if (cachedLib && cachedRegistryID == device.registryID) {
+        id<MTLLibrary> result = cachedLib;
         [cacheLock unlock];
         return result;
     }
@@ -42,16 +44,53 @@ static id<MTLComputePipelineState> cachedNormalizePipeline(id<MTLDevice> device)
     if (!library) {
         library = [device newLibraryWithSource:[NSString stringWithUTF8String:iive_nv12_source] options:nil error:nil];
     }
-    id<MTLFunction> function = [library newFunctionWithName:@"normalizeNV12"];
+    if (!library) return nil;
+
+    [cacheLock lock];
+    cachedRegistryID = device.registryID;
+    cachedLib = library;
+    [cacheLock unlock];
+    return library;
+}
+
+static id<MTLComputePipelineState> cachedComputePipeline(id<MTLDevice> device, NSString *name) {
+    static NSLock *cacheLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ cacheLock = [NSLock new]; });
+    static uint64_t cachedRegistryID = 0;
+    static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *cache = nil;
+    [cacheLock lock];
+    if (cache && cachedRegistryID == device.registryID) {
+        id<MTLComputePipelineState> hit = cache[name];
+        if (hit) {
+            [cacheLock unlock];
+            return hit;
+        }
+    }
+    [cacheLock unlock];
+
+    id<MTLLibrary> library = cachedNormalizeLibrary(device);
+    id<MTLFunction> function = library ? [library newFunctionWithName:name] : nil;
+    if (!function) {
+        id<MTLLibrary> srcLib = [device newLibraryWithSource:[NSString stringWithUTF8String:iive_nv12_source] options:nil error:nil];
+        function = srcLib ? [srcLib newFunctionWithName:name] : nil;
+    }
     if (!function) return nil;
     id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:nil];
     if (!pipeline) return nil;
 
     [cacheLock lock];
-    cachedRegistryID = device.registryID;
-    cachedPipeline = pipeline;
+    if (!cache || cachedRegistryID != device.registryID) {
+        cache = [NSMutableDictionary dictionary];
+        cachedRegistryID = device.registryID;
+    }
+    cache[name] = pipeline;
     [cacheLock unlock];
     return pipeline;
+}
+
+static id<MTLComputePipelineState> cachedNormalizePipeline(id<MTLDevice> device) {
+    return cachedComputePipeline(device, @"normalizeNV12");
 }
 
 static void propagateAttachmentOrDefault(CVPixelBufferRef source, CVPixelBufferRef destination, CFStringRef key, CFStringRef fallback) {
@@ -66,6 +105,8 @@ void *iive_nv12_create(void) { @autoreleasepool {
     if(!engine.device)return NULL;
     engine.queue=[engine.device newCommandQueue];
     engine.pipeline=cachedNormalizePipeline(engine.device);
+    engine.lumaSigPipeline=cachedComputePipeline(engine.device, @"extractLumaSignature");
+    engine.lumaSigBuffer=[engine.device newBufferWithLength:384 options:MTLResourceStorageModeShared];
     CVMetalTextureCacheRef textures=NULL;
     if(!engine.queue || !engine.pipeline || CVMetalTextureCacheCreate(NULL,NULL,engine.device,NULL,&textures)!=kCVReturnSuccess)return NULL;
     engine.textures=textures;
@@ -138,6 +179,64 @@ bool iive_nv12_normalize_matrix(void *handle,CVPixelBufferRef source,CVPixelBuff
         CVBufferSetAttachment(destination,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(destination,kCVImageBufferChromaLocationBottomFieldKey,kCVImageBufferChromaLocation_Center,kCVAttachmentMode_ShouldPropagate);
     }
+    return ok;
+}}
+bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[384]) { @autoreleasepool {
+    if (!handle || !source || !out_sig || !CVPixelBufferGetIOSurface(source)) return false;
+    IIVENormalizer *engine = (__bridge IIVENormalizer *)handle;
+    if (!engine.lumaSigPipeline || !engine.lumaSigBuffer || !engine.textures) return false;
+    OSType fmt = CVPixelBufferGetPixelFormatType(source);
+    MTLPixelFormat mtlFmt;
+    uint32_t isBGRA = 0;
+    size_t w = 0, h = 0;
+    if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+        mtlFmt = MTLPixelFormatR16Unorm;
+        w = CVPixelBufferGetWidthOfPlane(source, 0);
+        h = CVPixelBufferGetHeightOfPlane(source, 0);
+    } else if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+        mtlFmt = MTLPixelFormatR8Unorm;
+        w = CVPixelBufferGetWidthOfPlane(source, 0);
+        h = CVPixelBufferGetHeightOfPlane(source, 0);
+    } else if (fmt == kCVPixelFormatType_32BGRA) {
+        mtlFmt = MTLPixelFormatBGRA8Unorm;
+        isBGRA = 1;
+        w = CVPixelBufferGetWidth(source);
+        h = CVPixelBufferGetHeight(source);
+    } else {
+        return false;
+    }
+    if (w == 0 || h == 0) return false;
+    engine.frameCount++;
+    if ((engine.frameCount & 63) == 0) {
+        CVMetalTextureCacheFlush(engine.textures, 0);
+    }
+    CVMetalTextureRef texRef = NULL;
+    NSDictionary *attrs = @{(__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderRead)};
+    CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(NULL, engine.textures, source,
+        (__bridge CFDictionaryRef)attrs, mtlFmt, w, h, 0, &texRef);
+    if (rc != kCVReturnSuccess || !texRef) return false;
+    id<MTLTexture> tex = CVMetalTextureGetTexture(texRef);
+    bool ok = false;
+    if (tex) {
+        id<MTLCommandBuffer> cmd = [engine.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (cmd && enc) {
+            [enc setComputePipelineState:engine.lumaSigPipeline];
+            [enc setTexture:tex atIndex:0];
+            [enc setBuffer:engine.lumaSigBuffer offset:0 atIndex:0];
+            [enc setBytes:&isBGRA length:sizeof(isBGRA) atIndex:1];
+            NSUInteger tg = MIN((NSUInteger)64, engine.lumaSigPipeline.maxTotalThreadsPerThreadgroup);
+            [enc dispatchThreads:MTLSizeMake(384, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status == MTLCommandBufferStatusCompleted) {
+                memcpy(out_sig, engine.lumaSigBuffer.contents, 384);
+                ok = true;
+            }
+        }
+    }
+    CFRelease(texRef);
     return ok;
 }}
 void iive_nv12_destroy(void *handle) { if(handle){id released=CFBridgingRelease(handle);(void)released;} }

@@ -310,49 +310,11 @@ static CVPixelBufferRef composite_original_split(struct engine *e, struct mp_ima
     CVPixelBufferRelease(sr_pixels);
     return comp;
 }
-static bool extract_luma_sig(CVPixelBufferRef buf, uint8_t sig[384]) {
-    if (!buf || CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly)) return false;
-    bool is_p010 = (CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
-    const uint8_t *p = CVPixelBufferGetBaseAddressOfPlane(buf, 0);
-    int w = (int)CVPixelBufferGetWidth(buf), h = (int)CVPixelBufferGetHeight(buf);
-    size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
-    if (!p || w <= 0 || h <= 0) { CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly); return false; }
-    int x0 = w / 8, x1 = w - x0;
-    int y0 = h / 7, y1 = h - y0;
-    if (x1 - x0 < 24 || y1 - y0 < 16) { x0 = 0; x1 = w; y0 = 0; y1 = h; }
-    const int cols = 6, rows = 4;
-    int cell_w = (x1 - x0) / cols; if (cell_w < 4) cell_w = 4;
-    int cell_h = (y1 - y0) / rows; if (cell_h < 4) cell_h = 4;
-    int idx = 0;
-    for (int gy = 0; gy < rows; gy++) {
-        int by0 = y0 + gy * cell_h;
-        for (int gx = 0; gx < cols; gx++) {
-            int bx0 = x0 + gx * cell_w;
-            for (int sy = 0; sy < 4; sy++) {
-                int y = by0 + (sy * cell_h) / 4; if (y >= h) y = h - 1;
-                if (is_p010) {
-                    const uint16_t *r16 = (const uint16_t *)(p + (size_t)y * stride);
-                    for (int sx = 0; sx < 4; sx++) {
-                        int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1;
-                        sig[idx++] = (uint8_t)(r16[x] >> 8);
-                    }
-                } else {
-                    const uint8_t *r8 = p + (size_t)y * stride;
-                    for (int sx = 0; sx < 4; sx++) {
-                        int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1;
-                        sig[idx++] = r8[x];
-                    }
-                }
-            }
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-    return true;
-}
 static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cut, bool *is_dup, bool *is_relaxed_dup) {
-    int sum_diff = 0;
-    for (int i = 0; i < 384; i++) sum_diff += (int)a[i] - (int)b[i];
+    int sum_diff = 0, sum_luma = 0;
+    for (int i = 0; i < 384; i++) { int av = (int)a[i], bv = (int)b[i]; sum_diff += av - bv; sum_luma += av + bv; }
     double delta = (double)sum_diff / 384.0;
+    double avg_luma = (double)sum_luma / 768.0;
     double total_mad = 0, total_norm = 0, max1 = 0, max2 = 0, max_bshift = 0;
     int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0;
     for (int blk = 0; blk < 24; blk++) {
@@ -382,8 +344,9 @@ static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cu
     double mean = total_mad / 24.0;
     double norm_mean = total_norm / 24.0;
     double trimmed_mean = (total_mad - max1 - max2) / 22.0;
-    // Illumination-normalized residual distinguishes true scene cuts from global flash/fade transitions.
-    *is_cut = (mean > 42.0) && (norm_mean > 28.0);
+    // Adaptive dark-scene scaling (avgLuma < 55) prevents missed night-scene cuts.
+    double luma_scale = fmin(1.0, fmax(0.38, avg_luma / 55.0));
+    *is_cut = (mean > 42.0 * luma_scale) && (norm_mean > 28.0 * luma_scale);
     // Fine-grained static detection: distinguish true duplicates and zero-mean codec grain
     // from localized small-subject motion (strong_blocks) and ultra-slow camera pans (subtle_pan_blocks).
     bool strict_dup = (trimmed_mean < 0.45) && (max1 < 2.2) && (strong_blocks == 0) && (subtle_pan_blocks < 5);
@@ -456,12 +419,12 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     double pair_dt = (fi && e->previous) ? (img->pts - e->previous->pts) : 0;
     if(fi && !backstep_preroll) {
         bool relaxed_dup = false;
-        has_curr_sig = extract_luma_sig(input, curr_sig);
+        has_curr_sig = iive_surface_luma_sig(&e->normalizer, input, curr_sig);
         if(e->previous) {
             if (pair_dt > 0.35) {
                 dup = true;
             } else {
-                if (!e->has_prev_sig) e->has_prev_sig = extract_luma_sig(e->previous_pixels, e->prev_sig);
+                if (!e->has_prev_sig) e->has_prev_sig = iive_surface_luma_sig(&e->normalizer, e->previous_pixels, e->prev_sig);
                 if (has_curr_sig && e->has_prev_sig) analyze_sigs(curr_sig, e->prev_sig, &cut, &dup, &relaxed_dup);
                 else cut = true;
             }

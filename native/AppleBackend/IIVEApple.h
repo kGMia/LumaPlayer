@@ -30,4 +30,5 @@ void iive_apple_prewarm_fi_hdr(int width, int height, int multiplier, int qualit
 void *iive_nv12_create(void);
 bool iive_nv12_normalize(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma);
 bool iive_nv12_normalize_matrix(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix);
+bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[384]);
 void iive_nv12_destroy(void *handle);

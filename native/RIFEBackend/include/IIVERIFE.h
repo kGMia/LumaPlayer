@@ -78,6 +78,9 @@ int32_t iive_stream_push(void *handle,const void *pixels,double pts);
 // Caller guarantees these intervals cannot be displayed; restore normal push
 // with sufficient adjacent-pair context before the target. Same drain contract.
 int32_t iive_stream_push_preroll(void *handle,const void *pixels,double pts,int32_t preroll);
+// Same as iive_stream_push_preroll, accepting an optional precomputed 384-byte interior luma
+// signature (e.g. from GPU compute) so FrameProcessor skips CPU CVPixelBufferLockBaseAddress.
+int32_t iive_stream_push_preroll_sig(void *handle,const void *pixels,double pts,int32_t preroll,const uint8_t *sig,int32_t sig_len);
 int32_t iive_stream_finish(void *handle,double end_pts);
 // NULL when empty. Returned CVPixelBuffer is +1, released via release_frame.
 void *iive_stream_pop(void *handle,double *pts,int32_t *synthesized);

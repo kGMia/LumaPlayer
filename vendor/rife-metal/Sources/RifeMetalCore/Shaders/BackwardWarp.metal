@@ -184,6 +184,16 @@ kernel void rifeBlendAndPack(
     half3 w1 = half3(warped1[rgbBase + 0], warped1[rgbBase + 1], warped1[rgbBase + 2]);
 
     half m = mask[flatIdx];
+    // Subtitle/logo band anti-ghosting: sharpen occlusion mask when warped frames
+    // diverge strongly on high-contrast strokes in bottom 22% / top 14% margins.
+    float normY = float(gid.y) / max(1.0f, float(H));
+    if (normY >= 0.78f || normY <= 0.14f) {
+        float diff = abs(float(w0.r) - float(w1.r)) + abs(float(w0.g) - float(w1.g)) + abs(float(w0.b) - float(w1.b));
+        float hiLuma = max(max(float(w0.g), float(w1.g)), 0.0f);
+        if (diff > 0.75f && hiLuma > 0.65f) {
+            m = clamp(m * 3.0h, -8.0h, 8.0h);
+        }
+    }
     // sigmoid(x) = 1 / (1 + exp(-x))
     half mSig = 1.0h / (1.0h + exp(-m));
 
@@ -232,6 +242,14 @@ kernel void rifeBlendUpsampleMaskAndPack(
     float m11 = float(maskInternal[v1 * iW + u1]);
     float m = mix(mix(m00, m01, du), mix(m10, m11, du), dv);
 
+    float normY = float(gid.y) / max(1.0f, float(H));
+    if (normY >= 0.78f || normY <= 0.14f) {
+        float diff = abs(float(w0.r) - float(w1.r)) + abs(float(w0.g) - float(w1.g)) + abs(float(w0.b) - float(w1.b));
+        float hiLuma = max(max(float(w0.g), float(w1.g)), 0.0f);
+        if (diff > 0.75f && hiLuma > 0.65f) {
+            m = clamp(m * 3.0f, -8.0f, 8.0f);
+        }
+    }
     half mh = half(m);
     half mSig = 1.0h / (1.0h + exp(-mh));
 
@@ -277,6 +295,14 @@ kernel void rifeBlendUpsampleMaskAndPackCropped(
     float m11 = float(maskInternal[v1 * iW + u1]);
     float m = mix(mix(m00, m01, du), mix(m10, m11, du), dv);
 
+    float normY = float(gid.y) / max(1.0f, float(output.get_height()));
+    if (normY >= 0.78f || normY <= 0.14f) {
+        float diff = abs(float(w0.r) - float(w1.r)) + abs(float(w0.g) - float(w1.g)) + abs(float(w0.b) - float(w1.b));
+        float hiLuma = max(max(float(w0.g), float(w1.g)), 0.0f);
+        if (diff > 0.75f && hiLuma > 0.65f) {
+            m = clamp(m * 3.0f, -8.0f, 8.0f);
+        }
+    }
     half mh = half(m);
     half mSig = 1.0h / (1.0h + exp(-mh));
 

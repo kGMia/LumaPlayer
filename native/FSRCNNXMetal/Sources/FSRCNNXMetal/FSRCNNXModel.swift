@@ -87,19 +87,55 @@ private enum FSRKernelCache {
     }
 }
 
-/// Bounded LRU cache of compiled MPSGraphExecutable instances keyed by (device, resolution, tier).
-/// Eliminates 200-500 ms graph recompilation stalls when switching episodes or toggling SR.
+/// Bounded LRU + on-disk `.mpsgraphpackage` cache of compiled MPSGraphExecutable instances.
+/// Eliminates 200-500 ms graph recompilation stalls across cold launches and episode switches.
 private enum FSRExecutableCache {
     struct Key: Hashable {
         let deviceID: UInt64
         let width: Int
         let height: Int
         let tier: Int
+        let weightsSHA: String
     }
     private static let lock = NSLock()
     private static let maxEntries = 6
+    private static let maxDiskPackages = 12
+    private static let diskQueue = DispatchQueue(label: "org.iive.fsrcnnx.diskcache", qos: .utility)
     nonisolated(unsafe) private static var entries: [Key: MPSGraphExecutable] = [:]
     nonisolated(unsafe) private static var order: [Key] = []
+
+    private static var cacheDirectory: URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.lumaplayer.app"
+        return caches.appendingPathComponent(bundleID, isDirectory: true)
+            .appendingPathComponent("mpsgraph", isDirectory: true)
+            .appendingPathComponent("fsrcnnx", isDirectory: true)
+    }
+
+    private static func packageURL(for key: Key) -> URL? {
+        guard let dir = cacheDirectory else { return nil }
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osTag = "\(osVer.majorVersion)_\(osVer.minorVersion)_\(osVer.patchVersion)"
+        let shaPrefix = String(key.weightsSHA.prefix(12))
+        let name = "fsr_t\(key.tier)_\(key.width)x\(key.height)_dev\(key.deviceID)_os\(osTag)_\(shaPrefix).mpsgraphpackage"
+        return dir.appendingPathComponent(name, isDirectory: true)
+    }
+
+    private static func pruneDiskCacheIfNeeded() {
+        guard let dir = cacheDirectory else { return }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else { return }
+        let pkgs = urls.filter { $0.pathExtension == "mpsgraphpackage" }
+        guard pkgs.count > maxDiskPackages else { return }
+        let sorted = pkgs.sorted {
+            let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return a < b
+        }
+        for old in sorted.prefix(pkgs.count - maxDiskPackages) {
+            try? fm.removeItem(at: old)
+        }
+    }
 
     static func contains(_ key: Key) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -117,7 +153,24 @@ private enum FSRExecutableCache {
             return hit
         }
         lock.unlock()
-        let compiled = try build()
+
+        var resolvedExecutable: MPSGraphExecutable? = nil
+        if #available(macOS 14.0, *), let pkgURL = packageURL(for: key), FileManager.default.fileExists(atPath: pkgURL.path) {
+            let desc = MPSGraphCompilationDescriptor()
+            desc.optimizationLevel = .level1
+            resolvedExecutable = MPSGraphExecutable(package: pkgURL, descriptor: desc)
+        }
+
+        let compiled: MPSGraphExecutable
+        let shouldSerialize: Bool
+        if let loaded = resolvedExecutable {
+            compiled = loaded
+            shouldSerialize = false
+        } else {
+            compiled = try build()
+            shouldSerialize = true
+        }
+
         lock.lock()
         if entries[key] == nil {
             entries[key] = compiled
@@ -129,6 +182,18 @@ private enum FSRExecutableCache {
         }
         let resolved = entries[key] ?? compiled
         lock.unlock()
+
+        if shouldSerialize, #available(macOS 14.0, *), let dir = cacheDirectory, let pkgURL = packageURL(for: key) {
+            diskQueue.async {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                guard !fm.fileExists(atPath: pkgURL.path) else { return }
+                let serDesc = MPSGraphExecutableSerializationDescriptor()
+                serDesc.append = false
+                resolved.serialize(package: pkgURL, descriptor: serDesc)
+                pruneDiskCacheIfNeeded()
+            }
+        }
         return resolved
     }
 }
@@ -232,7 +297,7 @@ public final class FSRCNNXModel {
         // not a resident-memory cap; large outputs keep the old zero minimum.
         let keepOutputs = UInt64(width*2) * UInt64(height*2) * 3 <= 32 * 1024 * 1024 ? 2 : 0
         outputs=try Self.pool(width*2,height*2,minimum:keepOutputs)
-        let cacheKey = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue)
+        let cacheKey = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue, weightsSHA: weights.sha256)
         let loadedWeights = weights
         executable = try FSRExecutableCache.executable(for: cacheKey) {
             let graph=MPSGraph(), shape:[NSNumber]=inShape
@@ -281,7 +346,8 @@ public final class FSRCNNXModel {
     public static func prewarmAsync(width: Int, height: Int, tier: FSRCNNXTier) {
         guard width > 0, height > 0, width <= 2560, height <= 1440, width % 2 == 0, height % 2 == 0,
               let device = MTLCreateSystemDefaultDevice() else { return }
-        let key = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue)
+        let sha = (try? FSRWeights.load(tier).sha256) ?? "v1"
+        let key = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue, weightsSHA: sha)
         if FSRExecutableCache.contains(key) { return }
         prewarmLock.lock()
         let inserted = prewarmInFlight.insert(key).inserted

@@ -8,6 +8,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <libavutil/buffer.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixfmt.h>
 #include "video/mp_image.h"
 #include "video/img_format.h"
 #include "video/sws_utils.h"
@@ -18,9 +20,72 @@ struct surface {
     CVPixelBufferRef pixels;
     struct surface *next;
 };
+struct vt_frames_entry {
+    int w;
+    int h;
+    bool is_p010;
+    AVBufferRef *ref;
+};
+#define IIVE_VT_FRAMES_CACHE_MAX 8
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct surface *surfaces;
+static AVBufferRef *vt_device_ctx;
+static struct vt_frames_entry vt_frames_cache[IIVE_VT_FRAMES_CACHE_MAX];
+static int vt_frames_cache_next;
+
+static AVBufferRef *acquire_vt_hwframes_ctx(int w, int h, bool is_p010) {
+    pthread_mutex_lock(&mutex);
+    for (int i = 0; i < IIVE_VT_FRAMES_CACHE_MAX; i++) {
+        if (vt_frames_cache[i].ref &&
+            vt_frames_cache[i].w == w &&
+            vt_frames_cache[i].h == h &&
+            vt_frames_cache[i].is_p010 == is_p010) {
+            AVBufferRef *hit = av_buffer_ref(vt_frames_cache[i].ref);
+            pthread_mutex_unlock(&mutex);
+            return hit;
+        }
+    }
+    if (!vt_device_ctx) {
+        if (av_hwdevice_ctx_create(&vt_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, NULL, NULL, 0) < 0) {
+            vt_device_ctx = NULL;
+            pthread_mutex_unlock(&mutex);
+            return NULL;
+        }
+    }
+    AVBufferRef *fref = av_hwframe_ctx_alloc(vt_device_ctx);
+    if (!fref) {
+        pthread_mutex_unlock(&mutex);
+        return NULL;
+    }
+    AVHWFramesContext *fctx = (AVHWFramesContext *)fref->data;
+    fctx->format = AV_PIX_FMT_VIDEOTOOLBOX;
+    fctx->sw_format = is_p010 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    fctx->width = w;
+    fctx->height = h;
+    if (av_hwframe_ctx_init(fref) < 0) {
+        av_buffer_unref(&fref);
+        pthread_mutex_unlock(&mutex);
+        return NULL;
+    }
+    int slot = vt_frames_cache_next % IIVE_VT_FRAMES_CACHE_MAX;
+    vt_frames_cache_next++;
+    av_buffer_unref(&vt_frames_cache[slot].ref);
+    vt_frames_cache[slot] = (struct vt_frames_entry){
+        .w = w, .h = h, .is_p010 = is_p010, .ref = fref
+    };
+    AVBufferRef *ret = av_buffer_ref(fref);
+    pthread_mutex_unlock(&mutex);
+    return ret;
+}
+
+static void release_vt_surface(void *opaque, uint8_t *unused) {
+    (void)unused;
+    if (opaque)
+        CVPixelBufferRelease((CVPixelBufferRef)opaque);
+}
+
 static void release_surface(void *opaque, uint8_t *unused) {
+    (void)unused;
     struct surface *entry=opaque;
     pthread_mutex_lock(&mutex);
     struct surface **link=&surfaces;
@@ -37,15 +102,73 @@ struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *att
     bool is_p010 = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
     bool is_nv12 = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     if ((!is_nv12 && !is_p010) ||
-        CVPixelBufferGetPlaneCount(pixels)!=2 || !CVPixelBufferGetIOSurface(pixels) ||
-        CVPixelBufferLockBaseAddress(pixels,kCVPixelBufferLock_ReadOnly)) {
+        CVPixelBufferGetPlaneCount(pixels)!=2 || !CVPixelBufferGetIOSurface(pixels)) {
+        CVPixelBufferRelease(pixels); return NULL;
+    }
+    int w = (int)CVPixelBufferGetWidth(pixels);
+    int h = (int)CVPixelBufferGetHeight(pixels);
+    enum mp_imgfmt sw_fmt = is_p010 ? IMGFMT_P010 : IMGFMT_NV12;
+
+    // Zero-copy VideoToolbox hardware frame fast path: avoids CPU base-address lock
+    // and Vulkan Staging Buffer re-upload in vo=gpu-next (libplacebo binds IOSurface directly).
+    AVBufferRef *hwctx = acquire_vt_hwframes_ctx(w, h, is_p010);
+    if (hwctx) {
+        if (!is_p010) {
+            if (!CVBufferHasAttachment(pixels, kCVImageBufferYCbCrMatrixKey))
+                CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            if (!CVBufferHasAttachment(pixels, kCVImageBufferColorPrimariesKey))
+                CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            if (!CVBufferHasAttachment(pixels, kCVImageBufferTransferFunctionKey))
+                CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            if (!CVBufferHasAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey))
+                CVBufferSetAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
+        }
+        struct mp_image *out = mp_image_new_dummy_ref(NULL);
+        if (!out) {
+            av_buffer_unref(&hwctx);
+            CVPixelBufferRelease(pixels);
+            return NULL;
+        }
+        out->bufs[0] = av_buffer_create((uint8_t *)pixels, 0, release_vt_surface, pixels, AV_BUFFER_FLAG_READONLY);
+        if (!out->bufs[0]) {
+            av_buffer_unref(&hwctx);
+            talloc_free(out);
+            CVPixelBufferRelease(pixels);
+            return NULL;
+        }
+        mp_image_sethwfmt(out, IMGFMT_VIDEOTOOLBOX, sw_fmt);
+        mp_image_set_size(out, w, h);
+        out->planes[3] = (uint8_t *)pixels;
+        out->hwctx = hwctx;
+        struct pl_bit_encoding wrapped_bits = out->params.repr.bits;
+        mp_image_copy_attributes(out, attributes);
+        out->params.repr.bits = wrapped_bits;
+        out->params.hw_subfmt = sw_fmt;
+        if (is_p010) {
+            if (out->params.repr.sys == PL_COLOR_SYSTEM_UNKNOWN)
+                out->params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+        } else {
+            out->params.repr.sys = PL_COLOR_SYSTEM_BT_709;
+        }
+        out->params.repr.levels = PL_COLOR_LEVELS_LIMITED;
+        out->params.chroma_location = is_p010 && attributes->params.chroma_location != PL_CHROMA_UNKNOWN
+            ? attributes->params.chroma_location : PL_CHROMA_CENTER;
+        struct mp_rect crop = attributes->params.crop;
+        out->params.crop = (struct mp_rect){
+            .x0 = lrint((double)crop.x0 * out->w / attributes->w), .y0 = lrint((double)crop.y0 * out->h / attributes->h),
+            .x1 = lrint((double)crop.x1 * out->w / attributes->w), .y1 = lrint((double)crop.y1 * out->h / attributes->h)};
+        return out;
+    }
+
+    // Fallback software path if AVHWFramesContext allocation is unavailable.
+    if (CVPixelBufferLockBaseAddress(pixels,kCVPixelBufferLock_ReadOnly)) {
         CVPixelBufferRelease(pixels); return NULL;
     }
     struct surface *entry=calloc(1,sizeof(*entry));
     if (!entry) {CVPixelBufferUnlockBaseAddress(pixels,kCVPixelBufferLock_ReadOnly);CVPixelBufferRelease(pixels);return NULL;}
     entry->pixels=pixels;
-    struct mp_image view={0}; mp_image_setfmt(&view, is_p010 ? IMGFMT_P010 : IMGFMT_NV12);
-    mp_image_set_size(&view,CVPixelBufferGetWidth(pixels),CVPixelBufferGetHeight(pixels));
+    struct mp_image view={0}; mp_image_setfmt(&view, sw_fmt);
+    mp_image_set_size(&view,w,h);
     for (int i=0;i<2;i++) {view.planes[i]=CVPixelBufferGetBaseAddressOfPlane(pixels,i);view.stride[i]=CVPixelBufferGetBytesPerRowOfPlane(pixels,i);}
     struct mp_image *out=mp_image_new_dummy_ref(&view);
     out->bufs[0]=av_buffer_create(NULL,0,release_surface,entry,AV_BUFFER_FLAG_READONLY);
@@ -121,6 +244,53 @@ bool iive_surface_normalize(struct iive_normalizer *normalizer, CVPixelBufferRef
 void iive_surface_normalizer_destroy(struct iive_normalizer *normalizer) {
     iive_nv12_destroy(normalizer->engine);
     *normalizer=(struct iive_normalizer){0};
+}
+bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef buf, uint8_t sig[384]) {
+    if (!buf || !sig) return false;
+    if (normalizer && CVPixelBufferGetIOSurface(buf)) {
+        if (!normalizer->attempted) {
+            normalizer->attempted = true;
+            normalizer->engine = iive_nv12_create();
+        }
+        if (normalizer->engine && iive_nv12_luma_sig(normalizer->engine, buf, sig)) {
+            return true;
+        }
+    }
+    if (CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly)) return false;
+    OSType fmt = CVPixelBufferGetPixelFormatType(buf);
+    bool is_p010 = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                    fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+    bool is_bgra = (fmt == kCVPixelFormatType_32BGRA);
+    const uint8_t *p = is_bgra ? CVPixelBufferGetBaseAddress(buf) : CVPixelBufferGetBaseAddressOfPlane(buf, 0);
+    int w = (int)CVPixelBufferGetWidth(buf), h = (int)CVPixelBufferGetHeight(buf);
+    size_t stride = is_bgra ? CVPixelBufferGetBytesPerRow(buf) : CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
+    if (!p || w <= 0 || h <= 0) { CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly); return false; }
+    int x0 = w / 8, x1 = w - x0, y0 = h / 7, y1 = h - y0;
+    if (x1 - x0 < 24 || y1 - y0 < 16) { x0 = 0; x1 = w; y0 = 0; y1 = h; }
+    int cell_w = (x1 - x0) / 6; if (cell_w < 4) cell_w = 4;
+    int cell_h = (y1 - y0) / 4; if (cell_h < 4) cell_h = 4;
+    int idx = 0;
+    for (int gy = 0; gy < 4; gy++) {
+        int by0 = y0 + gy * cell_h;
+        for (int gx = 0; gx < 6; gx++) {
+            int bx0 = x0 + gx * cell_w;
+            for (int sy = 0; sy < 4; sy++) {
+                int y = by0 + (sy * cell_h) / 4; if (y >= h) y = h - 1;
+                if (is_p010) {
+                    const uint16_t *r16 = (const uint16_t *)(p + (size_t)y * stride);
+                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; sig[idx++] = (uint8_t)(r16[x] >> 8); }
+                } else if (is_bgra) {
+                    const uint8_t *r32 = p + (size_t)y * stride;
+                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; const uint8_t *px = r32 + (size_t)x * 4; sig[idx++] = (uint8_t)((77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8); }
+                } else {
+                    const uint8_t *r8 = p + (size_t)y * stride;
+                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; sig[idx++] = r8[x]; }
+                }
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+    return true;
 }
 bool iive_surface_supported_input(const struct mp_image *img) {
     if (!img) return false;

@@ -79,3 +79,39 @@ kernel void normalizeNV12(texture2d<float, access::read> y [[texture(0)]],
         outUV.write(float4(clamp(chroma, 0.0f, 1.0f), 0, 1), p);
     }
 }
+
+// Extracts a 6x4 interior block-grid luma signature (24 blocks x 16 samples = 384 bytes)
+// directly from an IOSurface-backed Metal texture (NV12 R8Unorm, P010 R16Unorm, or BGRA8Unorm)
+// without CPU CVPixelBufferLockBaseAddress.
+kernel void extractLumaSignature(texture2d<float, access::read> src [[texture(0)]],
+                                 device uchar *outSig [[buffer(0)]],
+                                 constant uint &isBGRA [[buffer(1)]],
+                                 uint tid [[thread_position_in_grid]]) {
+    if (tid >= 384u) return;
+    uint w = src.get_width();
+    uint h = src.get_height();
+    if (w == 0u || h == 0u) { outSig[tid] = 0; return; }
+    uint x0 = w / 8u, x1 = w - x0;
+    uint y0 = h / 7u, y1 = h - y0;
+    if (x1 < x0 + 24u || y1 < y0 + 16u) { x0 = 0u; x1 = w; y0 = 0u; y1 = h; }
+    uint cellW = max(4u, (x1 - x0) / 6u);
+    uint cellH = max(4u, (y1 - y0) / 4u);
+    uint blk = tid >> 4u;
+    uint sub = tid & 15u;
+    uint gy = blk / 6u;
+    uint gx = blk % 6u;
+    uint sy = sub >> 2u;
+    uint sx = sub & 3u;
+    uint x = min(w - 1u, x0 + gx * cellW + (sx * cellW) / 4u);
+    uint y = min(h - 1u, y0 + gy * cellH + (sy * cellH) / 4u);
+    float4 px = src.read(uint2(x, y));
+    if (isBGRA != 0u) {
+        uint r = uint(clamp(px.r, 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint g = uint(clamp(px.g, 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint b = uint(clamp(px.b, 0.0f, 1.0f) * 255.0f + 0.5f);
+        outSig[tid] = uchar((77u * r + 150u * g + 29u * b) >> 8u);
+    } else {
+        outSig[tid] = uchar(clamp(px.r * 255.0f + 0.5f, 0.0f, 255.0f));
+    }
+}
+

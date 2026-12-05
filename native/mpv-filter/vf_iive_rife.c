@@ -242,42 +242,6 @@ static bool drain(struct engine *e, struct batch *b, struct mp_image *attributes
     }
     return true;
 }
-static bool rife_extract_luma_sig(CVPixelBufferRef buf, uint8_t sig[384]) {
-    if (!buf || CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly)) return false;
-    OSType fmt = CVPixelBufferGetPixelFormatType(buf);
-    bool is_p010 = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
-    bool is_bgra = (fmt == kCVPixelFormatType_32BGRA);
-    const uint8_t *p = is_bgra ? CVPixelBufferGetBaseAddress(buf) : CVPixelBufferGetBaseAddressOfPlane(buf, 0);
-    int w = (int)CVPixelBufferGetWidth(buf), h = (int)CVPixelBufferGetHeight(buf);
-    size_t stride = is_bgra ? CVPixelBufferGetBytesPerRow(buf) : CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
-    if (!p || w <= 0 || h <= 0) { CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly); return false; }
-    int x0 = w / 8, x1 = w - x0, y0 = h / 7, y1 = h - y0;
-    if (x1 - x0 < 24 || y1 - y0 < 16) { x0 = 0; x1 = w; y0 = 0; y1 = h; }
-    int cell_w = (x1 - x0) / 6; if (cell_w < 4) cell_w = 4;
-    int cell_h = (y1 - y0) / 4; if (cell_h < 4) cell_h = 4;
-    int idx = 0;
-    for (int gy = 0; gy < 4; gy++) {
-        int by0 = y0 + gy * cell_h;
-        for (int gx = 0; gx < 6; gx++) {
-            int bx0 = x0 + gx * cell_w;
-            for (int sy = 0; sy < 4; sy++) {
-                int y = by0 + (sy * cell_h) / 4; if (y >= h) y = h - 1;
-                if (is_p010) {
-                    const uint16_t *r16 = (const uint16_t *)(p + (size_t)y * stride);
-                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; sig[idx++] = (uint8_t)(r16[x] >> 8); }
-                } else if (is_bgra) {
-                    const uint8_t *r32 = p + (size_t)y * stride;
-                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; const uint8_t *px = r32 + (size_t)x * 4; sig[idx++] = (uint8_t)((77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8); }
-                } else {
-                    const uint8_t *r8 = p + (size_t)y * stride;
-                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; sig[idx++] = r8[x]; }
-                }
-            }
-        }
-    }
-    CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-    return true;
-}
 static bool rife_is_decimate_dup(const uint8_t a[384], const uint8_t b[384], int mode) {
     double total_mad = 0, max1 = 0, max2 = 0, max_bshift = 0;
     int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0;
@@ -416,10 +380,11 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         mp_frame_unref(&frame);return;
     }
     bool backstep_preroll=img->iive_backstep_preroll;
-    if (pixels && o->pre_decimate > 0 && !backstep_preroll) {
-        uint8_t curr_sig[384];
-        bool has_sig = rife_extract_luma_sig(pixels, curr_sig);
-        if (has_sig) {
+    uint8_t curr_sig[384];
+    bool has_sig = false;
+    if (pixels && !backstep_preroll) {
+        has_sig = iive_surface_luma_sig(&e->normalizer, pixels, curr_sig);
+        if (has_sig && o->pre_decimate > 0) {
             double pair_dt = e->previous ? (img->pts - e->previous->pts) : 0.0;
             int max_drop = o->max_drop > 0 ? o->max_drop : 4;
             if (e->previous && e->has_prev_sig && pair_dt > 0.0 && pair_dt < 0.25 && e->dropped_streak < max_drop && rife_is_decimate_dup(curr_sig, e->prev_sig, o->pre_decimate)) {
@@ -434,7 +399,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
             e->dropped_streak = 0;
         }
     }
-    int n=pixels?iive_stream_push_preroll(e->stream,pixels,img->pts,backstep_preroll):-1;
+    int n=pixels?iive_stream_push_preroll_sig(e->stream,pixels,img->pts,backstep_preroll,has_sig?curr_sig:NULL,has_sig?384:0):-1;
     if(backstep_preroll)e->preroll_bypassed++;
     if(pixels && n<0){error=iive_stream_last_error(e->stream);error_stage="push";}
     if(n>=0)e->timing_valid=iive_stream_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms)==1;
@@ -463,8 +428,18 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         if(!backstep_preroll && o->fallback && !e->switching && e->pairs>24){
             e->bad=seconds()-start>budget*1.25?e->bad+1:(e->bad>0?e->bad-1:0);
             if(e->bad>=8){
-                discard(b);tail(e,b);append(b,frame,false);clear_engine(e,true);
-                e->fallback=true;e->state="degraded";return;
+                if(e->tier>0 && e->stream){
+                    // Prefer seamless in-place tier downshift (hq -> balanced -> fast)
+                    // over destroying the engine and triggering a rebuild stall.
+                    int next_tier=e->tier-1;
+                    pthread_mutex_lock(&p->mutex);
+                    if(p->requested_tier>next_tier)p->requested_tier=next_tier;
+                    pthread_mutex_unlock(&p->mutex);
+                    e->bad=0;e->pairs=0;
+                } else {
+                    discard(b);tail(e,b);append(b,frame,false);clear_engine(e,true);
+                    e->fallback=true;e->state="degraded";return;
+                }
             }
         }
     }

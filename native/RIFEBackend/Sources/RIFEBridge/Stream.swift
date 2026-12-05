@@ -50,13 +50,17 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
  return streamPushPreroll(p,pixels,pts,0)
 }
 @c(iive_stream_push_preroll) public func streamPushPreroll(_ p:UnsafeMutableRawPointer?,_ pixels:UnsafeRawPointer?,_ pts:Double,_ preroll:Int32)->Int32 {
+ return streamPushPrerollSig(p,pixels,pts,preroll,nil,0)
+}
+@c(iive_stream_push_preroll_sig) public func streamPushPrerollSig(_ p:UnsafeMutableRawPointer?,_ pixels:UnsafeRawPointer?,_ pts:Double,_ preroll:Int32,_ sig:UnsafePointer<UInt8>?,_ sigLen:Int32)->Int32 {
  guard let p else{return -1}
  let s=session(p);s.lastError=0
  guard let pixels,pts.isFinite else{s.lastError=100;return -1}
  guard s.pending.isEmpty else{s.lastError=101;return -1}
  let buffer=Unmanaged<CVPixelBuffer>.fromOpaque(pixels).takeUnretainedValue()
+ let preSig:[UInt8]? = (sig != nil && sigLen == 384) ? Array(UnsafeBufferPointer(start:sig,count:384)) : nil
  return autoreleasepool {
-  do{s.pending=try s.processor.push(buffer,pts:CMTime(seconds:pts,preferredTimescale:1_000_000_000),preroll:preroll != 0);return Int32(s.pending.count)}catch{s.lastError=StreamFailure.code(for:error);return -1}
+  do{s.pending=try s.processor.push(buffer,pts:CMTime(seconds:pts,preferredTimescale:1_000_000_000),preroll:preroll != 0,precomputedSignature:preSig);return Int32(s.pending.count)}catch{s.lastError=StreamFailure.code(for:error);return -1}
  }
 }
 @c(iive_stream_request_tier) public func streamRequestTier(_ p:UnsafeMutableRawPointer?,_ tier:Int32)->Int32 {
