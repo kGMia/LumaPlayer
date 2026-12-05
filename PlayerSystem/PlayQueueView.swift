@@ -631,7 +631,7 @@ struct QueueView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.caption)
                     TextField("Search Play Queue", text: $query)
-                        .textInputBorderShape(.capsule)
+                        .compatibleTextInputBorder(capsule: true)
                         .controlSize(.small)
                         .focused($searchFocused)
                         .onKeyPress(.escape) {

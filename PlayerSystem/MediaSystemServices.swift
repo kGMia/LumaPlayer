@@ -287,7 +287,7 @@ import CoreAudio
         while !ended && total < 10000 {
             guard await QueueReadSlots.shared.acquire(priority: .background) else { throw CancellationError() }
             do {
-                defer { await withTaskCancellationShield { await QueueReadSlots.shared.release() } }
+                defer { Task { await QueueReadSlots.shared.release() } }
                 try Task.checkCancellation()
                 var batch: [CSSearchableItem] = []
                 // Bound directory work as well as media count, yielding to visible reads.
@@ -349,5 +349,170 @@ import CoreAudio
         task?.cancel()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
+    }
+}
+
+// MARK: - App Update Controller (Sparkle 2 Bridge + Zero-Dependency Fallback)
+
+#if canImport(Sparkle)
+import Sparkle
+#endif
+
+@MainActor final class PlayerAppUpdater {
+    static let shared = PlayerAppUpdater()
+    private var checking = false
+
+    #if canImport(Sparkle)
+    private lazy var sparkleController = SPUStandardUpdaterController(
+        startingUpdater: true,
+        updaterDelegate: nil,
+        userDriverDelegate: nil
+    )
+    #endif
+
+    var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+    }
+
+    var currentBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+    }
+
+    var configuredFeedURL: URL? {
+        let override = UserDefaults.standard.string(forKey: "lumaUpdateFeedURL")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let infoFeed = (Bundle.main.infoDictionary?["SUFeedURL"] as? String ?? Bundle.main.infoDictionary?["LumaUpdateFeedURL"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = (override?.isEmpty == false) ? override : infoFeed
+        guard let raw, !raw.isEmpty, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    func checkForUpdates() {
+        #if canImport(Sparkle)
+        sparkleController.checkForUpdates(nil)
+        #else
+        guard !checking else { return }
+        guard let feedURL = configuredFeedURL else {
+            presentAlert(
+                title: String(localized: "Luma Player \(currentVersion)"),
+                message: String(localized: "This build does not have an update feed URL configured yet. Configure SUFeedURL in Info.plist or add Sparkle 2 for automatic updates."),
+                downloadURL: nil
+            )
+            return
+        }
+        checking = true
+        let localVersion = currentVersion
+        Task { @MainActor [weak self] in
+            defer { self?.checking = false }
+            do {
+                var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                request.setValue("LumaPlayer/\(localVersion)", forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw URLError(.badServerResponse)
+                }
+                guard let release = Self.parseReleaseFeed(data: data) else {
+                    self?.presentAlert(
+                        title: String(localized: "Update Check Unavailable"),
+                        message: String(localized: "Could not parse the update feed response."),
+                        downloadURL: nil
+                    )
+                    return
+                }
+                if Self.isNewerVersion(release.version, than: localVersion) {
+                    let notesLine = release.notes.isEmpty ? "" : "\n\n\(release.notes)"
+                    self?.presentAlert(
+                        title: String(localized: "Update Available · Luma Player \(release.version)"),
+                        message: String(localized: "You are currently running version \(localVersion).\(notesLine)"),
+                        downloadURL: release.downloadURL
+                    )
+                } else {
+                    self?.presentAlert(
+                        title: String(localized: "You're Up to Date"),
+                        message: String(localized: "Luma Player \(localVersion) is currently the newest version available."),
+                        downloadURL: nil
+                    )
+                }
+            } catch {
+                self?.presentAlert(
+                    title: String(localized: "Update Check Failed"),
+                    message: error.localizedDescription,
+                    downloadURL: nil
+                )
+            }
+        }
+        #endif
+    }
+
+    private struct ReleaseInfo: Sendable {
+        let version: String
+        let downloadURL: URL?
+        let notes: String
+    }
+
+    private static func parseReleaseFeed(data: Data) -> ReleaseInfo? {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let version = (json["version"] as? String ?? json["tag_name"] as? String)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "vV \n\t")),
+           !version.isEmpty {
+            let urlStr = (json["url"] as? String) ?? (json["html_url"] as? String) ?? ""
+            let notes = (json["notes"] as? String) ?? (json["body"] as? String) ?? ""
+            return ReleaseInfo(version: version, downloadURL: URL(string: urlStr), notes: notes.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let xml = String(data: data, encoding: .utf8), xml.contains("<enclosure") {
+            let version = firstRegexMatch(in: xml, pattern: "<sparkle:shortVersionString>([^<]+)</sparkle:shortVersionString>")
+                ?? firstRegexMatch(in: xml, pattern: "sparkle:shortVersionString=\"([^\"]+)\"")
+                ?? firstRegexMatch(in: xml, pattern: "<sparkle:version>([^<]+)</sparkle:version>")
+            let urlStr = firstRegexMatch(in: xml, pattern: "<enclosure[^>]*url=\"([^\"]+)\"")
+            let notes = firstRegexMatch(in: xml, pattern: "<description>([^<]+)</description>") ?? ""
+            if let version, !version.isEmpty {
+                return ReleaseInfo(version: version.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   downloadURL: urlStr.flatMap(URL.init(string:)),
+                                   notes: notes.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        return nil
+    }
+
+    private static func firstRegexMatch(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[range])
+    }
+
+    private static func isNewerVersion(_ remote: String, than local: String) -> Bool {
+        let lhs = remote.split(separator: ".").map { Int($0) ?? 0 }
+        let rhs = local.split(separator: ".").map { Int($0) ?? 0 }
+        let count = max(lhs.count, rhs.count)
+        for idx in 0..<count {
+            let a = idx < lhs.count ? lhs[idx] : 0
+            let b = idx < rhs.count ? rhs[idx] : 0
+            if a != b { return a > b }
+        }
+        return false
+    }
+
+    private func presentAlert(title: String, message: String, downloadURL: URL?) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        if downloadURL != nil {
+            alert.addButton(withTitle: String(localized: "Download Update"))
+            alert.addButton(withTitle: String(localized: "Later"))
+        } else {
+            alert.addButton(withTitle: String(localized: "OK"))
+        }
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn, let downloadURL {
+            NSWorkspace.shared.open(downloadURL)
+        }
     }
 }

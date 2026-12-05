@@ -102,7 +102,7 @@ struct PlayerSettings: View {
                             Text("Adaptive to Video").tag("adaptive")
                             Text("System Theme").tag("system")
                         }
-                        .pickerStyle(.tabs)
+                        .compatibleTabsPickerStyle()
                         .buttonBorderShape(.capsule)
                     Text("Synchronizes the Liquid Glass appearance across the top window buttons, transport bar, sidebar, and fullscreen popovers.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -258,7 +258,7 @@ struct PlayerSettings: View {
                         Picker("Repeat", selection: $model.repeatMode) {
                             Text("Off").tag("off"); Text("Current Video").tag("file"); Text("Play Queue").tag("queue")
                         }
-                        .pickerStyle(.tabs)
+                        .compatibleTabsPickerStyle()
                         .buttonBorderShape(.capsule)
                     }.id("playback.Playback")
                     Section("Decoder") { DecoderSettings(model: model) }.id("playback.Decoder")
@@ -297,7 +297,7 @@ struct PlayerSettings: View {
                             Text("Balanced").tag("balanced")
                             Text("High").tag("high")
                         }
-                        .pickerStyle(.tabs)
+                        .compatibleTabsPickerStyle()
                         .buttonBorderShape(.capsule)
                         Picker("Output Language", selection: $model.analysisOutputLanguage) {
                             Text("Follow App Language").tag("auto")

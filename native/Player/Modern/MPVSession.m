@@ -1590,10 +1590,12 @@ static NSArray *sanitizedFilterList(id rawVF) {
         _capWidth=w;_capHeight=h;
         _srScales=(w>0&&h>0)?[VTLowLatencySuperResolutionScalerConfiguration supportedScaleFactorsForFrameWidth:w frameHeight:h]:@[];
         BOOL lowLatencyOK = NO;
-        if (@available(macOS 26.0, *)) {
+        if (@available(macOS 27.0, *)) {
             lowLatencyOK = [VTLowLatencyFrameInterpolationConfiguration isSupported] &&
                 MAX(w,h)<=[VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1] &&
                 (int64_t)w*h<=[VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];
+        } else if (@available(macOS 26.0, *)) {
+            lowLatencyOK = [VTLowLatencyFrameInterpolationConfiguration isSupported] && w<=8192 && h<=4320;
         }
         BOOL frcOK = NO;
         if (@available(macOS 15.4, *)) {

@@ -946,7 +946,7 @@ struct SidebarTabs: View {
             }
         }
             .labelsHidden()
-            .pickerStyle(.tabs)
+            .compatibleTabsPickerStyle()
             .buttonBorderShape(.capsule)
             .controlSize(.large)
             .padding(.horizontal, 12)

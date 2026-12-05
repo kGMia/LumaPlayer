@@ -8,6 +8,7 @@ if [[ -z "${DEVELOPER_DIR:-}" || ! -d "${DEVELOPER_DIR}" ]]; then
     export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
   fi
 fi
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
 export CLANG_MODULE_CACHE_PATH="$PWD/.cache/clang"
 export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.cache/clang"
 xcrun swift build --package-path native/RIFEBackend -c release --disable-sandbox --cache-path "$PWD/.cache/swift"

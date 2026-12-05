@@ -7,6 +7,9 @@ import CoreSpotlight
     static var sharedModel: PlayerModel? {
         PlayerWindowRegistry.shared.activeModel ?? PlayerWindowRegistry.shared.models.first
     }
+    private static var pendingExternalURLs: [URL] = []
+    private static var recentExternalOpenStamps: [String: TimeInterval] = [:]
+
     override init() {
         PlayerIdentity.migratePreferences()
         super.init()
@@ -19,6 +22,77 @@ import CoreSpotlight
         }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+    }
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        Self.routeExternalURLs(urls)
+    }
+    static func consumePendingExternalURLs(into model: PlayerModel) {
+        guard !pendingExternalURLs.isEmpty else { return }
+        let batch = pendingExternalURLs
+        pendingExternalURLs.removeAll()
+        deliverExternalURLs(batch, to: model)
+    }
+    static func routeExternalURLs(_ urls: [URL]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        recentExternalOpenStamps = recentExternalOpenStamps.filter { now - $0.value < 0.5 }
+        let deduplicated = urls.filter { url in
+            let key = url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
+            if let prev = recentExternalOpenStamps[key], now - prev < 0.25 {
+                return false
+            }
+            recentExternalOpenStamps[key] = now
+            return true
+        }
+        guard !deduplicated.isEmpty else { return }
+        if let model = sharedModel {
+            deliverExternalURLs(deduplicated, to: model)
+        } else {
+            pendingExternalURLs.append(contentsOf: deduplicated)
+        }
+    }
+    private static func deliverExternalURLs(_ urls: [URL], to model: PlayerModel) {
+        var fileURLs: [URL] = []
+        var streamRequests: [(url: URL, append: Bool)] = []
+        for raw in urls {
+            if raw.isFileURL {
+                fileURLs.append(raw)
+            } else if raw.scheme?.lowercased() == "lumaplayer" {
+                if let parsed = parseLumaSchemeURL(raw) {
+                    if parsed.url.isFileURL {
+                        fileURLs.append(parsed.url)
+                    } else {
+                        streamRequests.append(parsed)
+                    }
+                }
+            } else {
+                streamRequests.append((raw, false))
+            }
+        }
+        if !fileURLs.isEmpty {
+            model.openFiles(fileURLs, append: false)
+        }
+        for (index, req) in streamRequests.enumerated() {
+            let shouldAppend = req.append || !fileURLs.isEmpty || index > 0
+            model.openStreamURL(req.url, append: shouldAppend)
+        }
+    }
+    private static func parseLumaSchemeURL(_ url: URL) -> (url: URL, append: Bool)? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        let appendFlag = comps.queryItems?.first(where: { $0.name == "append" })?.value == "1"
+            || comps.queryItems?.first(where: { $0.name == "append" })?.value?.lowercased() == "true"
+        if let target = comps.queryItems?.first(where: { $0.name == "url" || $0.name == "path" })?.value,
+           !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("/") {
+                return (URL(fileURLWithPath: trimmed), appendFlag)
+            }
+            if let resolved = URL(string: trimmed), resolved.scheme != nil {
+                return (resolved, appendFlag)
+            }
+        }
+        return nil
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Hiding a main window can invoke this callback even while a mini
@@ -148,6 +222,7 @@ private struct PlayerWindowSceneHost: View {
             .playerFileDialogs(model.fileDialogs, host: .player)
             .onAppear {
                 PlayerWindowRegistry.shared.register(model)
+                PlayerAppDelegate.consumePendingExternalURLs(into: model)
             }
             .onDisappear {
                 // Only unregister when the window is actually closing (not when hidden by Mini Player).
@@ -157,7 +232,7 @@ private struct PlayerWindowSceneHost: View {
                 }
             }
             .onOpenURL { url in
-                model.open(url)
+                PlayerAppDelegate.routeExternalURLs([url])
             }
             .onContinueUserActivity(CSSearchableItemActionType) { activity in
                 NSApp.activate(ignoringOtherApps: true)
@@ -205,6 +280,7 @@ private struct LiveTextWindowSceneHost: View {
         WindowGroup(PlayerIdentity.displayName, id: "player") {
             PlayerWindowSceneHost()
         }
+        .handlesExternalEvents(matching: ["*"])
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .windowManagerRole(.principal)
@@ -234,6 +310,11 @@ struct PlayerWindowCommands: Commands {
     @Environment(\.openWindow) private var openWindow
     private var activeModel: PlayerModel? { PlayerAppDelegate.sharedModel }
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") {
+                PlayerAppUpdater.shared.checkForUpdates()
+            }
+        }
         CommandGroup(after: .windowArrangement) {
             Button("New Window") { openWindow(id: "player") }
             Toggle("Float on Top", isOn: Binding(
@@ -334,6 +415,9 @@ struct PlayerViewCommands: Commands {
                 Button("Export Performance Recording…") {
                     activeModel?.exportMetricsRecording()
                 }.disabled(!menu.recordingMetrics && !menu.hasMetricsRecording)
+                Button("Export Diagnostic Report…") {
+                    activeModel?.exportDiagnosticReport()
+                }
             }.disabled(!menu.playerWindowCommandsEnabled)
         }
     }

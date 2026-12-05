@@ -26,16 +26,20 @@ struct CompileMetalShaders: BuildToolPlugin {
         }
         let metallibPath = outputDir.appending("default.metallib")
 
-        // Locate metal and metallib via xcrun (with fallback to prebuilt default.metallib if MetalToolchain is not active)
-        if let metalPath = xcrunFind("metal"), let metallibToolPath = xcrunFind("metallib") {
+        // Verify `xcrun metal` is actually runnable (Xcode 26/27 XcodeDefault.../metal stub fails if MetalToolchain cryptex isn't resolved via xcrun)
+        if xcrunCanExecuteMetal() {
+            let xcrunPath = Path("/usr/bin/xcrun")
+            let minOS = ProcessInfo.processInfo.environment["MACOSX_DEPLOYMENT_TARGET"] ?? "14.0"
             var commands: [Command] = []
 
             for (metal, air) in zip(metalFiles, airFiles) {
                 commands.append(.buildCommand(
                     displayName: "Compile \(metal.lastComponent)",
-                    executable: Path(metalPath),
+                    executable: xcrunPath,
                     arguments: [
+                        "metal",
                         "-c",
+                        "-mmacos-version-min=\(minOS)",
                         "-fmodules-cache-path=\(moduleCacheDir.string)",
                         metal.string,
                         "-o", air.string,
@@ -47,8 +51,8 @@ struct CompileMetalShaders: BuildToolPlugin {
 
             commands.append(.buildCommand(
                 displayName: "Link default.metallib",
-                executable: Path(metallibToolPath),
-                arguments: airFiles.map { $0.string } + ["-o", metallibPath.string],
+                executable: xcrunPath,
+                arguments: ["metallib"] + airFiles.map { $0.string } + ["-o", metallibPath.string],
                 inputFiles: airFiles,
                 outputFiles: [metallibPath]
             ))
@@ -71,32 +75,18 @@ struct CompileMetalShaders: BuildToolPlugin {
         ]
     }
 
-    private func xcrunFind(_ tool: String) -> String? {
-        let argumentVariants: [[String]] = [
-            ["--find", tool],
-            ["--sdk", "macosx", "--find", tool],
-            ["--toolchain", "com.apple.dt.toolchain.MetalToolchain", "--find", tool]
-        ]
-        for args in argumentVariants {
+    private func xcrunCanExecuteMetal() -> Bool {
+        for tool in ["metal", "metallib"] {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-            process.arguments = args
-            let pipe = Pipe()
-            process.standardOutput = pipe
+            process.arguments = [tool, "--version"]
+            process.standardOutput = Pipe()
             process.standardError = Pipe()
-            if (try? process.run()) != nil {
-                process.waitUntilExit()
-                if process.terminationStatus == 0 {
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let path = String(data: data, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if !path.isEmpty && FileManager.default.isExecutableFile(atPath: path) {
-                        return path
-                    }
-                }
-            }
+            guard (try? process.run()) != nil else { return false }
+            process.waitUntilExit()
+            if process.terminationStatus != 0 { return false }
         }
-        return nil
+        return true
     }
 
     enum PluginError: Error {

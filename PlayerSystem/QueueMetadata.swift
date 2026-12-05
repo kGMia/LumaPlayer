@@ -177,9 +177,7 @@ actor ThumbnailDecoder {
             let ticket = UUID()
             let task = Task.detached(priority: .utility) {
                 guard await QueueReadSlots.shared.acquire(priority: priority, ticket: ticket) else { return nil as NSImage? }
-                defer {
-                    await withTaskCancellationShield { await QueueReadSlots.shared.release() }
-                }
+                defer { Task { await QueueReadSlots.shared.release() } }
                 guard !Task.isCancelled else { return nil }
                 return ThumbnailImageCache.decodeImage(from: data, maxPixels: maxPixels, pixelSize: pixelSize)
             }
@@ -672,11 +670,7 @@ actor QueueMetadataCache {
             let ticket = UUID()
             let task = Task.detached(priority: .utility) {
                 guard await QueueReadSlots.shared.acquire(priority: priority, ticket: ticket) else { return QueueMetadata() }
-                defer {
-                    await withTaskCancellationShield {
-                        await QueueReadSlots.shared.release()
-                    }
-                }
+                defer { Task { await QueueReadSlots.shared.release() } }
                 let artwork = cover ? (Self.sidecarCover(filename, includeFolderCover: !preferFrameThumbnail) ?? (avoidFingerprints.isEmpty ? seed?.cover : nil)) : seed?.cover
                 // Use the existing bounded FFmpeg probe directly for non-AVFoundation containers.
                 if ["mkv", "webm", "avi", "ts", "m2ts"].contains(URL(fileURLWithPath: filename).pathExtension.lowercased()) {

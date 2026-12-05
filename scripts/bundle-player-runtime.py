@@ -129,13 +129,15 @@ for keg in sorted(kegs):
     if not license_files: raise SystemExit(f'No license notice found for {keg.name}; do not publish an incomplete bundle.')
     for p in license_files:
         dest = destination / p.relative_to(keg); dest.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(p, dest)
-    for name in ('sbom.spdx.json', 'INSTALL_RECEIPT.json'):
-        if (keg/name).exists(): shutil.copy2(keg/name, destination/name)
-    if (keg/'.brew').exists(): shutil.copytree(keg/'.brew', destination/'recipe', dirs_exist_ok=True)
+    if (keg / 'sbom.spdx.json').exists():
+        shutil.copy2(keg / 'sbom.spdx.json', destination / 'sbom.spdx.json')
     packages.append({'name': keg.parent.name, 'version': keg.name, 'notices': str(destination.relative_to(resources))})
+mpv_license = root / '.research/mpv-native/LICENSE.GPL'
+if not mpv_license.is_file():
+    mpv_license = root / 'LICENSE'
 for source, name in ((root/'vendor/rife-metal/LICENSE','RifeMetal-LICENSE'),
                      (root/'vendor/rife-metal/THIRD-PARTY.md','RIFE-weights-NOTICE.md'),
-                     (root/'.research/mpv-native/LICENSE.GPL','mpv-LICENSE.GPL')):
+                     (mpv_license,'mpv-LICENSE.GPL')):
     shutil.copy2(source, notices/name)
 shutil.copytree(root/'plugin/licenses', notices/'shader-licenses', dirs_exist_ok=True)
 (resources/'RuntimeDependencies.json').write_text(json.dumps({'architecture':'arm64', 'libraries':inventory, 'packages':packages,

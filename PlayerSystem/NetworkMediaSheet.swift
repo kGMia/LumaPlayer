@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
 
+extension View {
+    @ViewBuilder
+    func compatibleTextInputBorder(capsule: Bool = false) -> some View {
+        if #available(macOS 27.0, *) {
+            if capsule {
+                self.textInputBorderShape(.capsule)
+            } else {
+                self.textInputBorderShape(.roundedRectangle)
+            }
+        } else {
+            self.textFieldStyle(.roundedBorder)
+        }
+    }
+
+    @ViewBuilder
+    func compatibleTabsPickerStyle() -> some View {
+        if #available(macOS 27.0, *) {
+            self.pickerStyle(.tabs)
+        } else {
+            self.pickerStyle(.segmented)
+        }
+    }
+}
+
 struct NetworkMediaSheet: View {
     @ObservedObject var model: PlayerModel
     var initialServerID: UUID? = nil
@@ -53,12 +77,12 @@ struct NetworkMediaSheet: View {
             }.disabled(busy)
             HStack {
                 TextField("Server name (optional)", text: $serverName)
-                    .textInputBorderShape(.roundedRectangle)
+                    .compatibleTextInputBorder()
                 Button(serverID == nil ? String(localized: "Save Server") : String(localized: "Save Changes"), systemImage: "key") { saveServer() }
             }.disabled(busy)
             HStack(spacing: 6) {
                 TextField("Media, stream, or web page URL (HTTP/HLS/RTSP/RTMP/WebDAV)", text: $address)
-                    .textInputBorderShape(.roundedRectangle)
+                    .compatibleTextInputBorder()
                     .onSubmit { playAddress() }
                 Button("Paste", systemImage: "doc.on.clipboard") {
                     if let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
@@ -69,16 +93,16 @@ struct NetworkMediaSheet: View {
             }.disabled(busy)
             HStack {
                 TextField("Username (optional)", text: $username)
-                    .textInputBorderShape(.roundedRectangle)
+                    .compatibleTextInputBorder()
                 SecureField("Password", text: $password)
-                    .textInputBorderShape(.roundedRectangle)
+                    .compatibleTextInputBorder()
             }.disabled(busy)
             DisclosureGroup("Advanced Stream Options", isExpanded: $showStreamOptions) {
                 VStack(spacing: 8) {
                     TextField("Referer (optional)", text: $referer)
-                        .textInputBorderShape(.roundedRectangle)
+                        .compatibleTextInputBorder()
                     TextField("User-Agent (optional)", text: $userAgent)
-                        .textInputBorderShape(.roundedRectangle)
+                        .compatibleTextInputBorder()
                 }
                 .padding(.top, 4)
             }

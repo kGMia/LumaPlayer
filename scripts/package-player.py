@@ -16,8 +16,11 @@ root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('configuration', nargs='?', choices=('Debug', 'Release'), default='Debug')
 parser.add_argument('--source-app', type=Path, help='Use a signed Xcode product from another DerivedData directory')
+parser.add_argument('--developer-id', type=str, default=os.environ.get('LUMA_DEVELOPER_ID', ''),
+                    help='Sign with Developer ID Application identity (Hardened Runtime + secure timestamp, strips dev profile)')
 args = parser.parse_args()
 configuration = args.configuration
+developer_id = args.developer_id.strip()
 source = (args.source_app or root / 'build/Xcode/Build/Products' / configuration / 'Luma Player.app').resolve()
 destination = root / 'build/Luma Player.app'
 if not (source / 'Contents/Info.plist').is_file():
@@ -27,7 +30,7 @@ if source_info.get('CFBundleIdentifier') != 'com.august.lumaplayer':
     raise SystemExit('Refusing to package a product with a different bundle identifier.')
 # A valid code signature alone does not make an expired development profile runnable.
 profile = source / 'Contents/embedded.provisionprofile'
-if profile.exists():
+if not developer_id and profile.exists():
     decoded = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', str(profile)]))
     expires = decoded.get('ExpirationDate')
     if not isinstance(expires, datetime.datetime) or expires.replace(tzinfo=datetime.timezone.utc) <= datetime.datetime.now(datetime.timezone.utc):
@@ -35,21 +38,32 @@ if profile.exists():
 with tempfile.TemporaryDirectory(prefix='player-package-', dir=root / 'build') as temporary:
     staged = Path(temporary) / destination.name
     subprocess.run(['ditto', str(source), str(staged)], check=True)
-    # Reuse the exact existing Personal Team identity and expanded entitlements.
-    certificate = str(Path(temporary) / 'signing-cert-')
-    subprocess.run(['codesign', '-d', '--extract-certificates=' + certificate, str(source)], check=True)
-    identity = hashlib.sha1(Path(certificate + '0').read_bytes()).hexdigest().upper()
-    entitlements = Path(temporary) / 'entitlements.plist'
-    raw = subprocess.check_output(['codesign', '-d', '--entitlements', '-', '--xml', str(source)])
-    plistlib.loads(raw)  # Fail before replacing the delivery if extraction failed.
-    entitlements.write_bytes(raw)
+    if developer_id:
+        identity = developer_id
+        sign_flags = ['--options', 'runtime', '--timestamp']
+        staged_profile = staged / 'Contents/embedded.provisionprofile'
+        if staged_profile.exists():
+            staged_profile.unlink()
+        entitlements = root / 'native/Player/Modern/IIVEPlayer-Release.entitlements'
+        if not entitlements.is_file():
+            raise SystemExit(f'Missing release entitlements: {entitlements}')
+    else:
+        # Reuse the exact existing Personal Team identity and expanded entitlements.
+        certificate = str(Path(temporary) / 'signing-cert-')
+        subprocess.run(['codesign', '-d', '--extract-certificates=' + certificate, str(source)], check=True)
+        identity = hashlib.sha1(Path(certificate + '0').read_bytes()).hexdigest().upper()
+        sign_flags = ['--timestamp=none']
+        entitlements = Path(temporary) / 'entitlements.plist'
+        raw = subprocess.check_output(['codesign', '-d', '--entitlements', '-', '--xml', str(source)])
+        plistlib.loads(raw)  # Fail before replacing the delivery if extraction failed.
+        entitlements.write_bytes(raw)
     subprocess.run([sys.executable, str(root / 'scripts/bundle-player-runtime.py'), str(staged)], check=True)
     for binary in sorted({p.resolve() for p in staged.rglob('*') if is_macho(p)}):
         if '.framework/' not in str(binary):
-            subprocess.run(['codesign', '--force', '--sign', identity, '--timestamp=none', str(binary)], check=True)
+            subprocess.run(['codesign', '--force', '--sign', identity, *sign_flags, str(binary)], check=True)
     for framework in sorted(staged.rglob('*.framework'), key=lambda p: len(p.parts), reverse=True):
-        subprocess.run(['codesign', '--force', '--sign', identity, '--timestamp=none', str(framework)], check=True)
-    subprocess.run(['codesign', '--force', '--sign', identity, '--timestamp=none',
+        subprocess.run(['codesign', '--force', '--sign', identity, *sign_flags, str(framework)], check=True)
+    subprocess.run(['codesign', '--force', '--sign', identity, *sign_flags,
                     '--entitlements', str(entitlements), str(staged)], check=True)
     info = plistlib.loads((staged / 'Contents/Info.plist').read_bytes())
     for key in ('CFBundleExecutable', 'CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion'):
@@ -86,7 +100,8 @@ with tempfile.TemporaryDirectory(prefix='player-package-', dir=root / 'build') a
     report = { 'built_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         'configuration': configuration, 'bundle_id': info['CFBundleIdentifier'],
         'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
-        'app': str(destination), 'scope': 'self-contained arm64 runtime; Personal Team development signing, not notarized',
+        'app': str(destination),
+        'scope': 'self-contained arm64 runtime; Developer ID + Hardened Runtime' if developer_id else 'self-contained arm64 runtime; Personal Team development signing, not notarized',
         'linkage': json.loads(linkage.read_text()),
         'gui_tested': False }
     (root / 'build/player-delivery.json').write_text(json.dumps(report, indent=2) + '\n')

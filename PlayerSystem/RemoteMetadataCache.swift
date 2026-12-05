@@ -93,15 +93,9 @@ actor RemoteQueueMetadataCache {
                 // Fast scrolling never starts a request for briefly visible rows.
                 do { try await Task.sleep(nanoseconds: settleNanoseconds) } catch { return nil as QueueMetadata? }
                 guard await lane.acquire(priority: priority, ticket: ticket) else { return nil }
-                defer {
-                    await withTaskCancellationShield {
-                        await lane.release()
-                    }
-                }
+                defer { Task { await lane.release() } }
                 guard await QueueReadSlots.shared.acquire(priority: priority, ticket: ticket) else { return nil }
-                defer {
-                    await withTaskCancellationShield { await QueueReadSlots.shared.release() }
-                }
+                defer { Task { await QueueReadSlots.shared.release() } }
                 return Task.isCancelled || playbackSuspended ? nil : await load()
             }
             work = Entry(id: ticket, task: task, readers: [reader]); pending[key] = work
