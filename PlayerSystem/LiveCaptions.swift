@@ -3,6 +3,7 @@ import SwiftUI
 import Observation
 import Speech
 import AVFoundation
+import UniformTypeIdentifiers
 #if canImport(Translation)
 import Translation
 #endif
@@ -17,6 +18,12 @@ private struct CaptionCue: Sendable {
     let start: Double
     let end: Double
     let text: String
+}
+struct RecordedCaptionEntry: Sendable, Equatable {
+    let start: Double
+    let end: Double
+    let text: String
+    var translated: String?
 }
 private enum CaptionFailure: LocalizedError, Equatable {
     case unavailable, language, modelRequired, format, overrun, tap
@@ -39,7 +46,8 @@ private actor CaptionRecognizer {
     private var resultTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
-    private var converter: AnalyzerInputConverter?
+    private var analyzerFormat: AVAudioFormat?
+    private var audioConverter: AVAudioConverter?
     private var locale: Locale?
     private var identity = ""
     private var expected: Double?
@@ -48,6 +56,7 @@ private actor CaptionRecognizer {
     private var failure: Error?
     private var finalized = false
     private let emit: @Sendable (CaptionCue?) async -> Void
+    private static let inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)
     init(emit: @escaping @Sendable (CaptionCue?) async -> Void) { self.emit = emit }
 
     func prepare(language: String, download: Bool) async throws {
@@ -72,14 +81,24 @@ private actor CaptionRecognizer {
         try Task.checkCancellation()
         guard let locale else { throw CaptionFailure.language }
         let transcriber = SpeechTranscriber(locale: locale, preset: .timeIndexedProgressiveTranscription)
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]),
+              let srcFormat = Self.inputFormat else {
             throw CaptionFailure.format
         }
         let analyzer = SpeechAnalyzer(modules: [transcriber], options: .init(priority: .utility, modelRetention: .lingering))
         self.analyzer = analyzer
         try await analyzer.prepareToAnalyze(in: format)
         try Task.checkCancellation()
-        converter = AnalyzerInputConverter(analyzerFormat: format) { $0.primeMethod = .none }
+        analyzerFormat = format
+        if format == srcFormat {
+            audioConverter = nil
+        } else {
+            guard let converter = AVAudioConverter(from: srcFormat, to: format) else {
+                throw CaptionFailure.format
+            }
+            converter.primeMethod = .none
+            audioConverter = converter
+        }
         origin = pts
         let stream = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(24))
         continuation = stream.continuation
@@ -102,6 +121,31 @@ private actor CaptionRecognizer {
             catch { if !Task.isCancelled, currentEpoch == self.epoch { self.failure = error } }
         }
     }
+    private func convertBuffer(_ buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+        guard let converter = audioConverter, let dstFormat = analyzerFormat else {
+            return buffer
+        }
+        let ratio = dstFormat.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount(max(1, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 64))
+        guard let output = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: capacity) else {
+            throw CaptionFailure.format
+        }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        if status == .error {
+            throw error ?? CaptionFailure.format
+        }
+        return output
+    }
     func consume(_ packets: AsyncStream<CaptionPacket>) async throws {
         for await packet in packets {
             try Task.checkCancellation()
@@ -122,15 +166,17 @@ private actor CaptionRecognizer {
             }
             let frames = packet.data.count / 4
             guard frames <= 32_000,
-                  let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+                  let format = Self.inputFormat,
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
                   let channel = buffer.floatChannelData?[0] else { throw CaptionFailure.format }
             buffer.frameLength = AVAudioFrameCount(frames)
             packet.data.copyBytes(to: UnsafeMutableRawBufferPointer(start: channel, count: packet.data.count))
             expected = packet.pts + Double(frames) / 16_000
-            // Sample-clock timestamps are relative to this epoch, mapped back to media PTS in results.
-            let time = AVAudioTime(sampleTime: AVAudioFramePosition(((packet.pts - origin) * 16_000).rounded()), atRate: 16_000)
-            for input in try converter?.convert(buffer, at: time) ?? [] {
+            let converted = try convertBuffer(buffer)
+            if converted.frameLength > 0 {
+                // Sample-clock timestamps are relative to this epoch, mapped back to media PTS in results.
+                let startTime = CMTime(value: CMTimeValue(((packet.pts - origin) * 16_000).rounded()), timescale: 16_000)
+                let input = AnalyzerInput(buffer: converted, bufferStartTime: startTime)
                 if case .dropped = continuation?.yield(input) { throw CaptionFailure.overrun }
             }
             if packet.state == "finished" { try await finishInput() }
@@ -139,8 +185,17 @@ private actor CaptionRecognizer {
     private func finishInput() async throws {
         guard let analyzer, !finalized else { return }
         finalized = true
-        for input in try converter?.flush() ?? [] {
-            if case .dropped = continuation?.yield(input) { throw CaptionFailure.overrun }
+        if let converter = audioConverter, let dstFormat = analyzerFormat,
+           let output = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: 4096) {
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { _, outStatus in
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            if status != .error, output.frameLength > 0 {
+                let input = AnalyzerInput(buffer: output)
+                if case .dropped = continuation?.yield(input) { throw CaptionFailure.overrun }
+            }
         }
         continuation?.finish(); continuation = nil
         try await analyzer.finalizeAndFinishThroughEndOfInput()
@@ -150,7 +205,7 @@ private actor CaptionRecognizer {
         continuation?.finish(); continuation = nil
         resultTask?.cancel(); resultTask = nil
         analysisTask?.cancel(); analysisTask = nil
-        let old = analyzer; analyzer = nil; converter = nil; failure = nil; finalized = false
+        let old = analyzer; analyzer = nil; audioConverter = nil; analyzerFormat = nil; failure = nil; finalized = false
         await old?.cancelAndFinishNow()
     }
     func stop() async { await endSegment(); expected = nil; identity = "" }
@@ -164,11 +219,14 @@ private actor CaptionRecognizer {
     private(set) var needsDownload = false
     private(set) var activeSourceLanguage = "en-US"
     private(set) var activeTranslationTarget = "off"
+    private(set) var recordedCueCount = 0
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var worker: CaptionRecognizer?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var key = ""
     @ObservationIgnored private var cues: [CaptionCue] = []
+    @ObservationIgnored private var recordedCues: [RecordedCaptionEntry] = []
+    @ObservationIgnored private var recordedMediaPath = ""
     @ObservationIgnored private weak var session: MPVSession?
     @ObservationIgnored private var lastPosition = 0.0
     @ObservationIgnored private var lastClock = 0.0
@@ -186,11 +244,15 @@ private actor CaptionRecognizer {
     }
 
     func setTranslatedText(_ translated: String, forSource source: String) {
-        guard source == text else { return }
         if !translated.isEmpty {
             translationCache[source] = translated
-            if translationCache.count > 128 { translationCache.removeAll(keepingCapacity: true) }
+            if translationCache.count > 256 { translationCache.removeAll(keepingCapacity: true) }
+            for idx in recordedCues.indices.reversed() where recordedCues[idx].text == source {
+                recordedCues[idx].translated = translated
+                break
+            }
         }
+        guard source == text else { return }
         if translatedText != translated { translatedText = translated }
     }
 
@@ -202,9 +264,50 @@ private actor CaptionRecognizer {
         translationCache[source]
     }
 
+    func makeSRTContent(bilingual: Bool = true) -> String {
+        let sorted = recordedCues.filter { !$0.text.isEmpty && $0.start.isFinite && $0.end.isFinite }
+            .sorted { $0.start < $1.start }
+        guard !sorted.isEmpty else { return "" }
+        var lines: [String] = []
+        lines.reserveCapacity(sorted.count * 5)
+        for (idx, entry) in sorted.enumerated() {
+            let start = max(0.0, entry.start)
+            var end = max(start + 0.4, entry.end)
+            if idx + 1 < sorted.count {
+                let nextStart = max(0.0, sorted[idx + 1].start)
+                if nextStart > start + 0.15 {
+                    end = min(end, nextStart - 0.02)
+                }
+            }
+            lines.append("\(idx + 1)")
+            lines.append("\(Self.formatSRTTime(start)) --> \(Self.formatSRTTime(end))")
+            lines.append(entry.text)
+            if bilingual, let trans = entry.translated?.trimmingCharacters(in: .whitespacesAndNewlines), !trans.isEmpty {
+                lines.append(trans)
+            }
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func formatSRTTime(_ seconds: Double) -> String {
+        let totalMS = max(0, Int((seconds * 1000.0).rounded()))
+        let ms = totalMS % 1000
+        let totalS = totalMS / 1000
+        let s = totalS % 60
+        let m = (totalS / 60) % 60
+        let h = totalS / 3600
+        return String(format: "%02d:%02d:%02d,%03d", h, m, s, ms)
+    }
+
     func update(session: MPVSession?, path: String, audio: String, language: String,
                 translationTarget: String = "off",
                 enabled: Bool, position: Double, paused: Bool, seeking: Bool, download: Bool = false) {
+        if !path.isEmpty && path != recordedMediaPath {
+            recordedMediaPath = path
+            recordedCues.removeAll(keepingCapacity: true)
+            recordedCueCount = 0
+        }
         if activeSourceLanguage != language || activeTranslationTarget != translationTarget {
             activeSourceLanguage = language
             activeTranslationTarget = translationTarget
@@ -254,11 +357,7 @@ private actor CaptionRecognizer {
         }
         self.worker = worker
         task = Task { [weak self, weak session] in
-            defer {
-                await withTaskCancellationShield {
-                    await worker.stop()
-                }
-            }
+            defer { Task { await worker.stop() } }
             do {
                 try await worker.prepare(language: language, download: download)
                 try Task.checkCancellation()
@@ -291,6 +390,11 @@ private actor CaptionRecognizer {
         cues.removeAll { $0.start >= cue.start - 0.05 || ($0.end > cue.start && $0.start <= cue.start) }
         cues.append(cue)
         if cues.count > 24 { cues.removeFirst(cues.count - 24) }
+        recordedCues.removeAll { $0.start >= cue.start - 0.05 && $0.start <= cue.end + 0.05 && ($0.end > cue.start && $0.start <= cue.start + 0.05) }
+        let entry = RecordedCaptionEntry(start: cue.start, end: cue.end, text: cue.text, translated: translationCache[cue.text])
+        recordedCues.append(entry)
+        if recordedCues.count > 10_000 { recordedCues.removeFirst(recordedCues.count - 10_000) }
+        if recordedCueCount != recordedCues.count { recordedCueCount = recordedCues.count }
     }
     func stop() {
         generation = UUID(); task?.cancel(); task = nil
@@ -653,6 +757,11 @@ struct SubtitleControls: View {
                 Button("Download Apple Speech Model", systemImage: "arrow.down.circle") { model.updateLiveCaptions(download: true) }
             } else {
                 Button("Restart Live Captions", systemImage: "arrow.clockwise") { model.liveCaptions.stop(); model.updateLiveCaptions() }
+            }
+        }
+        if captions.recordedCueCount > 0 {
+            Button("Export Live Captions (.srt)… (\(captions.recordedCueCount))", systemImage: "square.and.arrow.up") {
+                model.exportLiveCaptionsSRT(bilingual: true)
             }
         }
         Text("Live captions and bilingual translation run on-device using Apple Speech and Apple Translation; no microphone is recorded. Language pack availability varies by macOS region.")

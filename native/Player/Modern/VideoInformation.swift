@@ -1600,7 +1600,7 @@ struct VideoInformationMetadataSections: View {
             TextField("Plot", text: $draftPlot, axis: .vertical)
                 .lineLimit(3...6)
         }
-        .textInputBorderShape(.roundedRectangle)
+        .compatibleTextInputBorder()
         if !saveError.isEmpty {
             Text(saveError)
                 .font(.caption)
@@ -1844,6 +1844,9 @@ struct VideoInformationRows: View {
                 Button("Export JSONL…") {
                     model.exportMetricsRecording()
                 }.disabled(!model.recordingMetrics && model.lastMetricsURL == nil)
+                Button("Diagnostic Report…") {
+                    model.exportDiagnosticReport()
+                }
                 if model.lastMetricsURL != nil && !model.recordingMetrics {
                     Button("Show in Finder") {
                         model.revealMetricsRecording()

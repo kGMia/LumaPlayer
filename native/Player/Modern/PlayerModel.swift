@@ -1123,6 +1123,7 @@ struct MediaTrack: Identifiable, Equatable {
     private var fileEpoch = ""
     private let defaults = UserDefaults.standard
     nonisolated(unsafe) private var menuObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var sharedSettingsObserver: NSObjectProtocol?
     private var isApplyingSyncedSettings = false
     private var configureTask: Task<Void, Never>?
@@ -1400,7 +1401,7 @@ struct MediaTrack: Identifiable, Equatable {
             },
             center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.applyColorProfile()
+                    self?.handleDisplayOrWakeChange(reason: "screen-params")
                 }
             },
             center.addObserver(forName: NSWindow.didChangeScreenNotification, object: nil, queue: .main) { [weak self] note in
@@ -1410,7 +1411,27 @@ struct MediaTrack: Identifiable, Equatable {
                     let matchesMain = self.window.map { ObjectIdentifier($0) == senderID } ?? false
                     let matchesVideo = self.videoView?.window.map { ObjectIdentifier($0) == senderID } ?? false
                     guard matchesMain || matchesVideo else { return }
-                    self.applyColorProfile()
+                    self.handleDisplayOrWakeChange(reason: "window-screen")
+                }
+            }
+        ]
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [
+            wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.savePosition()
+                    self.rifePerformance.suspend()
+                }
+            },
+            wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleDisplayOrWakeChange(reason: "system-wake")
+                }
+            },
+            wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleDisplayOrWakeChange(reason: "screen-wake")
                 }
             }
         ]
@@ -1432,8 +1453,28 @@ struct MediaTrack: Identifiable, Equatable {
         }
     }
 
+    private func handleDisplayOrWakeChange(reason: String) {
+        // Force fresh EDR headroom, ICC/color profile, and ProMotion VRR cadence sync
+        // across monitor switches or sleep/wake transitions without tripping AI fallback.
+        lastEDRConfigKey = ""
+        rifePerformance.suspend()
+        settledSamples = 0
+        badSamples = 0
+        applyColorProfile()
+        if loaded && hasMotionVideo && !systemHDRActive {
+            let effectiveFPS: Double = {
+                if let vf = number("estimated-vf-fps"), vf.isFinite, vf >= 10.0, vf <= 240.0 { return vf }
+                if let cf = number("container-fps"), cf.isFinite, cf >= 10.0, cf <= 240.0 { return cf * max(0.25, speed) }
+                return 0
+            }()
+            videoView?.setPreferredContentFPS(effectiveFPS, paused: paused)
+            videoView?.requestImmediateRedraw()
+        }
+    }
+
     deinit {
         for observer in menuObservers { NotificationCenter.default.removeObserver(observer) }
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         if let sharedSettingsObserver { NotificationCenter.default.removeObserver(sharedSettingsObserver) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
