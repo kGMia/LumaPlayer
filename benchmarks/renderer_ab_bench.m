@@ -58,7 +58,7 @@ int main(int argc, const char *argv[]) {
     signal(SIGBUS, crash_handler);
     @autoreleasepool {
         if (argc < 5) {
-            fprintf(stderr, "Usage: renderer_ab_bench <renderer:gpu-next|opengl> <hwdec:no|auto> <hdr:0|1> <video_path> [shader_cache_dir] [resize_stress:0|1] [duration_sec]\n");
+            fprintf(stderr, "Usage: renderer_ab_bench <renderer:gpu-next|opengl> <hwdec:no|auto> <hdr:0|1> <video_path> [shader_cache_dir] [resize_stress:0|1] [duration_sec] [vf_spec]\n");
             return 2;
         }
         NSString *renderer = @(argv[1]);
@@ -68,6 +68,7 @@ int main(int argc, const char *argv[]) {
         NSString *cacheDir = (argc >= 6 && strlen(argv[5]) > 0) ? @(argv[5]) : nil;
         BOOL resizeStress = (argc >= 7 && atoi(argv[6]) != 0);
         double measureSeconds = (argc >= 8 && atof(argv[7]) > 0.5) ? atof(argv[7]) : 3.5;
+        NSString *vfSpec = (argc >= 9 && strlen(argv[8]) > 0) ? @(argv[8]) : nil;
 
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -111,9 +112,12 @@ int main(int argc, const char *argv[]) {
         mpv_set_option_string(mpv, "linear-downscaling", "yes");
         mpv_set_option_string(mpv, "sigmoid-upscaling", "yes");
         mpv_set_option_string(mpv, "fbo-format", "rgba16f");
-        mpv_set_option_string(mpv, "tone-mapping", "bt.2390");
+        mpv_set_option_string(mpv, "tone-mapping", isGPUNext ? "spline" : "bt.2390");
         mpv_set_option_string(mpv, "hdr-compute-peak", "no");
-        mpv_set_option_string(mpv, "gamut-mapping-mode", "desaturate");
+        mpv_set_option_string(mpv, "gamut-mapping-mode", isGPUNext ? "perceptual" : "desaturate");
+        if (vfSpec) {
+            mpv_set_option_string(mpv, "vf", vfSpec.UTF8String);
+        }
 
         if (isGPUNext) {
             id metalLayer = [view prepareMetalGPUNextLayer];

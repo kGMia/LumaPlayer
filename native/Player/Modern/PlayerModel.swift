@@ -293,8 +293,14 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var mpvEDRHeadroomScale = preference("mpvEDRHeadroomScale", default: 1.0, range: 0.5...1.0) {
         didSet { defaults.set(mpvEDRHeadroomScale, forKey: "mpvEDRHeadroomScale"); applyColorProfile(); broadcastSharedSettings() }
     }
-    @Published var mpvToneMapping = UserDefaults.standard.string(forKey: "mpvToneMapping") ?? "bt.2390" {
+    @Published var mpvToneMapping = UserDefaults.standard.string(forKey: "mpvToneMapping") ?? "spline" {
         didSet { UserDefaults.standard.set(mpvToneMapping, forKey: "mpvToneMapping"); applyColorProfile(); broadcastSharedSettings() }
+    }
+    @Published var mpvGamutMapping = UserDefaults.standard.string(forKey: "mpvGamutMapping") ?? "perceptual" {
+        didSet { UserDefaults.standard.set(mpvGamutMapping, forKey: "mpvGamutMapping"); applyColorProfile(); broadcastSharedSettings() }
+    }
+    @Published var mpvDebandEnabled = UserDefaults.standard.bool(forKey: "mpvDebandEnabled") {
+        didSet { UserDefaults.standard.set(mpvDebandEnabled, forKey: "mpvDebandEnabled"); applyDeband(); broadcastSharedSettings() }
     }
     @Published var videoRendererBackend: String = {
         let saved = UserDefaults.standard.string(forKey: "videoRendererBackend") ?? "gpu-next-metal"
@@ -1152,6 +1158,12 @@ struct MediaTrack: Identifiable, Equatable {
         if automaticSystemHDR != nextAutoHDR { automaticSystemHDR = nextAutoHDR }
         let nextEDRScale = preference("mpvEDRHeadroomScale", default: 1.0, range: 0.5...1.0)
         if abs(mpvEDRHeadroomScale - nextEDRScale) > 0.001 { mpvEDRHeadroomScale = nextEDRScale }
+        let nextTone = defaults.string(forKey: "mpvToneMapping") ?? "spline"
+        if mpvToneMapping != nextTone { mpvToneMapping = nextTone }
+        let nextGamut = defaults.string(forKey: "mpvGamutMapping") ?? "perceptual"
+        if mpvGamutMapping != nextGamut { mpvGamutMapping = nextGamut }
+        let nextDeband = defaults.bool(forKey: "mpvDebandEnabled")
+        if mpvDebandEnabled != nextDeband { mpvDebandEnabled = nextDeband }
         let nextRenderer = defaults.string(forKey: "videoRendererBackend") ?? "gpu-next-metal"
         if ["gpu-next-metal", "opengl"].contains(nextRenderer), videoRendererBackend != nextRenderer { videoRendererBackend = nextRenderer }
         if let nextShortcuts = defaults.dictionary(forKey: "customShortcuts") as? [String: String], customShortcuts != nextShortcuts {
@@ -1514,6 +1526,58 @@ struct MediaTrack: Identifiable, Equatable {
         else if let pending = pendingQueue { pendingQueue = nil; openFiles(pending.0, append: pending.1) }
         else if let pending = pendingOpen { pendingOpen = nil; open(pending.0, resume: pending.1) }
         else if !openedLaunchInput, let input = argument("--input"), PlayerWindowRegistry.shared.consumeLaunchInput() { openedLaunchInput = true; open((try? NetworkMediaRequest.parse(input)) ?? URL(fileURLWithPath: input), resume: false) }
+    }
+    func reloadRendererInCurrentWindow() {
+        guard let view = videoView, !systemHDRActive, !windowTransition else { return }
+        guard videoRendererBackend != activeRendererBackend else { return }
+        let wasLoaded = loaded
+        let currentPath = path
+        let currentPos = position
+        let wasPaused = paused
+        let currentSpeed = speed
+        let localQueuePaths = queue.map(\.filename).filter { $0.hasPrefix("/") }
+        savePosition()
+        colorProfileTask?.cancel(); colorProfileTask = nil
+        configureTask?.cancel(); configureTask = nil
+        applyTask?.cancel(); applyTask = nil
+        session?.shutdown()
+        session = nil
+        lastDecoderOption = ""
+        lastPlan = ""
+        fileEpoch = ""
+        lastEDRConfigKey = ""
+        cachedPlaylist = nil
+        cachedChapters = nil
+        loaded = false
+        attach(view)
+        guard session != nil else { return }
+        osd.show("Renderer · \(activeRendererDescription)", symbol: activeRendererBackend == "gpu-next-metal" ? "sparkles.tv" : "square.stack.3d.up")
+        guard wasLoaded, !currentPath.isEmpty else { return }
+        if currentPath.hasPrefix("/") {
+            let currentURL = URL(fileURLWithPath: currentPath)
+            open(currentURL, resume: false, scanFolder: false)
+            for itemPath in localQueuePaths where itemPath != currentPath {
+                command(["loadfile", itemPath, "append"])
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for _ in 0..<40 {
+                    try? await Task.sleep(for: .milliseconds(75))
+                    if self.loaded && self.path == currentPath {
+                        if currentPos.isFinite && currentPos > 0.5 {
+                            self.command(["seek", String(currentPos), "absolute+exact"])
+                        }
+                        if abs(currentSpeed - 1.0) > 0.01 {
+                            self.command(["set", "speed", String(currentSpeed)])
+                        }
+                        if wasPaused {
+                            self.command(["set", "pause", "yes"])
+                        }
+                        return
+                    }
+                }
+            }
+        }
     }
     func command(_ args: [String]) {
         // A new explicit navigation operation supersedes the held seek target.
@@ -2290,7 +2354,7 @@ struct MediaTrack: Identifiable, Equatable {
         if now - lastSave > 10 { savePosition() }
         let hdrKey = "\(path)|\((value["media-epoch"] as? NSNumber)?.uint64Value ?? 0)"
         let transfer = (source["gamma"] as? String ?? "").lowercased()
-        let edrSyncKey = "\(hdrKey)|\(isHDRSource)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(Int((displayEDRHeadroom * 10).rounded()))"
+        let edrSyncKey = "\(hdrKey)|\(isHDRSource)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(Int((displayEDRHeadroom * 10).rounded()))"
         if loaded && edrSyncKey != lastEDRConfigKey {
             lastEDRConfigKey = edrSyncKey
             applyColorProfile()

@@ -10,11 +10,15 @@ CACHE_SDR="$WORKDIR/cache-sdr"
 CACHE_HDR="$WORKDIR/cache-hdr"
 CUSTOM_INPUT=""
 DURATION="3.5"
+VF_SPEC=""
+AI_SUITE="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --input) CUSTOM_INPUT="${2:-}"; shift 2 ;;
     --duration) DURATION="${2:-3.5}"; shift 2 ;;
+    --vf) VF_SPEC="${2:-}"; shift 2 ;;
+    --ai-suite) AI_SUITE="1"; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -42,6 +46,7 @@ clang -fobjc-arc -O2 \
 
 SDR_CLIP="$WORKDIR/sdr_1080p60.mp4"
 HDR_CLIP="$WORKDIR/hdr10_4k60.mp4"
+HDR_1080P24_CLIP="$WORKDIR/hdr10_1080p24.mp4"
 
 if [[ -z "$CUSTOM_INPUT" ]]; then
   if [[ ! -s "$SDR_CLIP" ]]; then
@@ -61,15 +66,24 @@ if [[ -z "$CUSTOM_INPUT" ]]; then
       -tag:v hvc1 \
       "$HDR_CLIP"
   fi
+  if [[ "$AI_SUITE" == "1" && ! -s "$HDR_1080P24_CLIP" ]]; then
+    echo "Generating 1080p24 10-bit HDR10 PQ test clip for AI FI/SR benchmark..."
+    ffmpeg -y -hide_banner -loglevel error \
+      -f lavfi -i "testsrc2=size=1920x1080:rate=24:duration=6" \
+      -c:v libx265 -preset ultrafast -crf 24 -pix_fmt yuv420p10le \
+      -x265-params "hdr-opt=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400" \
+      -tag:v hvc1 \
+      "$HDR_1080P24_CLIP"
+  fi
 fi
 
 run_case() {
-  local label="$1" renderer="$2" hwdec="$3" hdr="$4" clip="$5" cache="$6" stress="$7" extra_env="${8:-}"
+  local label="$1" renderer="$2" hwdec="$3" hdr="$4" clip="$5" cache="$6" stress="$7" extra_env="${8:-}" vf="${9:-$VF_SPEC}"
   local line
   if [[ -n "$extra_env" ]]; then
-    line=$(env $extra_env "$BIN" "$renderer" "$hwdec" "$hdr" "$clip" "$cache" "$stress" "$DURATION" | grep '^RESULT|' || echo "RESULT|FAILED")
+    line=$(env $extra_env "$BIN" "$renderer" "$hwdec" "$hdr" "$clip" "$cache" "$stress" "$DURATION" "$vf" | grep '^RESULT|' || echo "RESULT|FAILED")
   else
-    line=$("$BIN" "$renderer" "$hwdec" "$hdr" "$clip" "$cache" "$stress" "$DURATION" | grep '^RESULT|' || echo "RESULT|FAILED")
+    line=$("$BIN" "$renderer" "$hwdec" "$hdr" "$clip" "$cache" "$stress" "$DURATION" "$vf" | grep '^RESULT|' || echo "RESULT|FAILED")
   fi
   python3 - "$label" "$line" << 'PY'
 import sys
@@ -86,7 +100,16 @@ echo ""
 echo "| Scenario | Active HWDec | Init | First Frame | Avg VF FPS | Display FPS | Drops | CPU | Peak Mem |"
 echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
 
-if [[ -n "$CUSTOM_INPUT" ]]; then
+if [[ "$AI_SUITE" == "1" ]]; then
+  rm -rf "$CACHE_HDR" && mkdir -p "$CACHE_HDR"
+  TARGET="${CUSTOM_INPUT:-$HDR_1080P24_CLIP}"
+  run_case "HDR10 AI · gpu-next + Apple FI 2x"      gpu-next auto 1 "$TARGET" "$CACHE_HDR" 0 "" "@iive-fi:iive-apple=mode=fi:factor=2x:quality=normal"
+  run_case "HDR10 AI · OpenGL EDR + Apple FI 2x"    opengl   auto 1 "$TARGET" ""           0 "" "@iive-fi:iive-apple=mode=fi:factor=2x:quality=normal"
+  run_case "HDR10 AI · gpu-next + MetalFX 2x SR"    gpu-next auto 1 "$TARGET" "$CACHE_HDR" 0 "" "@iive-sr:iive-apple=mode=metalfx:scale=2.0"
+  run_case "HDR10 AI · OpenGL EDR + MetalFX 2x SR"  opengl   auto 1 "$TARGET" ""           0 "" "@iive-sr:iive-apple=mode=metalfx:scale=2.0"
+  run_case "HDR10 AI · gpu-next + FSRCNNX Fast 2x"  gpu-next auto 1 "$TARGET" "$CACHE_HDR" 0 "" "@iive-sr:iive-fsrcnnx=tier=fast"
+  run_case "HDR10 AI · OpenGL EDR + FSRCNNX Fast 2x" opengl  auto 1 "$TARGET" ""           0 "" "@iive-sr:iive-fsrcnnx=tier=fast"
+elif [[ -n "$CUSTOM_INPUT" ]]; then
   rm -rf "$CACHE_HDR" && mkdir -p "$CACHE_HDR"
   run_case "Custom · gpu-next (cold, hwdec=auto)" gpu-next auto 1 "$CUSTOM_INPUT" "$CACHE_HDR" 0
   run_case "Custom · gpu-next (warm, hwdec=auto)" gpu-next auto 1 "$CUSTOM_INPUT" "$CACHE_HDR" 0

@@ -22,9 +22,13 @@ extension PlayerModel {
         UserDefaults.standard.set(value, forKey: key)
         command(["set", key, String(value)])
     }
+    func applyDeband() {
+        command(["set", "deband", mpvDebandEnabled ? "yes" : "no"])
+    }
     func applyPictureSettings() {
         command(["set", "video-rotate", String(rotation)])
         for (key, value) in [("brightness", brightness), ("contrast", contrast), ("saturation", saturation), ("gamma", gamma), ("hue", hue)] { command(["set", key, String(value)]) }
+        applyDeband()
         applyColorProfile()
     }
     func applyLook(_ name: String) {
@@ -68,11 +72,13 @@ extension PlayerModel {
         guard let view = videoView, let session else { return }
         let mode = colorProfile
         let screen = view.window?.screen ?? window?.screen ?? NSScreen.main
-        let toneMap = ["bt.2390", "mobius", "hable", "reinhard"].contains(mpvToneMapping) ? mpvToneMapping : "bt.2390"
-
         let rawHeadroom = displayEDRHeadroom
         let effectiveHeadroom = max(1.05, 1.0 + (rawHeadroom - 1.0) * mpvEDRHeadroomScale)
         let isMetalGPUNext = view.isMetalGPUNextActive || activeRendererBackend == "gpu-next-metal"
+        let validTones = isMetalGPUNext ? ["spline", "bt.2390", "mobius", "hable", "reinhard"] : ["bt.2390", "mobius", "hable", "reinhard"]
+        let toneMap = validTones.contains(mpvToneMapping) ? mpvToneMapping : (isMetalGPUNext ? "spline" : "bt.2390")
+        let validGamuts = isMetalGPUNext ? ["perceptual", "desaturate", "clip"] : ["desaturate", "clip"]
+        let gamutMap = validGamuts.contains(mpvGamutMapping) ? mpvGamutMapping : (isMetalGPUNext ? "perceptual" : "desaturate")
         let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && (isMetalGPUNext || view.supportsExtendedDynamicRangeSurface())
         if wantsEDR {
             let peakNits = Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded())))
@@ -94,7 +100,7 @@ extension PlayerModel {
                         ["set", "target-peak", String(peakNits)],
                         ["set", "tone-mapping", toneMap],
                         ["set", "hdr-compute-peak", "no"],
-                        ["set", "gamut-mapping-mode", "desaturate"]
+                        ["set", "gamut-mapping-mode", gamutMap]
                     ]
                     let accepted = await session.configureColorOutput(commands)
                     guard !Task.isCancelled, self.videoView === view else { return }
@@ -124,7 +130,7 @@ extension PlayerModel {
                     ["set", "target-peak", String(peakNits)],
                     ["set", "tone-mapping", toneMap],
                     ["set", "hdr-compute-peak", "no"],
-                    ["set", "gamut-mapping-mode", "desaturate"]
+                    ["set", "gamut-mapping-mode", gamutMap]
                 ]
                 let accepted = await session.configureColorOutput(commands)
                 guard !Task.isCancelled, self.videoView === view else { return }
@@ -166,7 +172,7 @@ extension PlayerModel {
                 ["set", "target-peak", "auto"],
                 ["set", "tone-mapping", toneMap],
                 ["set", "hdr-compute-peak", "no"],
-                ["set", "gamut-mapping-mode", "desaturate"]
+                ["set", "gamut-mapping-mode", gamutMap]
             ]
             if isMetalGPUNext {
                 var iccPath = ""
@@ -219,9 +225,18 @@ struct DecoderSettings: View {
         Text("Active: \(model.activeRendererDescription) · Switching renderer applies to new windows or after restarting Luma Player.")
             .font(.caption).foregroundStyle(.secondary)
         if model.videoRendererBackend != model.activeRendererBackend {
-            Label("Restart Luma Player or open a new window to activate the selected renderer.", systemImage: "arrow.clockwise.circle")
-                .font(.caption)
-                .foregroundStyle(.orange)
+            HStack(spacing: 8) {
+                Label("Apply now in this window or restart Luma Player.", systemImage: "arrow.clockwise.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Spacer(minLength: 4)
+                Button("Apply & Reload Window") {
+                    model.reloadRendererInCurrentWindow()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.systemHDRActive || model.windowTransition)
+            }
         }
     }
 }
@@ -282,12 +297,23 @@ struct PictureSettings: View {
             }
         }
         Picker("HDR Tone Mapping", selection: $model.mpvToneMapping) {
-            Text("BT.2390 (Recommended)").tag("bt.2390")
+            Text("Spline (gpu-next Recommended)").tag("spline")
+            Text("BT.2390").tag("bt.2390")
             Text("Mobius").tag("mobius")
             Text("Hable").tag("hable")
             Text("Reinhard").tag("reinhard")
         }
         .disabled(model.systemHDRActive)
+        Picker("Gamut Mapping", selection: $model.mpvGamutMapping) {
+            Text("Perceptual (gpu-next Recommended)").tag("perceptual")
+            Text("Desaturate").tag("desaturate")
+            Text("Clip").tag("clip")
+        }
+        .disabled(model.systemHDRActive)
+        Toggle("Debanding Filter (Reduce Color Banding)", isOn: $model.mpvDebandEnabled)
+            .disabled(model.systemHDRActive)
+        Text("Spline tone mapping and Perceptual gamut mapping use libplacebo under Metal / Vulkan gpu-next and automatically fall back to BT.2390 / Desaturate in OpenGL compatibility mode.")
+            .font(.caption).foregroundStyle(.secondary)
         Toggle("Use system HDR playback automatically", isOn: $model.automaticSystemHDR)
         if model.systemHDRActive {
             Button("Return to mpv playback", systemImage: "arrow.uturn.backward") { model.systemHDRPlayback.close() }

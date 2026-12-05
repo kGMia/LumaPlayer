@@ -156,6 +156,12 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
         @[@"tone-mapping",@"bt.2390"],
         @[@"hdr-compute-peak",@"no"],
         @[@"gamut-mapping-mode",@"desaturate"],
+        // Lightweight debanding defaults (toggled on demand via Picture settings)
+        @[@"deband",@"no"],
+        @[@"deband-iterations",@"1"],
+        @[@"deband-threshold",@"35"],
+        @[@"deband-range",@"16"],
+        @[@"deband-grain",@"0"],
         // Standard PNG screenshots use tone-mapped 8-bit Display P3 / sRGB output;
         // Export HDR Image temporarily enables 16-bit software capture with BT.2100 tags.
         @[@"screenshot-high-bit-depth",@"no"],
@@ -215,6 +221,8 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
                     mpv_set_option_string(candidate, "gpu-shader-cache-dir", shaderCacheDir.path.fileSystemRepresentation);
                 }
                 mpv_set_option_string(candidate, "target-colorspace-hint", "yes");
+                mpv_set_option_string(candidate, "tone-mapping", "spline");
+                mpv_set_option_string(candidate, "gamut-mapping-mode", "perceptual");
                 mpv_set_option_string(candidate, "hwdec-interop", "auto");
                 if (mpv_initialize(candidate) >= 0) {
                     _mpv = candidate;
