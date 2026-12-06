@@ -9,8 +9,8 @@
 // These are phase boundaries, not pure network/decode/model execution costs.
 struct iive_media_switch_timing {
     uint64_t epoch;
-    double command, start, loaded, restart, plan, warm_start, warm_end, end;
-    int navigation_count;
+    double command, start, hook_start, hook_end, loaded, restart, plan, warm_start, warm_end, end;
+    int navigation_count, vf_rebuilds;
     bool plan_seen, plan_changed, failed;
 };
 static inline double iive_switch_elapsed(double from, double to) {

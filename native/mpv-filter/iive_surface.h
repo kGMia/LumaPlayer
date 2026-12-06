@@ -8,6 +8,7 @@ struct iive_normalizer { void *engine; bool attempted; };
 // Normalizes supported VT NV12 or P010 on the GPU into the caller's pooled NV12 destination.
 // Returns false for unsupported input/GPU failure; caller retains its swscale fallback.
 bool iive_surface_normalize(struct iive_normalizer *normalizer, CVPixelBufferRef destination, const struct mp_image *image);
+bool iive_surface_normalize_with_sig(struct iive_normalizer *normalizer, CVPixelBufferRef destination, const struct mp_image *image, uint8_t out_sig[384]);
 void iive_surface_normalizer_destroy(struct iive_normalizer *normalizer);
 // Wraps normalized model/input-pool NV12 (BT.709 matrix, limited range, centered chroma).
 // Not for arbitrary decoder buffers. Consumes the +1 reference, including on failure.

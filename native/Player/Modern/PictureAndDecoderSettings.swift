@@ -61,6 +61,7 @@ extension PlayerModel {
                     // Keep a validated copy independent of the original file's lifetime.
                     UserDefaults.standard.set(data, forKey: "customICCData")
                     UserDefaults.standard.set(url.lastPathComponent, forKey: "customICCName")
+                    self.lastAppliedColorSignature = ""
                     self.colorProfile = "custom"
                 }
             }
@@ -80,6 +81,10 @@ extension PlayerModel {
         let validGamuts = isMetalGPUNext ? ["perceptual", "desaturate", "clip"] : ["desaturate", "clip"]
         let gamutMap = validGamuts.contains(mpvGamutMapping) ? mpvGamutMapping : (isMetalGPUNext ? "perceptual" : "desaturate")
         let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && (isMetalGPUNext || view.supportsExtendedDynamicRangeSurface())
+        let peakNitsForSig = wantsEDR ? Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded()))) : 203
+        let colorSig = "\(isMetalGPUNext)|\(wantsEDR)|\(peakNitsForSig)|\(toneMap)|\(gamutMap)|\(mode)|\(screen?.localizedName ?? "")"
+        if colorSig == lastAppliedColorSignature { return }
+        lastAppliedColorSignature = colorSig
         if wantsEDR {
             let peakNits = Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded())))
             let transferRaw = (source["gamma"] as? String ?? "").lowercased()

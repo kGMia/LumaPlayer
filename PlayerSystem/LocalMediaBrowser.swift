@@ -71,6 +71,7 @@ struct LocalMediaBrowser: View {
     @State private var showSMBConnectAlert = false
     @State private var smbAddress = "smb://"
     @State private var mountedNetworkVolumes: [MountedNetworkVolume] = MountedNetworkVolume.discover()
+    @State private var smbDiscovery = LocalSMBDiscovery()
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -839,6 +840,18 @@ struct LocalMediaBrowser: View {
                                 Label(vol.name, systemImage: isCurrent ? "checkmark" : "externaldrive.connected.to.line.below")
                             }
                         }
+                        if !smbDiscovery.servers.isEmpty {
+                            ForEach(smbDiscovery.servers) { server in
+                                Button {
+                                    if !MountedNetworkVolume.openSystemSMBMount(server.smbAddress) {
+                                        smbAddress = server.smbAddress
+                                        showSMBConnectAlert = true
+                                    }
+                                } label: {
+                                    Label("\(server.name) (LAN)", systemImage: "server.rack")
+                                }
+                            }
+                        }
                         Button("Connect SMB Share…", systemImage: "externaldrive.badge.wifi") {
                             showSMBConnectAlert = true
                         }
@@ -1404,10 +1417,11 @@ struct LocalMediaBrowser: View {
         .quickLookPreview($quickLookURL)
         .onChange(of: active, initial: true) { _, value in
             observation.update(model, active: value)
-            if !value { quickLookURL = nil; directoryWatcher.stop() }
+            if value { smbDiscovery.start() }
+            else { quickLookURL = nil; directoryWatcher.stop(); smbDiscovery.stop() }
         }
-        .onAppear { observation.update(model, active: active) }
-        .onDisappear { observation.stop(); directoryWatcher.stop() }
+        .onAppear { observation.update(model, active: active); if active { smbDiscovery.start() } }
+        .onDisappear { observation.stop(); directoryWatcher.stop(); smbDiscovery.stop() }
         .onChange(of: directoryWatcher.revision) { _, _ in directoryRefreshPending = true }
         .task(id: "\(directoryWatcher.revision)|\(browserScrolling)|\(active)") {
             guard active, !isWebDAV, !browserScrolling, directoryRefreshPending else { return }

@@ -7,6 +7,8 @@
 void *iive_fsr_create(int32_t width, int32_t height, int32_t tier);
 // Single-flight background-QoS prewarm for MPSGraph executable & Metal kernels.
 void iive_fsr_prewarm(int32_t width, int32_t height, int32_t tier);
+// Non-blocking acquire: returns handle (state=1) if warm in RAM, else triggers prewarm and returns NULL (state=0) or unsupported (state=-1).
+void *iive_fsr_try_acquire(int32_t width, int32_t height, int32_t tier, int32_t *state);
 CVPixelBufferRef iive_fsr_input(void *handle);
 CVPixelBufferRef iive_fsr_input_10bit(void *handle);
 CVPixelBufferRef iive_fsr_process(void *handle, CVPixelBufferRef input);

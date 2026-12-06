@@ -72,6 +72,8 @@ extension PlayerModel {
             overrideASS: subtitleOverrideASS,
             hasSecondary: secondarySubtitleID != "no" || liveCaptionPlacement == "top"
         )
+        guard plan != lastAppliedSubtitlePlan else { return }
+        lastAppliedSubtitlePlan = plan
         for args in plan.commands() {
             session.command(args)
         }
@@ -149,6 +151,10 @@ extension PlayerModel {
         subtitleDiscoveryTask?.cancel()
         guard autoLoadExternalSubtitles else { return }
         subtitleDiscoveryTask = Task { [weak self] in
+            // Brief yield so directory enumeration (especially on SMB/NAS mounts)
+            // never competes with initial video demuxer & first-frame decode.
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard !Task.isCancelled else { return }
             let match = await Task.detached(priority: .utility) {
                 FolderMedia.matchingSubtitles(for: videoURL)
             }.value

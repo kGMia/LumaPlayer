@@ -98,11 +98,22 @@ private enum FSRExecutableCache {
         let weightsSHA: String
     }
     private static let lock = NSLock()
-    private static let maxEntries = 6
+    private static let maxEntries = 3
     private static let maxDiskPackages = 12
     private static let diskQueue = DispatchQueue(label: "org.iive.fsrcnnx.diskcache", qos: .utility)
     nonisolated(unsafe) private static var entries: [Key: MPSGraphExecutable] = [:]
     nonisolated(unsafe) private static var order: [Key] = []
+    private static let memoryPressureSource: DispatchSourceMemoryPressure = {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: diskQueue)
+        source.setEventHandler {
+            lock.lock()
+            entries.removeAll()
+            order.removeAll()
+            lock.unlock()
+        }
+        source.resume()
+        return source
+    }()
 
     private static var cacheDirectory: URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -143,6 +154,7 @@ private enum FSRExecutableCache {
     }
 
     static func executable(for key: Key, build: () throws -> MPSGraphExecutable) throws -> MPSGraphExecutable {
+        _ = memoryPressureSource
         lock.lock()
         if let hit = entries[key] {
             if let idx = order.firstIndex(of: key) {
@@ -353,7 +365,7 @@ public final class FSRCNNXModel {
     /// Single-flight background prewarm: compiles MPSGraphExecutable & caches weights/kernels
     /// off the playback thread so enabling SR or switching episodes avoids first-frame stalls.
     public static func prewarmAsync(width: Int, height: Int, tier: FSRCNNXTier) {
-        guard width > 0, height > 0, width <= 2560, height <= 1440, width % 2 == 0, height % 2 == 0,
+        guard width > 0, height > 0, width <= 4096, height <= 4096, width % 2 == 0, height % 2 == 0,
               let device = MTLCreateSystemDefaultDevice() else { return }
         let sha = (try? FSRWeights.load(tier).sha256) ?? "v1"
         let key = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue, weightsSHA: sha)
@@ -372,6 +384,28 @@ public final class FSRCNNXModel {
                 _ = try? FSRCNNXModel(device: device, width: width, height: height, tier: tier)
             }
         }
+    }
+
+    /// Non-blocking acquire: returns an instantiated model immediately when the compiled
+    /// MPSGraphExecutable is already warm in memory (state = 1); otherwise triggers single-flight
+    /// background prewarm and returns (nil, 0) so video frames pass through without stalling.
+    public static func tryAcquire(width: Int, height: Int, tier: FSRCNNXTier) -> (model: FSRCNNXModel?, state: Int32) {
+        guard width > 0, height > 0, width <= 4096, height <= 4096, width % 2 == 0, height % 2 == 0,
+              let device = MTLCreateSystemDefaultDevice() else {
+            return (nil, -1)
+        }
+        guard let weights = try? FSRWeights.load(tier) else {
+            return (nil, -1)
+        }
+        let key = FSRExecutableCache.Key(deviceID: device.registryID, width: width, height: height, tier: tier.rawValue, weightsSHA: weights.sha256)
+        if FSRExecutableCache.contains(key) {
+            if let model = try? FSRCNNXModel(device: device, width: width, height: height, tier: tier) {
+                return (model, 1)
+            }
+            return (nil, -1)
+        }
+        prewarmAsync(width: width, height: height, tier: tier)
+        return (nil, 0)
     }
     private static func locateMetallib() -> URL? {
         let fm = FileManager.default
@@ -515,7 +549,11 @@ public final class FSRCNNXModel {
                 write.setTexture(oy.1, index: 1)
                 write.setTexture(ouv.1, index: 2)
                 write.setTexture(y.1, index: 3)
-                var chromaParams = SIMD4<Float>(chromaLeft ? 0.25 : 0.0, inputScale, clampedSplit, 0.0)
+                let frameLeft: Bool = chromaLeft || {
+                    guard let loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, nil) else { return false }
+                    return CFEqual(loc, kCVImageBufferChromaLocation_Left)
+                }()
+                var chromaParams = SIMD4<Float>(frameLeft ? 0.25 : 0.0, inputScale, clampedSplit, 0.0)
                 write.setBytes(&chromaParams, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
                 dispatch(write, writeNV12, width, height); write.endEncoding()
                 let final = command.rootCommandBuffer

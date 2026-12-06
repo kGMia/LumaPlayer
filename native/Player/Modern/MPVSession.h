@@ -30,11 +30,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)saveSourceFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveHDRFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(nullable NSString *)shader;
+- (void)applyFilters:(NSArray<NSString *> *)filters shader:(nullable NSString *)shader expectedEpoch:(uint64_t)epoch;
 - (void)applyAudioFilters:(NSArray<NSString *> *)filters;
 - (void)setNativeSpatialAudioMode:(NSString *)mode;
 - (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality;
 - (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality is10Bit:(BOOL)is10Bit;
 - (void)prewarmFSRCNNXWithWidth:(int)width height:(int)height tier:(int)tier;
+- (void)prewarmRIFEWithWidth:(int)width height:(int)height tier:(NSString *)tier;
 - (void)setRIFEPerformanceState:(NSDictionary<NSString *, NSString *> *)state;
 // Display-only sampling. Playback safety and diagnostic recording stay at 4 Hz.
 - (void)setDetailedTelemetryEnabled:(BOOL)enabled;

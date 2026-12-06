@@ -150,8 +150,9 @@ static bool supported(struct mp_image *img, bool fi, int mode) {
         img->params.color.transfer==PL_COLOR_TRC_BT_1886;
 }
 // Zero-copy IOSurface acquisition for VT hwdec and upstream filters; swscale fallback into pooled NV12/P010.
-static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img) {
+static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, uint8_t *out_sig, bool *has_sig) {
     e->input_left=false;
+    if (has_sig) *has_sig = false;
     if (e->is_10bit) {
         bool is_fsr = (e->mode == 2 || e->mode == 3);
         if (is_fsr) e->input_left = (img->params.chroma_location == PL_CHROMA_LEFT);
@@ -181,7 +182,10 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img) {
     CVPixelBufferRef shared=iive_surface_acquire(img);
     if(shared){e->shared_inputs++;e->input_surface="shared-iosurface";return shared;}
     bool is_fsr = (e->mode == 2 || e->mode == 3);
-    if(is_fsr && (shared=iive_surface_acquire_fsr_nv12(img,&e->input_left))) {
+    // Apple FRC (RGBA16F), MetalFX, and FSRCNNX (per-frame chroma siting in processBatch)
+    // resample left-sited chroma in-shader, enabling 100% zero-copy VT NV12 input.
+    bool accepts_left_nv12 = is_fsr || (e->stream && iive_apple_accepts_left_chroma(e->stream));
+    if(accepts_left_nv12 && (shared=iive_surface_acquire_fsr_nv12(img,&e->input_left))) {
         e->shared_inputs++;
         e->input_surface=e->input_left?"fused-metal-chroma":"shared-iosurface";
         return shared;
@@ -193,7 +197,8 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img) {
     }
     CVPixelBufferRef pixels=is_fsr?iive_fsr_input(e->stream):iive_apple_input(e->stream);
     if(!pixels)return NULL;
-    if(iive_surface_normalize(&e->normalizer,pixels,img)) {
+    if(iive_surface_normalize_with_sig(&e->normalizer,pixels,img,out_sig)) {
+        if (out_sig && has_sig) *has_sig = true;
         e->normalized_inputs++;e->input_surface="metal-normalized";return pixels;
     }
     e->copied_inputs++;e->input_surface="swscale-copy";
@@ -437,44 +442,67 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     if(!e->stream){
         e->width=img->w;e->height=img->h;e->sr_w=sr_w;e->sr_h=sr_h;e->is_10bit=use_hdr_p010;e->frc_random=true;
         if (fi) {
-            if (o->sr_mode > 0 && !e->sr_stream) {
-                float sr_sc = o->scale > 1.01f ? o->scale : 2.0f;
-                if (o->sr_mode == 1) e->sr_stream = iive_apple_create_metalfx(img->w, img->h, sr_sc, use_hdr_p010 ? 1 : 0);
-                else if (o->sr_mode == 2) e->sr_stream = iive_fsr_create(img->w, img->h, 8);
-                else if (o->sr_mode == 3) e->sr_stream = iive_fsr_create(img->w, img->h, 16);
-                e->sr_mode = e->sr_stream ? o->sr_mode : 0;
-            }
             int fi_state = 0;
             e->stream = iive_apple_try_acquire_fi_hdr(img->w, img->h, mult, o->quality, use_hdr_p010 ? 1 : 0, &fi_state);
-            if (!e->stream && fi_state < 0) {
-                e->fallback = true; e->state = "unsupported-or-model-unavailable"; append(b, frame, false); return;
+            if (!e->stream) {
+                if (fi_state < 0) {
+                    e->fallback = true; e->state = "unsupported-or-model-unavailable"; append(b, frame, false); return;
+                }
+                // Non-blocking warm-up passthrough: while VTFrameProcessor warms in the background,
+                // prewarm fused FSRCNNX asynchronously and pass raw frames straight through with <0.1ms
+                // latency so audio/video stay locked (zero catch-up frame drops).
+                if (o->sr_mode == 2 || o->sr_mode == 3) {
+                    iive_fsr_prewarm(img->w, img->h, o->sr_mode == 3 ? 16 : 8);
+                }
+                e->state = "warming";
+                append(b, frame, false);
+                return;
+            }
+        } else if (is_fsr) {
+            int32_t sr_state = 0;
+            e->stream = iive_fsr_try_acquire(sr_w, sr_h, e->mode == 2 ? 8 : 16, &sr_state);
+            if (!e->stream) {
+                if (sr_state < 0) {
+                    e->fallback = true; e->state = "unsupported-or-model-unavailable"; append(b, frame, false); return;
+                }
+                e->state = "warming";
+                append(b, frame, false);
+                return;
             }
         } else {
-            e->stream=is_fsr?iive_fsr_create(sr_w,sr_h,e->mode==2?8:16):(is_mfx?iive_apple_create_metalfx(img->w,img->h,o->scale,use_hdr_p010?1:0):iive_apple_create(img->w,img->h,0,o->scale));
+            e->stream=is_mfx?iive_apple_create_metalfx(img->w,img->h,o->scale,use_hdr_p010?1:0):iive_apple_create(img->w,img->h,0,o->scale);
         }
     }
-    if(!fi && !e->stream){e->fallback=true;e->state="unsupported-or-model-unavailable";append(b,frame,false);return;}
+    if (fi && e->stream && o->sr_mode > 0 && !e->sr_stream) {
+        if (o->sr_mode == 1) {
+            float sr_sc = o->scale > 1.01f ? o->scale : 2.0f;
+            e->sr_stream = iive_apple_create_metalfx(img->w, img->h, sr_sc, use_hdr_p010 ? 1 : 0);
+            e->sr_mode = e->sr_stream ? 1 : 0;
+        } else if (o->sr_mode == 2 || o->sr_mode == 3) {
+            // Non-blocking fused FSRCNNX attach: while MPSGraph warms asynchronously,
+            // Apple FI runs smoothly without stalling; SR engages seamlessly on the next frame once warm.
+            int32_t sr_state = 0;
+            e->sr_stream = iive_fsr_try_acquire(img->w, img->h, o->sr_mode == 3 ? 16 : 8, &sr_state);
+            if (e->sr_stream) e->sr_mode = o->sr_mode;
+        }
+    }
+    if(!e->stream){e->fallback=true;e->state="unsupported-or-model-unavailable";append(b,frame,false);return;}
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
+    bool backstep_preroll = fi && img->iive_backstep_preroll;
+    uint8_t curr_sig[384];
+    bool has_curr_sig = false;
     double phase=seconds();
     bool pre_sr_hit = (use_pre && e->cached_pre_sr && img->pts != MP_NOPTS_VALUE && e->cached_pre_pts != MP_NOPTS_VALUE && fabs(img->pts - e->cached_pre_pts) < 1e-5);
-    CVPixelBufferRef input = pre_sr_hit ? NULL : (use_pre ? convert_input_scaled(e, img, sr_w, sr_h) : convert_input(e, img));
-    if (!pre_sr_hit && !input && fi && !e->stream) {
-        // Software-decoded frames need the FI engine's input pool; fall back to synchronous init.
-        e->stream = iive_apple_create_fi_hdr(img->w, img->h, mult, o->quality, use_hdr_p010 ? 1 : 0);
-        if (e->stream) input = convert_input(e, img);
-    }
+    CVPixelBufferRef input = pre_sr_hit ? NULL : (use_pre ? convert_input_scaled(e, img, sr_w, sr_h) : convert_input(e, img, (fi && !backstep_preroll) ? curr_sig : NULL, &has_curr_sig));
     e->input_ms=(seconds()-phase)*1000;
     if(!pre_sr_hit && !input){tail(e,b);clear_engine(e,true);e->fallback=true;e->state="error-bypass";append(b,frame,false);return;}
     if(job_canceled(p,generation)){if(input)CVPixelBufferRelease(input);mp_frame_unref(&frame);return;}
-    bool backstep_preroll = fi && img->iive_backstep_preroll;
     if(backstep_preroll) e->preroll_bypassed++;
     bool cut=false, dup=false;
-    uint8_t curr_sig[384];
-    bool has_curr_sig = false;
     double pair_dt = (fi && e->previous) ? (img->pts - e->previous->pts) : 0;
     if(fi && !backstep_preroll) {
         bool relaxed_dup = false;
-        has_curr_sig = iive_surface_luma_sig(&e->normalizer, input, curr_sig);
+        if (!has_curr_sig) has_curr_sig = iive_surface_luma_sig(&e->normalizer, input, curr_sig);
         if(e->previous) {
             if (pair_dt > 0.35) {
                 dup = true;

@@ -48,7 +48,8 @@ struct engine {
     int dropped_streak;
     uint64_t decimated_frames;
     int width, height, bad, pairs, tier;
-    bool fallback, nv12, is_10bit, native_output, switching;
+    bool fallback, nv12, is_10bit, native_output, switching, prev_emitted;
+    double prev_emitted_pts;
     double switch_started;
     uint64_t shared_inputs, copied_inputs, normalized_inputs, preroll_bypassed;
     const char *input_surface;
@@ -114,7 +115,7 @@ static void clear_engine(struct engine *e, bool destroy) {
         if(e->stream)iive_stream_reset(e->stream);
         if(e->input_pool)CVPixelBufferPoolFlush(e->input_pool,kCVPixelBufferPoolFlushExcessBuffers);
     }
-    e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->switching=false;e->switch_started=0;e->native_output=false;e->state="warming";
+    e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->switching=false;e->switch_started=0;e->native_output=false;e->prev_emitted=false;e->prev_emitted_pts=MP_NOPTS_VALUE;e->state="warming";
 }
 static bool supported(struct mp_image *img, int fps)
 {
@@ -199,6 +200,12 @@ static bool drain(struct engine *e, struct batch *b, struct mp_image *attributes
         double pts;int32_t synth=0;
         CVPixelBufferRef pixels=iive_stream_pop(e->stream,&pts,&synth);
         if(!pixels)return output_error(error,402);
+        if(e->prev_emitted && !synth && e->prev_emitted_pts!=MP_NOPTS_VALUE && fabs(pts-e->prev_emitted_pts)<1e-4) {
+            // Frame-0 was already emitted immediately for zero-wait startup; skip the duplicate.
+            e->prev_emitted=false;e->prev_emitted_pts=MP_NOPTS_VALUE;
+            iive_rife_release_frame(pixels);
+            continue;
+        }
         OSType pfmt=CVPixelBufferGetPixelFormatType(pixels);
         if(pfmt==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || pfmt==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange){
             if(synth)e->native_output=true;
@@ -268,11 +275,16 @@ static bool rife_is_decimate_dup(const uint8_t a[384], const uint8_t b[384], int
 }
 static void tail(struct engine *e, struct batch *b) {
     if(e->previous){
-        struct mp_image *out=e->previous;
-        // A bypass/tail frame retains its original format and chroma metadata.
-        // It is not a normalized model output and must not be relabeled as one.
-        append(b,(struct mp_frame){MP_FRAME_VIDEO,out},false);e->previous=NULL;
+        if(e->prev_emitted) {
+            TA_FREEP(&e->previous);
+        } else {
+            struct mp_image *out=e->previous;
+            // A bypass/tail frame retains its original format and chroma metadata.
+            // It is not a normalized model output and must not be relabeled as one.
+            append(b,(struct mp_frame){MP_FRAME_VIDEO,out},false);e->previous=NULL;
+        }
     }
+    e->prev_emitted=false;e->prev_emitted_pts=MP_NOPTS_VALUE;
     e->has_prev_sig=false;e->dropped_streak=0;
 }
 // Owns frame and all engine resources. Called exclusively by the worker.
@@ -443,7 +455,18 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
             }
         }
     }
-    TA_FREEP(&e->previous);e->previous=img;e->state=backstep_preroll?"backstep-preroll":e->switching?"switching-source":n?"active":"warming";
+    bool is_frame0 = (!e->previous && n == 0 && !backstep_preroll);
+    TA_FREEP(&e->previous);e->previous=img;
+    if (is_frame0) {
+        // Zero-wait Frame-0 passthrough: display immediately while RIFE waits for Frame 1.
+        struct mp_image *first_out = mp_image_new_ref(img);
+        if (first_out) {
+            append(b, (struct mp_frame){MP_FRAME_VIDEO, first_out}, false);
+            e->prev_emitted = true;
+            e->prev_emitted_pts = img->pts;
+        }
+    }
+    e->state=backstep_preroll?"backstep-preroll":e->switching?"switching-source":(n||is_frame0)?"active":"warming";
 }
 static void *worker(void *arg)
 {

@@ -314,6 +314,9 @@ struct PlayerWindowCommands: Commands {
             Button("Check for Updates…") {
                 PlayerAppUpdater.shared.checkForUpdates()
             }
+            Button("Welcome Guide…") {
+                activeModel?.showOnboarding = true
+            }
         }
         CommandGroup(after: .windowArrangement) {
             Button("New Window") { openWindow(id: "player") }

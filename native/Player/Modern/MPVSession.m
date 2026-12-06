@@ -871,6 +871,7 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
                 if(result>=0 && [key isEqual:@"start"] && isfinite(position) && position>5)self->_requestedResumePosition=position;
             }
         }
+        iive_switch_first(&self->_switchTiming.hook_end,NSProcessInfo.processInfo.systemUptime,self->_switchTiming.start);
         self->_pendingNetworkHook=nil;mpv_hook_continue(self->_mpv,hookID);
     });
 }
@@ -895,6 +896,7 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
         double position=[effective[@"start"] doubleValue];
         if(ok && !recovering && isfinite(position) && position>5)self->_requestedResumePosition=position;
         if(!ok)self->_pendingNetworkError=error?:@"Unable to prepare remote media. Reopen it from the server.";
+        iive_switch_first(&self->_switchTiming.hook_end,NSProcessInfo.processInfo.systemUptime,self->_switchTiming.start);
         self->_pendingNetworkHook=nil;mpv_hook_continue(self->_mpv,hookID);
     });
 }
@@ -1061,11 +1063,15 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
     });
 }
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(NSString *)shader {
+    [self applyFilters:filters shader:shader expectedEpoch:0];
+}
+- (void)applyFilters:(NSArray<NSString *> *)filters shader:(NSString *)shader expectedEpoch:(uint64_t)epoch {
     if(_closed)return;
     dispatch_async(_queue,^{
-        if(!self->_mpv)return;
-        // Do not erase a network/open failure when idle filters are refreshed.
-        if(self->_fileLoaded)self->_error=nil;
+        // Ignore stale filter plans arriving from an earlier media epoch or while
+        // unloading/opening a new file; PlayerModel re-evaluates once parameters arrive.
+        if(!self->_mpv || !self->_fileLoaded || (epoch > 0 && self->_mediaEpoch != epoch))return;
+        self->_error=nil;
         BOOL changed=![self->_filters isEqual:filters];
         BOOL shaderChanged=![self->_shader isEqual:shader]&&(shader||self->_shader);
         BOOL firstPlan=self->_fileLoaded && self->_switchTiming.epoch && !self->_switchTiming.plan_seen;
@@ -1089,11 +1095,26 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
         }
         if(changed) {
             id current=[self property:@"vf"];
+            BOOL hasForeignFilters=NO;
             if([current isKindOfClass:NSArray.class])for(NSDictionary *item in current) {
                 NSString *label=item[@"label"];
-                if([label isKindOfClass:NSString.class]&&[label hasPrefix:@"iive-"])[self send:@[@"vf",@"remove",[@"@" stringByAppendingString:label]]];
+                if(![label isKindOfClass:NSString.class] || ![label hasPrefix:@"iive-"]) {
+                    hasForeignFilters=YES;
+                    break;
+                }
             }
-            for(NSString *filter in filters)[self send:@[@"vf",@"add",filter]];
+            if(!hasForeignFilters) {
+                // Atomic replacement avoids N+M incremental mpv filter-graph rebuilds.
+                NSString *chain=filters.count ? [filters componentsJoinedByString:@","] : @"";
+                [self send:@[@"vf",@"set",chain]];
+            } else {
+                if([current isKindOfClass:NSArray.class])for(NSDictionary *item in current) {
+                    NSString *label=item[@"label"];
+                    if([label isKindOfClass:NSString.class]&&[label hasPrefix:@"iive-"])[self send:@[@"vf",@"remove",[@"@" stringByAppendingString:label]]];
+                }
+                for(NSString *filter in filters)[self send:@[@"vf",@"add",filter]];
+            }
+            self->_switchTiming.vf_rebuilds++;
             self->_filters=[filters copy];self->_lastSpeed=0;
             self->_observed[@"vf"]=[self property:@"vf"];
             // Seamless attach while playing: only issue an exact refresh seek when paused
@@ -1248,6 +1269,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
         if(e->event_id==MPV_EVENT_HOOK) {
             mpv_event_hook *hook=e->data;
             if(strcmp(hook->name,"on_after_end_file")==0){[self handleRemoteEndHook:hook->id];continue;}
+            iive_switch_first(&_switchTiming.hook_start,NSProcessInfo.processInfo.systemUptime,_switchTiming.start);
             // Per-media controls must never leak to the next queue item (even
             // if two entries have the same path). on_load precedes decoding.
             NSDictionary *presentationDefaults=@{@"ab-loop-a":@"no",@"ab-loop-b":@"no",
@@ -1265,6 +1287,10 @@ static NSArray *sanitizedFilterList(id rawVF) {
                 mpv_set_property_string(_mpv,property.UTF8String,_trackPreferences[name].UTF8String);
             }
             NSString *key=[self property:@"path"];
+            // Prefetch next playlist item's demuxer near EOF for local/mounted queues,
+            // while keeping it disabled for opaque iive-media:// remote queues.
+            BOOL allowPrefetch=[key isKindOfClass:NSString.class] && [key hasPrefix:@"/"] && !_networkPrivacy;
+            mpv_set_property_string(_mpv,"prefetch-playlist",allowPrefetch ? "yes" : "no");
             if([key isKindOfClass:NSString.class] && [key hasPrefix:@"iive-media://"] && self.onResolveNetwork) {
                 if(![_recoveryKey isEqual:key]) {
                     _recoveryKey=[key copy];_recoveryAttempts=0;_remotePosition=0;_recoveryOptions=nil;
@@ -1278,6 +1304,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
                     if(self->_mpv && self->_pendingNetworkHook && self->_pendingNetworkHook.unsignedLongLongValue==ticket){
                         self->_remoteRetryable=NO;
                         self->_pendingNetworkError=@"Remote media preparation timed out. Check the connection, then reopen the file.";
+                        iive_switch_first(&self->_switchTiming.hook_end,NSProcessInfo.processInfo.systemUptime,self->_switchTiming.start);
                         self->_pendingNetworkHook=nil;mpv_hook_continue(self->_mpv,ticket);
                     }
                 });
@@ -1289,10 +1316,14 @@ static NSArray *sanitizedFilterList(id rawVF) {
                 // An unavailable mounted file must not strand mpv's load hook.
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),_queue,^{
                     if(self->_mpv && [self->_pendingNetworkHook isEqual:@(ticket)]) {
+                        iive_switch_first(&self->_switchTiming.hook_end,NSProcessInfo.processInfo.systemUptime,self->_switchTiming.start);
                         self->_pendingNetworkHook=nil;mpv_hook_continue(self->_mpv,ticket);
                     }
                 });
-            } else { mpv_hook_continue(_mpv,hook->id); }
+            } else {
+                iive_switch_first(&_switchTiming.hook_end,NSProcessInfo.processInfo.systemUptime,_switchTiming.start);
+                mpv_hook_continue(_mpv,hook->id);
+            }
         } else if(e->event_id==MPV_EVENT_LOG_MESSAGE) {
             mpv_event_log_message *log=e->data;
             if(_recoveryKey && log->log_level<=MPV_LOG_LEVEL_WARN) {
@@ -1438,10 +1469,12 @@ static NSArray *sanitizedFilterList(id rawVF) {
     NSMutableDictionary *d=[@{@"epoch":@(t.epoch),@"start_observed_s":@(t.start),
         @"state":t.failed?@"failed":t.end>0?@"ended":t.restart>0?@"started":t.loaded>0?@"loaded":@"opening",
         @"navigation_commands_before_start":@(t.navigation_count),
+        @"vf_rebuilds":@(t.vf_rebuilds),
         @"initial_plan_seen":@(t.plan_seen),@"initial_plan_changed":@(t.plan_changed),
         @"clock":@"system-uptime",@"scope":@"client-event observations; fresh GL submission after FILE_LOADED, not display presentation"} mutableCopy];
     NSDictionary *durations=@{
         @"candidate_command_to_start_ms":@(iive_switch_elapsed(t.command,t.start)),
+        @"on_load_hook_ms":@(iive_switch_elapsed(t.hook_start,t.hook_end)),
         @"start_to_loaded_ms":@(iive_switch_elapsed(t.start,t.loaded)),
         @"loaded_to_restart_ms":@(iive_switch_elapsed(t.loaded,t.restart)),
         @"start_to_restart_ms":@(iive_switch_elapsed(t.start,t.restart)),
@@ -1763,6 +1796,19 @@ static NSArray *sanitizedFilterList(id rawVF) {
     });
     if (fn) {
         fn((int32_t)width, (int32_t)height, tier == 16 ? 16 : 8);
+    }
+}
+- (void)prewarmRIFEWithWidth:(int)width height:(int)height tier:(NSString *)tier {
+    if (_closed) return;
+    typedef void (*PrewarmRIFEFn)(int32_t, int32_t, int32_t);
+    static PrewarmRIFEFn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fn = (PrewarmRIFEFn)dlsym(RTLD_DEFAULT, "iive_rife_prewarm");
+    });
+    if (fn) {
+        int32_t t = [tier isEqualToString:@"hq"] ? 2 : ([tier isEqualToString:@"balanced"] ? 1 : 0);
+        fn((int32_t)width, (int32_t)height, t);
     }
 }
 - (void)shutdown {

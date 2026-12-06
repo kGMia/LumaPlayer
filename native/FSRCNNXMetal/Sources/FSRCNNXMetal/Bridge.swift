@@ -10,6 +10,15 @@ private func model(_ handle:UnsafeMutableRawPointer)->FSRCNNXModel {Unmanaged<FS
     guard let tier=FSRCNNXTier(rawValue:Int(tier)) else { return }
     FSRCNNXModel.prewarmAsync(width: Int(w), height: Int(h), tier: tier)
 }
+@c(iive_fsr_try_acquire) public func fsrTryAcquire(_ w:Int32,_ h:Int32,_ tier:Int32,_ state:UnsafeMutablePointer<Int32>?)->UnsafeMutableRawPointer? {
+    guard let tier=FSRCNNXTier(rawValue:Int(tier)) else { state?.pointee = -1; return nil }
+    return autoreleasepool {
+        let res = FSRCNNXModel.tryAcquire(width: Int(w), height: Int(h), tier: tier)
+        state?.pointee = res.state
+        guard let model = res.model else { return nil }
+        return Unmanaged.passRetained(model).toOpaque()
+    }
+}
 @c(iive_fsr_input) public func fsrInput(_ handle:UnsafeMutableRawPointer?)->UnsafeMutableRawPointer? {
     guard let handle else{return nil}
     do{return Unmanaged.passRetained(try model(handle).makeInput()).toOpaque()}catch{return nil}

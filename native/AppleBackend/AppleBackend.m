@@ -13,6 +13,8 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "struct FRCConvertParams {\n"
 "    uint matrixCode; // 0 = BT.709, 1 = BT.601, 2 = BT.2020\n"
 "    uint is10Bit;    // 0 = 8-bit NV12 (R8/RG8), 1 = 10-bit P010 (R16/RG16 upper-10-bit)\n"
+"    uint leftChroma; // 1 = source UV is MPEG-2/H.264 left-sited (+0.25 UV texel horizontal shift)\n"
+"    uint _pad;\n"
 "};\n"
 "\n"
 "// Fused 2x2-block NV12/P010 -> RGBA16F.\n"
@@ -32,6 +34,11 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "    float uvMid = params.is10Bit ? (32768.0f / 65535.0f) : (128.0f / 255.0f);\n"
 "    float uvInvSpan = params.is10Bit ? (65535.0f / 57344.0f) : (255.0f / 224.0f);\n"
 "    float2 uvSample = uvTex.read(gid).rg;\n"
+"    if (params.leftChroma != 0u) {\n"
+"        uint uvW = uvTex.get_width();\n"
+"        float2 uvRight = uvTex.read(uint2(min(gid.x + 1u, uvW - 1u), gid.y)).rg;\n"
+"        uvSample = mix(uvSample, uvRight, 0.25f);\n"
+"    }\n"
 "    float cb = (uvSample.x - uvMid) * uvInvSpan;\n"
 "    float cr = (uvSample.y - uvMid) * uvInvSpan;\n"
 "    float dr, dg, db;\n"
@@ -283,15 +290,30 @@ static void iive_apple_prewarm_metal(void) {
 @property BOOL timingValid;
 @property double lastGpuMs;
 @property double lastWaitMs;
+@property double lastParkedAt;
 @end
 
-// Bounded warm session cache (max 4 sessions) so filter-chain rebuilds (e.g. when EffectiveSourceAnalyzer
-// prepends mpdecimate), concurrent Apple FI + MetalFX, toggling SR/Split, or switching between SDR/HDR videos
-// reuse already-compiled VTFrameProcessor / MTLFXSpatialScaler instances in <0.1ms (parked engines trim pools).
+// Bounded warm session cache (max 2 sessions total, max 1 parked FI session) with idle eviction
+// and macOS memory-pressure reclamation. Prevents multi-resolution playback from hoarding
+// multiple 500-800 MB VTFrameProcessor ANE/Metal workspaces while keeping next-episode prewarm instant.
 static NSMutableArray<AppleEngine *> *warm_engine_cache(void) {
     static NSMutableArray<AppleEngine *> *cache = nil;
+    static dispatch_source_t pressureSource = nil;
     static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ cache = [NSMutableArray arrayWithCapacity:5]; });
+    dispatch_once(&onceToken, ^{
+        cache = [NSMutableArray arrayWithCapacity:3];
+        pressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        if (pressureSource) {
+            dispatch_source_set_event_handler(pressureSource, ^{
+                @synchronized(cache) {
+                    [cache removeAllObjects];
+                }
+            });
+            dispatch_resume(pressureSource);
+        }
+    });
     return cache;
 }
 
@@ -324,17 +346,37 @@ static AppleEngine *pop_warm_engine(NSString *key) {
 
 static void park_warm_engine(AppleEngine *engine) {
     if (!engine || (!engine.processor && !engine.spatialScaler) || !engine.cacheKey) return;
+    double parkedAt = CFAbsoluteTimeGetCurrent();
+    engine.lastParkedAt = parkedAt;
     NSMutableArray<AppleEngine *> *cache = warm_engine_cache();
     @synchronized(cache) {
         for (NSInteger i = (NSInteger)cache.count - 1; i >= 0; i--) {
-            if ([cache[(NSUInteger)i].cacheKey isEqualToString:engine.cacheKey]) {
+            AppleEngine *existing = cache[(NSUInteger)i];
+            if ([existing.cacheKey isEqualToString:engine.cacheKey] ||
+                (engine.interpolation && existing.interpolation)) {
                 [cache removeObjectAtIndex:(NSUInteger)i];
             }
         }
         [cache addObject:engine];
-        while (cache.count > 4) {
+        while (cache.count > 2) {
             [cache removeObjectAtIndex:0];
         }
+    }
+    if (engine.interpolation) {
+        NSString *keyCopy = [engine.cacheKey copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSMutableArray<AppleEngine *> *c = warm_engine_cache();
+            double now = CFAbsoluteTimeGetCurrent();
+            @synchronized(c) {
+                for (NSInteger i = (NSInteger)c.count - 1; i >= 0; i--) {
+                    AppleEngine *e = c[(NSUInteger)i];
+                    if (e.interpolation && [e.cacheKey isEqualToString:keyCopy] && (now - e.lastParkedAt) >= 29.5) {
+                        [c removeObjectAtIndex:(NSUInteger)i];
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -354,6 +396,8 @@ static void park_warm_engine(AppleEngine *engine) {
 typedef struct {
     uint32_t matrixCode;
     uint32_t is10Bit;
+    uint32_t leftChroma;
+    uint32_t _pad;
 } FRCConvertParamsHost;
 
 typedef struct {
@@ -453,6 +497,21 @@ static uint32_t detectYCbCrMatrixCode(CVPixelBufferRef buf) {
     return code;
 }
 
+static uint32_t detectLeftChroma(CVPixelBufferRef buf) {
+    if (!buf) return 0;
+    CFTypeRef loc = CVBufferCopyAttachment(buf, kCVImageBufferChromaLocationTopFieldKey, NULL);
+    if (!loc) return 0;
+    uint32_t isLeft = CFEqual(loc, kCVImageBufferChromaLocation_Left) ? 1u : 0u;
+    CFRelease(loc);
+    return isLeft;
+}
+
+static void tagCenteredChroma(CVPixelBufferRef dst) {
+    if (!dst) return;
+    CVBufferSetAttachment(dst, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(dst, kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
+}
+
 static BOOL encodeYUVToTexture(AppleMetalBridge *bridge,
                                CVMetalTextureCacheRef cache,
                                id<MTLCommandBuffer> cmd,
@@ -473,7 +532,7 @@ static BOOL encodeYUVToTexture(AppleMetalBridge *bridge,
         if (uvRef) CFRelease(uvRef);
         return NO;
     }
-    FRCConvertParamsHost params = { matrixCode, is10Bit ? 1u : 0u };
+    FRCConvertParamsHost params = { matrixCode, is10Bit ? 1u : 0u, detectLeftChroma(srcYUV), 0u };
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     [enc setComputePipelineState:bridge.nv12ToRGBA];
     [enc setTexture:CVMetalTextureGetTexture(yRef) atIndex:0];
@@ -507,7 +566,7 @@ static BOOL encodeTextureToYUV(AppleMetalBridge *bridge,
         if (uvRef) CFRelease(uvRef);
         return NO;
     }
-    FRCConvertParamsHost params = { matrixCode, is10Bit ? 1u : 0u };
+    FRCConvertParamsHost params = { matrixCode, is10Bit ? 1u : 0u, 0u, 0u };
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     [enc setComputePipelineState:bridge.rgbaToNV12];
     [enc setTexture:inTex atIndex:0];
@@ -829,6 +888,20 @@ static void schedule_fi_prewarm(int w, int h, int multiplier, int quality, int i
             if (!has_warm_engine(key)) {
                 void *handle = create_apple_engine(w, h, 1, 1.0f, mult, q, b10);
                 if (handle) {
+                    // Run one dummy 2-frame inference off the playback thread so VideoToolbox's
+                    // lazy ANE/Metal optical-flow compilation (~400ms on first run) completes
+                    // before parking the engine, eliminating first-frame catch-up drops.
+                    CVPixelBufferRef dPrev = iive_apple_input(handle);
+                    CVPixelBufferRef dCurr = iive_apple_input(handle);
+                    if (dPrev && dCurr) {
+                        CVPixelBufferRef dOuts[3] = {NULL, NULL, NULL};
+                        int got = iive_apple_process_fi_ex(handle, dCurr, dPrev, 1.0 / 24.0, 0.0, true, dOuts, 1);
+                        for (int k = 0; k < got; k++) {
+                            if (dOuts[k]) CVPixelBufferRelease(dOuts[k]);
+                        }
+                    }
+                    if (dPrev) CVPixelBufferRelease(dPrev);
+                    if (dCurr) CVPixelBufferRelease(dCurr);
                     iive_apple_destroy(handle);
                 } else {
                     @synchronized(failed) { [failed addObject:key]; }
@@ -869,6 +942,12 @@ void *iive_apple_try_acquire_fi_hdr(int w, int h, int multiplier, int quality, i
     if (out_state) *out_state = 0;
     return NULL;
 }}
+
+bool iive_apple_accepts_left_chroma(void *handle) {
+    if (!handle) return false;
+    AppleEngine *engine = (__bridge AppleEngine *)handle;
+    return engine.usesRGBA16F || engine.isMetalFX;
+}
 
 CVPixelBufferRef iive_apple_input(void *handle) {
     if (!handle) return NULL;
@@ -1040,6 +1119,7 @@ int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current, CVPixelBuff
         engine.timingValid = YES;
         for (int i = 0; i < reqCount; i++) {
             CVBufferPropagateAttachments(current, nv12Outs[i]);
+            tagCenteredChroma(nv12Outs[i]);
             outputs[i] = nv12Outs[i];
         }
         return reqCount;
@@ -1321,10 +1401,12 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
     engine.timingValid = YES;
     if (currOut && out_curr) {
         CVBufferPropagateAttachments(current, currOut);
+        tagCenteredChroma(currOut);
         *out_curr = currOut;
     }
     for (int i = 0; i < reqCount; i++) {
         CVBufferPropagateAttachments(current, srOuts[i]);
+        tagCenteredChroma(srOuts[i]);
         outputs[i] = srOuts[i];
     }
     return reqCount;
@@ -1378,6 +1460,7 @@ CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current
     }
     if (!ok) { CVPixelBufferRelease(output); return NULL; }
     CVBufferPropagateAttachments(current, output);
+    tagCenteredChroma(output);
     return output;
 }}
 

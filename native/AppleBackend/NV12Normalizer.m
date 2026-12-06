@@ -93,6 +93,36 @@ static id<MTLComputePipelineState> cachedNormalizePipeline(id<MTLDevice> device)
     return cachedComputePipeline(device, @"normalizeNV12");
 }
 
+static id<MTLDevice> sharedNormalizerDevice(void) {
+    static id<MTLDevice> dev = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ dev = MTLCreateSystemDefaultDevice(); });
+    return dev;
+}
+
+static id<MTLCommandQueue> sharedNormalizerQueue(void) {
+    static id<MTLCommandQueue> q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        id<MTLDevice> dev = sharedNormalizerDevice();
+        if (dev) q = [dev newCommandQueue];
+    });
+    return q;
+}
+
+__attribute__((constructor))
+static void iive_nv12_prewarm_pipelines(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            id<MTLDevice> dev = sharedNormalizerDevice();
+            if (!dev) return;
+            (void)sharedNormalizerQueue();
+            (void)cachedNormalizePipeline(dev);
+            (void)cachedComputePipeline(dev, @"extractLumaSignature");
+        }
+    });
+}
+
 static void propagateAttachmentOrDefault(CVPixelBufferRef source, CVPixelBufferRef destination, CFStringRef key, CFStringRef fallback) {
     CFTypeRef value = CVBufferCopyAttachment(source, key, NULL);
     CVBufferSetAttachment(destination, key, value ? value : fallback, kCVAttachmentMode_ShouldPropagate);
@@ -101,9 +131,9 @@ static void propagateAttachmentOrDefault(CVPixelBufferRef source, CVPixelBufferR
 
 void *iive_nv12_create(void) { @autoreleasepool {
     IIVENormalizer *engine=[IIVENormalizer new];
-    engine.device=MTLCreateSystemDefaultDevice();
+    engine.device=sharedNormalizerDevice();
     if(!engine.device)return NULL;
-    engine.queue=[engine.device newCommandQueue];
+    engine.queue=sharedNormalizerQueue();
     engine.pipeline=cachedNormalizePipeline(engine.device);
     engine.lumaSigPipeline=cachedComputePipeline(engine.device, @"extractLumaSignature");
     engine.lumaSigBuffer=[engine.device newBufferWithLength:384 options:MTLResourceStorageModeShared];
@@ -117,7 +147,11 @@ bool iive_nv12_normalize(void *handle,CVPixelBufferRef source,CVPixelBufferRef d
     return iive_nv12_normalize_matrix(handle,source,destination,fullRange,leftChroma,false);
 }
 
-bool iive_nv12_normalize_matrix(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma,bool bt601Matrix) { @autoreleasepool {
+bool iive_nv12_normalize_matrix(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma,bool bt601Matrix) {
+    return iive_nv12_normalize_matrix_and_sig(handle,source,destination,fullRange,leftChroma,bt601Matrix,NULL);
+}
+
+bool iive_nv12_normalize_matrix_and_sig(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma,bool bt601Matrix,uint8_t out_sig[384]) { @autoreleasepool {
     if(!handle || !source || !destination || source==destination)return false;
     IIVENormalizer *engine=(__bridge IIVENormalizer *)handle;
     size_t w=CVPixelBufferGetWidth(source),h=CVPixelBufferGetHeight(source);
@@ -166,8 +200,20 @@ bool iive_nv12_normalize_matrix(void *handle,CVPixelBufferRef source,CVPixelBuff
             NSUInteger x=engine.pipeline.threadExecutionWidth;
             NSUInteger y=MIN(8,engine.pipeline.maxTotalThreadsPerThreadgroup/x);
             [encoder dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(x,y,1)];
+            if(out_sig && engine.lumaSigPipeline && engine.lumaSigBuffer) {
+                uint32_t isBGRA=0;
+                [encoder setComputePipelineState:engine.lumaSigPipeline];
+                [encoder setTexture:textures[0] atIndex:0];
+                [encoder setBuffer:engine.lumaSigBuffer offset:0 atIndex:0];
+                [encoder setBytes:&isBGRA length:sizeof(isBGRA) atIndex:1];
+                NSUInteger tg=MIN((NSUInteger)64,engine.lumaSigPipeline.maxTotalThreadsPerThreadgroup);
+                [encoder dispatchThreads:MTLSizeMake(384,1,1) threadsPerThreadgroup:MTLSizeMake(tg,1,1)];
+            }
             [encoder endEncoding];[command commit];[command waitUntilCompleted];
             ok=command.status==MTLCommandBufferStatusCompleted;
+            if(ok && out_sig && engine.lumaSigPipeline && engine.lumaSigBuffer) {
+                memcpy(out_sig,engine.lumaSigBuffer.contents,384);
+            }
         }
     }
     // Keep all CVMetalTexture wrappers alive until GPU completion.

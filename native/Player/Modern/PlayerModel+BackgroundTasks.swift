@@ -138,22 +138,27 @@ import AVFoundation
     }
 
     /// Resource-gated background prewarm for the next local playlist item (all containers via AVURLAsset/libavformat)
-    /// when its resolution differs from the current video: prewarms Apple FI and/or FSRCNNXMetal (.mpsgraphpackage).
+    /// when its resolution differs from the current video: prewarms Apple FI, RIFE, and/or FSRCNNXMetal (.mpsgraphpackage).
     func prewarmNextPlaylistAppleFIIfNeeded() {
         let wantsAppleFI = (fi == "apple")
+        let wantsRIFE = (fi == "rife")
         let wantsFSR = sr.hasPrefix("fsrcnnx_metal")
-        guard (wantsAppleFI || wantsFSR), master, !fallback, loaded, hasMotionVideo, !systemHDRActive,
+        guard (wantsAppleFI || wantsRIFE || wantsFSR), master, !fallback, loaded, hasMotionVideo, !systemHDRActive,
               !paused, !windowTransition, !liveResizing, !enhancementWarming,
               scrubPath == nil, timeline.pendingSeek == nil,
-              duration.isFinite, duration >= 30.0 else { return }
+              duration.isFinite, duration >= 10.0 else { return }
+        // Trigger once playback has stabilized (~3s past startup quiet window) OR near EOF,
+        // so both manual "Next Episode" mid-video and seamless auto-advance hit warm caches.
+        let now = ProcessInfo.processInfo.systemUptime
         let remaining = duration - position
-        guard remaining >= 3.0 && remaining <= 30.0 else { return }
+        let stablePastStartup = now >= startupQuietUntil + 2.35 && (telemetry.raw["media-started"] as? Bool == true)
+        guard stablePastStartup || (remaining >= 3.0 && remaining <= 30.0) else { return }
         let nextIdx = queueIndex + 1
         guard nextIdx >= 0 && nextIdx < queue.count else { return }
         let nextPath = queue[nextIdx].filename
         guard nextPath.hasPrefix("/"), nextPath != path else { return }
-        if wantsAppleFI {
-            let fiMeta = meta("iive-fi")
+        if wantsAppleFI || wantsRIFE {
+            let fiMeta = meta(wantsRIFE ? "iive-rife" : "iive-fi")
             if let p95 = Double(fiMeta["p95_processing_ms"] ?? ""),
                let budget = Double(fiMeta["pair_budget_ms"] ?? ""),
                p95.isFinite, budget.isFinite, budget > 0, p95 >= budget * 0.70 { return }
@@ -162,8 +167,10 @@ import AVFoundation
         let curH = (source["h"] as? NSNumber)?.intValue ?? 0
         let factor = rifePerformance.effectiveFactor(appleFIFactor)
         let quality = effectiveAppleFIQuality
+        let rifeTier = rifePerformance.effectiveTier(tier)
         let fsrTier: Int32 = (sr == "fsrcnnx_metal16") ? 16 : 8
-        let key = "\(nextPath)|\(wantsAppleFI ? "\(factor)|\(quality)" : "no-fi")|\(wantsFSR ? "fsr\(fsrTier)" : "no-sr")"
+        let fiKeyPart = wantsAppleFI ? "apple-\(factor)-\(quality)" : (wantsRIFE ? "rife-\(rifeTier)" : "no-fi")
+        let key = "\(nextPath)|\(fiKeyPart)|\(wantsFSR ? "fsr\(fsrTier)" : "no-sr")"
         guard key != nextPrewarmKey else { return }
         nextPrewarmKey = key
         nextPrewarmTask?.cancel()
@@ -192,6 +199,9 @@ import AVFoundation
                 guard let self, !self.paused, self.nextPrewarmKey == key else { return }
                 if wantsAppleFI && self.fi == "apple" {
                     self.session?.prewarmAppleFI(withWidth: finalW, height: finalH, factor: Int32(factor), quality: quality, is10Bit: self.appleFIHDRSupported)
+                }
+                if wantsRIFE && self.fi == "rife" {
+                    self.session?.prewarmRIFE(withWidth: finalW, height: finalH, tier: rifeTier)
                 }
                 if wantsFSR && self.sr.hasPrefix("fsrcnnx_metal") && finalW <= 2560 && finalH <= 1440 {
                     self.session?.prewarmFSRCNNX(withWidth: finalW, height: finalH, tier: fsrTier)

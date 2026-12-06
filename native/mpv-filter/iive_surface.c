@@ -151,8 +151,14 @@ struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *att
             out->params.repr.sys = PL_COLOR_SYSTEM_BT_709;
         }
         out->params.repr.levels = PL_COLOR_LEVELS_LIMITED;
-        out->params.chroma_location = is_p010 && attributes->params.chroma_location != PL_CHROMA_UNKNOWN
-            ? attributes->params.chroma_location : PL_CHROMA_CENTER;
+        if (is_p010 && attributes->params.chroma_location != PL_CHROMA_UNKNOWN) {
+            out->params.chroma_location = attributes->params.chroma_location;
+        } else {
+            CFTypeRef loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, NULL);
+            bool is_left = loc && CFEqual(loc, kCVImageBufferChromaLocation_Left);
+            if (loc) CFRelease(loc);
+            out->params.chroma_location = is_left ? PL_CHROMA_LEFT : PL_CHROMA_CENTER;
+        }
         struct mp_rect crop = attributes->params.crop;
         out->params.crop = (struct mp_rect){
             .x0 = lrint((double)crop.x0 * out->w / attributes->w), .y0 = lrint((double)crop.y0 * out->h / attributes->h),
@@ -222,7 +228,7 @@ static bool iive_is_sdr_color(const struct mp_image *img) {
 static bool iive_is_sdr_bt709_matrix(const struct mp_image *img) {
     return iive_is_sdr_color(img) && img->params.repr.sys == PL_COLOR_SYSTEM_BT_709;
 }
-bool iive_surface_normalize(struct iive_normalizer *normalizer, CVPixelBufferRef dst, const struct mp_image *img) {
+bool iive_surface_normalize_with_sig(struct iive_normalizer *normalizer, CVPixelBufferRef dst, const struct mp_image *img, uint8_t out_sig[384]) {
     if (!img || (img->fields & MP_IMGFIELD_INTERLACED) || img->imgfmt!=IMGFMT_VIDEOTOOLBOX || !img->planes[3] ||
         !iive_is_sdr_color(img) ||
         (img->params.repr.sys!=PL_COLOR_SYSTEM_BT_709 && img->params.repr.sys!=PL_COLOR_SYSTEM_BT_601) ||
@@ -236,10 +242,14 @@ bool iive_surface_normalize(struct iive_normalizer *normalizer, CVPixelBufferRef
         normalizer->attempted=true;
         normalizer->engine=iive_nv12_create();
     }
-    return iive_nv12_normalize_matrix(normalizer->engine,source,dst,
+    return iive_nv12_normalize_matrix_and_sig(normalizer->engine,source,dst,
         img->params.repr.levels==PL_COLOR_LEVELS_FULL,
         img->params.chroma_location==PL_CHROMA_LEFT,
-        img->params.repr.sys==PL_COLOR_SYSTEM_BT_601);
+        img->params.repr.sys==PL_COLOR_SYSTEM_BT_601,
+        out_sig);
+}
+bool iive_surface_normalize(struct iive_normalizer *normalizer, CVPixelBufferRef dst, const struct mp_image *img) {
+    return iive_surface_normalize_with_sig(normalizer, dst, img, NULL);
 }
 void iive_surface_normalizer_destroy(struct iive_normalizer *normalizer) {
     iive_nv12_destroy(normalizer->engine);

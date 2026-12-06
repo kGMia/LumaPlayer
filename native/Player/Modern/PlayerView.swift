@@ -334,6 +334,11 @@ struct PlayerView: View {
         .background(PlayerWindowBridge(model: model).frame(width: 0, height: 0))
         .onAppear {
             model.onCanvasSingleClick = { handleSingleClick() }
+            if !UserDefaults.standard.bool(forKey: "hasCompletedOnboarding"),
+               !model.loaded,
+               ProcessInfo.processInfo.arguments.count <= 1 {
+                model.showOnboarding = true
+            }
         }
         .onContinuousHover { phase in
             switch phase {
@@ -392,6 +397,7 @@ struct PlayerView: View {
         .sheet(isPresented: $model.showNetworkSheet) { NetworkMediaSheet(model: model) }
         .sheet(isPresented: $model.showExportSheet) { EnhancedExportSheet(model: model) }
         .sheet(isPresented: $model.showOnlineSubtitleSheet) { OnlineSubtitleSheet(model: model) }
+        .sheet(isPresented: $model.showOnboarding) { WelcomeOnboardingSheet(model: model) }
         .onChange(of: model.miniPlayer) { scrubbing = false; hoveringControls = false; revealControls() }
         .onChange(of: model.autoHideControls) { revealControls() }
         .onChange(of: model.paused) { revealControls() }
@@ -1055,6 +1061,140 @@ private struct EnhancedExportSheet: View {
         }
         .padding(20)
         .frame(width: 540)
+    }
+}
+
+// MARK: - First-Run Welcome Onboarding Sheet
+
+private struct WelcomeOnboardingSheet: View {
+    @ObservedObject var model: PlayerModel
+    @State private var defaultFolderName = ""
+    @State private var statusMessage = ""
+    private let headroom = AppleSiliconHeadroom.current
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: "sparkles.tv")
+                    .font(.system(size: 36, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 52, height: 52)
+                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Welcome to Luma Player")
+                        .font(.title2.bold())
+                    Text("\(headroom.gpuName) · \(headroom.unifiedMemoryGB) GB Unified Memory")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Auto-Profile AI Enhancement", isOn: $model.autoEnhancementProfile)
+                            .font(.callout.weight(.semibold))
+                        Text(headroom.recommendationSummary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider().opacity(0.4)
+
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Default Media Library Folder")
+                            .font(.callout.weight(.semibold))
+                        Text("Choose a local or mounted NAS folder to browse posters, NFO metadata, and play queues immediately.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Button("Choose Folder…", systemImage: "folder") {
+                                model.fileDialogs.importFiles(title: "Choose Default Media Folder", types: [.folder]) { result in
+                                    if case .success(let urls) = result, let picked = urls.first {
+                                        do {
+                                            try model.fileDialogs.saveDefaultBrowserFolder(picked)
+                                            defaultFolderName = picked.lastPathComponent
+                                            statusMessage = ""
+                                        } catch {
+                                            statusMessage = error.localizedDescription
+                                        }
+                                    }
+                                }
+                            }
+                            .controlSize(.small)
+                            if !defaultFolderName.isEmpty {
+                                Label(defaultFolderName, systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    }
+                }
+
+                Divider().opacity(0.4)
+
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "cpu")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Native Apple Silicon Pipeline")
+                            .font(.callout.weight(.semibold))
+                        Text("Metal / Vulkan gpu-next HDR · VideoToolbox HWDec · Apple Optical Flow · On-Device Speech & Translation")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(14)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            if !statusMessage.isEmpty {
+                Text(statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                Button("Skip") {
+                    finish(applyRecommended: false)
+                }
+                Spacer()
+                Button("Get Started") {
+                    finish(applyRecommended: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 500)
+        .onAppear {
+            if let existing = try? model.fileDialogs.restoreDefaultBrowserFolder() {
+                defaultFolderName = existing.lastPathComponent
+            }
+        }
+    }
+
+    private func finish(applyRecommended: Bool) {
+        if applyRecommended {
+            model.tier = headroom.recommendedRIFETier
+            model.targetFPS = headroom.recommendedTargetFPS
+        }
+        UserDefaults.standard.set(true, forKey: "hasCompletedOnboarding")
+        model.showOnboarding = false
     }
 }
 

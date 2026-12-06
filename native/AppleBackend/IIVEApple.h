@@ -14,6 +14,7 @@ void *iive_apple_create_fi_hdr(int width, int height, int multiplier, int qualit
 // Non-blocking warm-cache pickup for FI: returns handle immediately if warm (*out_state=1),
 // kicks off background prewarm and returns NULL (*out_state=0) while warming, or *out_state=-1 on failure.
 void *iive_apple_try_acquire_fi_hdr(int width, int height, int multiplier, int quality, int is_10bit, int *out_state);
+bool iive_apple_accepts_left_chroma(void *handle);
 CVPixelBufferRef iive_apple_input(void *handle);
 CVPixelBufferRef iive_apple_process(void *handle, CVPixelBufferRef current,
                                   CVPixelBufferRef previous, double pts, double previous_pts);
@@ -41,5 +42,7 @@ void iive_apple_prewarm_fi_hdr(int width, int height, int multiplier, int qualit
 void *iive_nv12_create(void);
 bool iive_nv12_normalize(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma);
 bool iive_nv12_normalize_matrix(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix);
+// Fused single-MTLCommandBuffer normalize + 384-byte luma signature extraction.
+bool iive_nv12_normalize_matrix_and_sig(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix, uint8_t out_sig[384]);
 bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[384]);
 void iive_nv12_destroy(void *handle);

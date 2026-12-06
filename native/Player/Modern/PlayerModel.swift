@@ -321,6 +321,9 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var mpvEDRActive = false
     @Published var mpvEDRPeakNits = 203
     var lastEDRConfigKey = ""
+    var lastAppliedColorSignature = ""
+    var lastAppliedSubtitlePlan: SubtitleAppearanceCommandPlan? = nil
+    var startupQuietUntil = 0.0
     private var systemHDRAttempt = ""
     func markSystemHDRAttempt() {
         systemHDRAttempt = "\(path)|\((snapshot["media-epoch"] as? NSNumber)?.uint64Value ?? 0)"
@@ -367,6 +370,7 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var showNetworkSheet = false
     @Published var showExportSheet = false
     @Published var showOnlineSubtitleSheet = false
+    @Published var showOnboarding = false
     let offlineExport = EnhancedOfflineExporter()
     var activeAppliedFilters: [String] = []
     @Published var networkBuffering = false
@@ -608,6 +612,7 @@ struct MediaTrack: Identifiable, Equatable {
     }
     @Published private(set) var autoProfileSummary = ""
     private var lastAutoProfileKey = ""
+    private var lastAutoDebandValue: Bool? = nil
     @Published var srCompare = false {
         didSet {
             guard oldValue != srCompare else { return }
@@ -1457,6 +1462,7 @@ struct MediaTrack: Identifiable, Equatable {
         // Force fresh EDR headroom, ICC/color profile, and ProMotion VRR cadence sync
         // across monitor switches or sleep/wake transitions without tripping AI fallback.
         lastEDRConfigKey = ""
+        lastAppliedColorSignature = ""
         rifePerformance.suspend()
         settledSamples = 0
         badSamples = 0
@@ -1618,6 +1624,8 @@ struct MediaTrack: Identifiable, Equatable {
         lastPlan = ""
         fileEpoch = ""
         lastEDRConfigKey = ""
+        lastAppliedColorSignature = ""
+        lastAppliedSubtitlePlan = nil
         cachedPlaylist = nil
         cachedChapters = nil
         loaded = false
@@ -2083,8 +2091,12 @@ struct MediaTrack: Identifiable, Equatable {
         let motionVideo = tracks.contains { $0["type"] as? String == "video" && $0["albumart"] as? Bool != true && $0["image"] as? Bool != true }
         let isKnownAudioExt = !nextPath.isEmpty && FolderMedia.audioExtensions.contains(URL(fileURLWithPath: nextPath).pathExtension.lowercased())
         let onlyAudio = !motionVideo && (tracks.contains { $0["type"] as? String == "audio" } || (tracks.isEmpty && isKnownAudioExt))
-        if nextLoaded && hasMotionVideo != motionVideo { hasMotionVideo = motionVideo }
-        if nextLoaded && audioOnly != onlyAudio {
+        // When track-list is transiently empty (before FILE_LOADED finishes populating tracks
+        // or right before END_FILE tears down tracks) on a non-audio file, keep prior
+        // hasMotionVideo/audioOnly instead of briefly clearing vf and rebuilding.
+        let tracksPending = tracks.isEmpty && !isKnownAudioExt
+        if nextLoaded && !tracksPending && hasMotionVideo != motionVideo { hasMotionVideo = motionVideo }
+        if nextLoaded && !tracksPending && audioOnly != onlyAudio {
             audioOnly = onlyAudio
             windowModes.updateMediaAspect(self)
         }
@@ -2093,7 +2105,7 @@ struct MediaTrack: Identifiable, Equatable {
             let w = (params["dw"] as? NSNumber)?.intValue ?? (params["w"] as? NSNumber)?.intValue ?? 0
             let h = (params["dh"] as? NSNumber)?.intValue ?? (params["h"] as? NSNumber)?.intValue ?? 0
             if w > 0 && h > 0 {
-                let fitKey = "\(nextPath)|\(w)x\(h)|\(rotation)|\(playbackGeometry.aspect)|\(playbackGeometry.crop)"
+                let fitKey = "\(w)x\(h)|\(rotation)|\(playbackGeometry.aspect)|\(playbackGeometry.crop)"
                 if fitKey != lastFittedVideoKey {
                     lastFittedVideoKey = fitKey
                     windowModes.updateMediaAspect(self)
@@ -2268,12 +2280,16 @@ struct MediaTrack: Identifiable, Equatable {
             if effectiveSourceProfile != nil { effectiveSourceProfile = nil }
             if effectiveSourceAnalyzing { effectiveSourceAnalyzing = false }
             lastAutoProfileKey = ""
+            lastAutoDebandValue = nil
             if !autoProfileSummary.isEmpty { autoProfileSummary = "" }
+            startupQuietUntil = now + 0.65
             fileEpoch = path; shaderFailed = false; unverifiedSamples = 0; fallback = false; badSamples = 0; settledSamples = 0; lastPlan = ""
         }
         refreshIntroOutroDetectionIfNeeded()
-        restoreOrAutoAnalyzeChaptersIfNeeded()
-        restoreCachedTagRecommendationIfNeeded()
+        if now >= startupQuietUntil && (value["media-started"] as? Bool == true) {
+            restoreOrAutoAnalyzeChaptersIfNeeded()
+            restoreCachedTagRecommendationIfNeeded()
+        }
         refreshEffectiveSourceIfNeeded()
         prewarmNextPlaylistAppleFIIfNeeded()
         prewarmFSRCNNXIfNeeded()
@@ -2436,7 +2452,9 @@ struct MediaTrack: Identifiable, Equatable {
         if now - lastSave > 10 { savePosition() }
         let hdrKey = "\(path)|\((value["media-epoch"] as? NSNumber)?.uint64Value ?? 0)"
         let transfer = (source["gamma"] as? String ?? "").lowercased()
-        let edrSyncKey = "\(hdrKey)|\(isHDRSource)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(Int((displayEDRHeadroom * 10).rounded()))"
+        // Key only on effective color/EDR output parameters (never path/epoch), so switching
+        // between same-colorspace videos avoids redundant gpu-next swapchain/shader rebuilds.
+        let edrSyncKey = "\(isHDRSource)|\(isDolbyVision)|\(transfer)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(colorProfile)|\(Int((displayEDRHeadroom * 10).rounded()))"
         if loaded && edrSyncKey != lastEDRConfigKey {
             lastEDRConfigKey = edrSyncKey
             applyColorProfile()
@@ -2540,11 +2558,12 @@ struct MediaTrack: Identifiable, Equatable {
             }
         }
 
-        if lowBitrateDeband && !mpvDebandEnabled {
-            command(["set", "deband", "yes"])
-            summary += " · Deband"
-        } else if !mpvDebandEnabled {
-            command(["set", "deband", "no"])
+        if !mpvDebandEnabled {
+            if lastAutoDebandValue != lowBitrateDeband {
+                lastAutoDebandValue = lowBitrateDeband
+                command(["set", "deband", lowBitrateDeband ? "yes" : "no"])
+            }
+            if lowBitrateDeband { summary += " · Deband" }
         }
 
         if autoProfileSummary != summary { autoProfileSummary = summary }
@@ -2557,7 +2576,16 @@ struct MediaTrack: Identifiable, Equatable {
             if targetFI == "apple" { appleFIFactor = targetFactor }
             if !supportsSRComparison && srCompare { srCompare = false }
             preferencesReady = prevReady
-            configure()
+            // Commit synchronously so the immediately following apply() builds the final filter chain in a single pass.
+            rifePerformance.reset()
+            defaults.set(sr, forKey: "sr")
+            defaults.set(fi, forKey: "fi")
+            defaults.set(appleFIFactor, forKey: "appleFIFactor")
+            srScaleEligible = false
+            shaderFailed = false; unverifiedSamples = 0; badSamples = 0; settledSamples = 0
+            if fallback { fallback = false }
+            configureTask?.cancel(); configureTask = nil
+            broadcastSharedSettings()
         }
     }
     func apply() {
@@ -2580,7 +2608,9 @@ struct MediaTrack: Identifiable, Equatable {
         // have arrived. Removing then re-adding the same chain here causes two
         // exact seeks and needless model warmup. Native filters still validate
         // each input frame (including HDR) while this decision is deferred.
-        if master && !fallback && (fi != "off" || sr != "off") && hasMotionVideo && !EnhancementInputReadiness.ready(
+        let isKnownAudioPath = !path.isEmpty && FolderMedia.audioExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
+        let waitingForInitialParams = !isKnownAudioPath && (telemetry.raw["media-started"] as? Bool != true)
+        if master && !fallback && (fi != "off" || sr != "off") && (hasMotionVideo || waitingForInitialParams) && !EnhancementInputReadiness.ready(
             source: source, fps: number("container-fps"), started: telemetry.raw["media-started"] as? Bool == true) {
             if fi != "off" { fiStatus = "Waiting for video parameters" }
             if sr != "off" { srStatus = "Waiting for video parameters" }
@@ -2894,7 +2924,8 @@ struct MediaTrack: Identifiable, Equatable {
         activeAppliedFilters = filters
         let plan = filters.joined(separator: ",") + "|" + (shader ?? "")
         if plan != lastPlan {
-            session?.applyFilters(filters, shader: shader); lastPlan = plan; settledSamples = 0
+            let currentEpoch = (telemetry.raw["media-epoch"] as? NSNumber)?.uint64Value ?? 0
+            session?.applyFilters(filters, shader: shader, expectedEpoch: currentEpoch); lastPlan = plan; settledSamples = 0
             if srCompare && supportsSRComparison {
                 session?.updateSplit(srSplitRatio, expectedPath: path)
             }
@@ -2945,21 +2976,56 @@ struct MediaTrack: Identifiable, Equatable {
         skipResumeLock.unlock()
         let shouldResume = wantsResume && !skipped
 
-        var options: [String: String] = [:]
+        var options: [String: String] = wantsSelections ? ["speed": "1"] : [:]
         var resolvedStamp: PlaybackFileStamp? = nil
         var resolvedRecord: PlaybackMemoryRecord? = nil
+        var stampTimedOut = false
+
         if wantsResume || wantsSelections {
-            resolvedStamp = PlaybackFileStamp.read(file)
-            options = wantsSelections ? ["speed": "1"] : [:]
-            if let stamp = resolvedStamp, let record = playbackMemory.threadSafeRecord(for: file, stamp: stamp) {
-                resolvedRecord = record
-                options.merge(record.options(resume: shouldResume, selections: wantsSelections)) { _, saved in saved }
-            } else if shouldResume, resolvedStamp != nil,
-                      let old = defaults.dictionary(forKey: "positions")?[file] as? Double, old.isFinite, old > 5 {
-                options["start"] = String(old)
+            let legacyPos: Double? = shouldResume ? (defaults.dictionary(forKey: "positions")?[file] as? Double) : nil
+            let hasCandidate = playbackMemory.hasCandidateRecord(for: file) || (legacyPos.map { $0.isFinite && $0 > 5 } ?? false)
+            if !hasCandidate {
+                // Fast path: brand-new file with no saved memory — release mpv's on_load hook immediately
+                // without waiting for filesystem stat (avoids SMB/NAS latency on first-play).
+                currentSession.finishLocalHook(hook, options: options)
+                resolvedStamp = PlaybackFileStamp.read(file)
+            } else {
+                // Bounded stat budget (120 ms) so local SSDs resume seamlessly while slow/sleeping NAS
+                // mounts never stall playback startup.
+                final class StampBox: @unchecked Sendable {
+                    let lock = NSLock()
+                    var value: PlaybackFileStamp?
+                }
+                let sem = DispatchSemaphore(value: 0)
+                let box = StampBox()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let s = PlaybackFileStamp.read(file)
+                    box.lock.lock()
+                    box.value = s
+                    box.lock.unlock()
+                    sem.signal()
+                }
+                if sem.wait(timeout: .now() + .milliseconds(120)) == .success {
+                    box.lock.lock()
+                    resolvedStamp = box.value
+                    box.lock.unlock()
+                    if let stamp = resolvedStamp, let record = playbackMemory.threadSafeRecord(for: file, stamp: stamp) {
+                        resolvedRecord = record
+                        options.merge(record.options(resume: shouldResume, selections: wantsSelections)) { _, saved in saved }
+                    } else if shouldResume, resolvedStamp != nil, let old = legacyPos, old.isFinite, old > 5 {
+                        options["start"] = String(old)
+                    }
+                } else {
+                    stampTimedOut = true
+                }
+                currentSession.finishLocalHook(hook, options: options)
+                if stampTimedOut {
+                    resolvedStamp = PlaybackFileStamp.read(file)
+                }
             }
+        } else {
+            currentSession.finishLocalHook(hook, options: [:])
         }
-        currentSession.finishLocalHook(hook, options: options)
 
         let stampCopy = resolvedStamp
         let recordCopy = resolvedRecord

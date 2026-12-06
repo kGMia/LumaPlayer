@@ -75,7 +75,8 @@ struct PlaybackMemoryRecord: Codable, Sendable {
     }
 }
 
-private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+nonisolated(unsafe) private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+private struct SendableSQLiteHandle: @unchecked Sendable { let pointer: OpaquePointer }
 
 @MainActor final class PlaybackMemory {
     private static let maxRecords = 5000
@@ -84,6 +85,7 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
     private let legacyKey = "localPlaybackMemory.v1"
     private let dbURL: URL
     nonisolated(unsafe) private var db: OpaquePointer?
+    private let dbQueue = DispatchQueue(label: "com.lumaplayer.playback-memory.db", qos: .utility)
     private let recordsLock = NSLock()
     nonisolated(unsafe) private var records: [String: PlaybackMemoryRecord] = [:]
 
@@ -104,7 +106,10 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
     }
 
     deinit {
-        if let db { sqlite3_close(db) }
+        let handle = db
+        dbQueue.sync {
+            if let handle { sqlite3_close(handle) }
+        }
     }
 
     private func openDatabase() {
@@ -184,45 +189,51 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
     }
 
     private func upsertSQLite(_ record: PlaybackMemoryRecord, for path: String) {
-        guard let db else { return }
-        let sql = """
-        INSERT OR REPLACE INTO playback_memory (
-            path, file_size, file_mtime, updated, position, speed,
-            audio, subtitle, secondary_subtitle, external_subtitle, external_secondary_subtitle
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
-        defer { sqlite3_finalize(stmt) }
-        func bindText(_ col: Int32, _ value: String?) {
-            if let value {
-                sqlite3_bind_text(stmt, col, value, -1, sqliteTransient)
-            } else {
-                sqlite3_bind_null(stmt, col)
+        guard let raw = db else { return }
+        let handle = SendableSQLiteHandle(pointer: raw)
+        dbQueue.async {
+            let sql = """
+            INSERT OR REPLACE INTO playback_memory (
+                path, file_size, file_mtime, updated, position, speed,
+                audio, subtitle, secondary_subtitle, external_subtitle, external_secondary_subtitle
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle.pointer, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+            defer { sqlite3_finalize(stmt) }
+            func bindText(_ col: Int32, _ value: String?) {
+                if let value {
+                    sqlite3_bind_text(stmt, col, value, -1, sqliteTransient)
+                } else {
+                    sqlite3_bind_null(stmt, col)
+                }
             }
+            bindText(1, path)
+            sqlite3_bind_int64(stmt, 2, Int64(record.stamp.size))
+            sqlite3_bind_double(stmt, 3, record.stamp.modified.timeIntervalSinceReferenceDate)
+            sqlite3_bind_double(stmt, 4, record.updated.timeIntervalSinceReferenceDate)
+            sqlite3_bind_double(stmt, 5, record.position)
+            sqlite3_bind_double(stmt, 6, record.speed)
+            bindText(7, record.audio)
+            bindText(8, record.subtitle)
+            bindText(9, record.secondarySubtitle)
+            bindText(10, record.externalSubtitle)
+            bindText(11, record.externalSecondarySubtitle)
+            sqlite3_step(stmt)
         }
-        bindText(1, path)
-        sqlite3_bind_int64(stmt, 2, Int64(record.stamp.size))
-        sqlite3_bind_double(stmt, 3, record.stamp.modified.timeIntervalSinceReferenceDate)
-        sqlite3_bind_double(stmt, 4, record.updated.timeIntervalSinceReferenceDate)
-        sqlite3_bind_double(stmt, 5, record.position)
-        sqlite3_bind_double(stmt, 6, record.speed)
-        bindText(7, record.audio)
-        bindText(8, record.subtitle)
-        bindText(9, record.secondarySubtitle)
-        bindText(10, record.externalSubtitle)
-        bindText(11, record.externalSecondarySubtitle)
-        sqlite3_step(stmt)
     }
 
     private func deleteSQLite(_ path: String) {
-        guard let db else { return }
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "DELETE FROM playback_memory WHERE path = ?;", -1, &stmt, nil) == SQLITE_OK,
-              let stmt else { return }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
-        sqlite3_step(stmt)
+        guard let raw = db else { return }
+        let handle = SendableSQLiteHandle(pointer: raw)
+        dbQueue.async {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(handle.pointer, "DELETE FROM playback_memory WHERE path = ?;", -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, path, -1, sqliteTransient)
+            sqlite3_step(stmt)
+        }
     }
 
     private func pruneIfNeeded() {
@@ -233,14 +244,27 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
             records = Dictionary(uniqueKeysWithValues: retained.map { ($0.key, $0.value) })
         }
         recordsLock.unlock()
-        guard needsPrune, let db else { return }
-        let sql = """
-        DELETE FROM playback_memory
-        WHERE path NOT IN (
-            SELECT path FROM playback_memory ORDER BY updated DESC LIMIT \(Self.maxRecords)
-        );
-        """
-        sqlite3_exec(db, sql, nil, nil, nil)
+        guard needsPrune, let raw = db else { return }
+        let handle = SendableSQLiteHandle(pointer: raw)
+        let limit = Self.maxRecords
+        dbQueue.async {
+            let sql = """
+            DELETE FROM playback_memory
+            WHERE path NOT IN (
+                SELECT path FROM playback_memory ORDER BY updated DESC LIMIT \(limit)
+            );
+            """
+            sqlite3_exec(handle.pointer, sql, nil, nil, nil)
+        }
+    }
+
+    /// O(1) in-memory check so `on_load` skips blocking filesystem `stat` for brand-new files.
+    nonisolated func hasCandidateRecord(for path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        recordsLock.lock()
+        let exists = records[path] != nil
+        recordsLock.unlock()
+        return exists
     }
 
     /// Thread-safe read-only lookup for mpv's background `on_load` hook without hopping to MainActor.
@@ -325,8 +349,11 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
         records.removeAll()
         recordsLock.unlock()
         defaults.removeObject(forKey: legacyKey)
-        if let db {
-            sqlite3_exec(db, "DELETE FROM playback_memory;", nil, nil, nil)
+        if let raw = db {
+            let handle = SendableSQLiteHandle(pointer: raw)
+            dbQueue.async {
+                sqlite3_exec(handle.pointer, "DELETE FROM playback_memory;", nil, nil, nil)
+            }
         }
     }
 }

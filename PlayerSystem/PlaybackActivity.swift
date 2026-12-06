@@ -8,6 +8,13 @@ enum EnhancementInputReadiness {
         guard let w = (source["w"] as? NSNumber)?.doubleValue,
               let h = (source["h"] as? NSNumber)?.doubleValue,
               w.isFinite, h.isFinite, w > 0, h > 0 else { return false }
+        // Wait for decoder pixelformat (and color primaries/gamma before playback starts) so we never
+        // emit a premature empty vf=[] bypass between FILE_LOADED/PLAYBACK_RESTART and full video-params.
+        let hasPixelFormat = !((source["pixelformat"] as? String ?? "").isEmpty)
+        let hasColor = !((source["primaries"] as? String ?? "").isEmpty) &&
+                       !((source["gamma"] as? String ?? "").isEmpty)
+        if !hasPixelFormat { return false }
+        if !hasColor && !started { return false }
         // Unknown-rate video remains supported once playback has started.
         return started || (fps.map { $0.isFinite && $0 > 0 } ?? false)
     }

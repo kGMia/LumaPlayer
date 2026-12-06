@@ -109,3 +109,33 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
     gpuSpan.pointee=timing.gpuSpanMS;cpuWait.pointee=timing.cpuWaitMS
     return 1
 }
+
+private let rifePrewarmQueue = DispatchQueue(label: "com.lumaplayer.rife.prewarm", qos: .background)
+private let rifePrewarmLock = NSLock()
+nonisolated(unsafe) private var rifePrewarmInFlight = Set<String>()
+
+/// Background MPSGraph prewarm for cross-resolution playlist transitions.
+/// Populates IdleCompilationCache + IFNetDiskCache (.mpsgraphpackage) without blocking playback.
+@c(iive_rife_prewarm) public func iive_rife_prewarm(_ width: Int32, _ height: Int32, _ tier: Int32) {
+    guard width >= 64, height >= 64, width <= 3840, height <= 2160,
+          (width & 1) == 0, (height & 1) == 0, (0...2).contains(tier) else { return }
+    let key = "\(width)x\(height)|\(tier)"
+    rifePrewarmLock.lock()
+    let inserted = rifePrewarmInFlight.insert(key).inserted
+    rifePrewarmLock.unlock()
+    guard inserted else { return }
+    let qualityTier: RifeQualityTier = [.fast, .balanced, .hq][Int(tier)]
+    let w = Int(width), h = Int(height)
+    rifePrewarmQueue.async {
+        defer {
+            rifePrewarmLock.lock()
+            rifePrewarmInFlight.remove(key)
+            rifePrewarmLock.unlock()
+        }
+        autoreleasepool {
+            if let interpolator = try? RifeInterpolator(configuration: .bundled(qualityTier: qualityTier)) {
+                _ = try? interpolator.makeStream(width: w, height: h)
+            }
+        }
+    }
+}

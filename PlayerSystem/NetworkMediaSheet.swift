@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
+import Network
 
 extension View {
     @ViewBuilder
@@ -410,6 +411,51 @@ struct MountedNetworkVolume: Identifiable, Equatable, Sendable {
               ["smb", "cifs", "afp", "nfs"].contains(scheme),
               !(url.host ?? "").isEmpty else { return false }
         return NSWorkspace.shared.open(url)
+    }
+}
+
+struct DiscoveredSMBServer: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let domain: String
+    var smbAddress: String {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = cleanName.replacingOccurrences(of: " ", with: "-")
+        let encoded = host.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed) ?? host
+        return "smb://\(encoded).local"
+    }
+}
+
+/// Zero-dependency Bonjour `_smb._tcp` browser powered by Apple's Network.framework.
+@MainActor @Observable final class LocalSMBDiscovery {
+    private(set) var servers: [DiscoveredSMBServer] = []
+    @ObservationIgnored private var browser: NWBrowser?
+    @ObservationIgnored private let queue = DispatchQueue(label: "org.iive.player.smb-discovery", qos: .utility)
+
+    func start() {
+        guard browser == nil else { return }
+        let params = NWParameters()
+        params.includePeerToPeer = true
+        let nwBrowser = NWBrowser(for: .bonjour(type: "_smb._tcp", domain: nil), using: params)
+        nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+            let discovered: [DiscoveredSMBServer] = results.compactMap { result in
+                guard case .service(let name, let type, let domain, _) = result.endpoint else { return nil }
+                let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty else { return nil }
+                return DiscoveredSMBServer(id: "\(clean)|\(type)|\(domain)", name: clean, domain: domain)
+            }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            Task { @MainActor [weak self] in
+                guard let self, self.servers != discovered else { return }
+                self.servers = discovered
+            }
+        }
+        nwBrowser.start(queue: queue)
+        browser = nwBrowser
+    }
+
+    func stop() {
+        browser?.cancel()
+        browser = nil
     }
 }
 

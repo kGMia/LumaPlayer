@@ -264,6 +264,16 @@
         }
       }
     },
+    "%@ · %lld GB Unified Memory" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "%1$@ · %2$lld GB Unified Memory"
+          }
+        }
+      }
+    },
     "%@ · %lld videos" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -372,6 +382,9 @@
           }
         }
       }
+    },
+    "%@ (LAN)" : {
+
     },
     "%@ / %@ · Click or drag to seek" : {
       "localizations" : {
@@ -4223,6 +4236,9 @@
         }
       }
     },
+    "Auto-Profile AI Enhancement" : {
+
+    },
     "Automatic · Source Metadata" : {
       "localizations" : {
         "zh-Hans" : {
@@ -6214,6 +6230,9 @@
         }
       }
     },
+    "Choose a local or mounted NAS folder to browse posters, NFO metadata, and play queues immediately." : {
+
+    },
     "Choose custom subtitle color" : {
       "localizations" : {
         "zh-Hans" : {
@@ -6297,6 +6316,9 @@
           }
         }
       }
+    },
+    "Choose Default Media Folder" : {
+
     },
     "Choose Destination & Export…" : {
       "localizations" : {
@@ -8587,6 +8609,9 @@
           }
         }
       }
+    },
+    "Default Media Library Folder" : {
+
     },
     "Default Shortcuts Restored" : {
       "localizations" : {
@@ -12927,6 +12952,9 @@
         }
       }
     },
+    "Get Started" : {
+
+    },
     "GPU-normalized SR inputs" : {
       "localizations" : {
         "zh-Hans" : {
@@ -15912,6 +15940,9 @@
         }
       }
     },
+    "Metal / Vulkan gpu-next HDR · VideoToolbox HWDec · Apple Optical Flow · On-Device Speech & Translation" : {
+
+    },
     "Metal / Vulkan gpu-next maps per-frame Dolby Vision RPU natively via libplacebo (with Metal HDR output when EDR is active). Full dual-layer enhancement reconstruction and SDR-only neural effects are bypassed." : {
 
     },
@@ -16735,6 +16766,9 @@
           }
         }
       }
+    },
+    "Native Apple Silicon Pipeline" : {
+
     },
     "Native EDR output is temporarily unavailable while presentation stalls are resolved. HDR files continue to use tone mapping." : {
       "extractionState" : "stale",
@@ -27852,6 +27886,9 @@
         }
       }
     },
+    "Skip" : {
+
+    },
     "Skip already analyzed videos" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -34550,6 +34587,12 @@
           }
         }
       }
+    },
+    "Welcome Guide…" : {
+
+    },
+    "Welcome to Luma Player" : {
+
     },
     "White" : {
       "localizations" : {
