@@ -57,7 +57,7 @@ final class BufferPool {
         }
         let count = timestepByteCount / MemoryLayout<UInt16>.stride
         buffer.contents().bindMemory(to: UInt16.self, capacity: count).initialize(repeating: bits, count: count)
-        if cachedTimesteps.count == 8 { cachedTimesteps.removeFirst() }
+        if cachedTimesteps.count == 24 { cachedTimesteps.removeFirst() }
         cachedTimesteps.append((bits, buffer))
         return buffer
     }

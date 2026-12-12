@@ -153,7 +153,8 @@ public final class RifeStream: @unchecked Sendable {
                 // 失败时不能假定所有已提交的 GPU 工作都已结束。
                 lastTiming = nil
                 paddedInputBuffer = nil
-                throw error
+                if error is RifeError || error is CancellationError { throw error }
+                throw RifeError.inferenceFailed(String(describing: error))
             }
         }
     }
@@ -236,7 +237,8 @@ public final class RifeStream: @unchecked Sendable {
             } catch {
                 lastTiming = nil
                 paddedInputBuffer = nil
-                throw error
+                if error is RifeError || error is CancellationError { throw error }
+                throw RifeError.inferenceFailed(String(describing: error))
             }
         }
     }

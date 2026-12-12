@@ -644,7 +644,8 @@ struct MediaTrack: Identifiable, Equatable {
     }
     @Published private(set) var autoProfileSummary = ""
     private var lastAutoProfileKey = ""
-    private var lastAutoDebandValue: Bool? = nil
+    var lastAutoDebandValue: Bool? = nil
+    private var lastAppliedDebandAnimeState: Bool? = nil
     @Published var srCompare = false {
         didSet {
             guard oldValue != srCompare else { return }
@@ -734,6 +735,7 @@ struct MediaTrack: Identifiable, Equatable {
     }
     @Published var nativeSpatialAudioMode = UserDefaults.standard.string(forKey: "nativeSpatialAudioMode") ?? "multichannel" {
         didSet {
+            guard oldValue != nativeSpatialAudioMode else { return }
             defaults.set(nativeSpatialAudioMode, forKey: "nativeSpatialAudioMode")
             if preferencesReady {
                 session?.setNativeSpatialAudioMode(nativeSpatialAudioMode)
@@ -2520,6 +2522,7 @@ struct MediaTrack: Identifiable, Equatable {
             if effectiveSourceAnalyzing { effectiveSourceAnalyzing = false }
             lastAutoProfileKey = ""
             lastAutoDebandValue = nil
+            lastAppliedDebandAnimeState = nil
             contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil
             contentTypeAnalysisPath = ""
             contentTypeNFO = Self.makeNFOSignals(from: MediaNFOCache.shared.lookup(path).value)
@@ -2773,7 +2776,7 @@ struct MediaTrack: Identifiable, Equatable {
     }
 
     private func scheduleContentTypeAnalysisIfNeeded(for targetPath: String, duration targetDuration: Double) {
-        guard !targetPath.isEmpty, targetPath.hasPrefix("/") else { return }
+        guard !targetPath.isEmpty else { return }
         guard contentTypeAnalysisPath != targetPath else { return }
         contentTypeAnalysisTask?.cancel()
         contentTypeAnalysisPath = targetPath
@@ -2781,6 +2784,47 @@ struct MediaTrack: Identifiable, Equatable {
         if let cachedVisual = visualScoreCache[targetPath] {
             contentTypeVisualScore = cachedVisual
         }
+
+        let isLocal = targetPath.hasPrefix("/")
+        if !isLocal {
+            // Remote streams (WebDAV / Jellyfin / Emby / Plex / HTTP):
+            // perform lightweight one-shot visual scoring from the live mpv framebuffer
+            // ~2.2s after playback starts, with one fallback retry if the first frame is solid/fade.
+            guard visualScoreCache[targetPath] == nil else { return }
+            contentTypeAnalysisTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .milliseconds(2200)) } catch { return }
+                var visualScore: Double? = nil
+                for attempt in 0..<2 {
+                    guard !Task.isCancelled, let self,
+                          self.path == targetPath, self.loaded, self.hasMotionVideo, !self.systemHDRActive,
+                          let activeSession = self.session else {
+                        return
+                    }
+                    visualScore = await withCheckedContinuation { continuation in
+                        activeSession.captureAnalysisFrame { image in
+                            let score = image.flatMap { AnimeVisualClassifier.score(image: $0) }
+                            continuation.resume(returning: score)
+                        }
+                    }
+                    if visualScore != nil || attempt == 1 { break }
+                    do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+                }
+                guard !Task.isCancelled, let self, self.path == targetPath, let visualScore else { return }
+                if self.visualScoreCache.count >= 128 { self.visualScoreCache.removeAll() }
+                self.visualScoreCache[targetPath] = visualScore
+                if self.contentTypeVisualScore != visualScore {
+                    self.contentTypeVisualScore = visualScore
+                    let prevSR = self.sr, prevFI = self.fi, prevFactor = self.appleFIFactor
+                    let prevAnime = self.detectedAnimeResult.isAnime
+                    self.applyAutoEnhancementProfileIfNeeded()
+                    if self.sr != prevSR || self.fi != prevFI || self.appleFIFactor != prevFactor || self.detectedAnimeResult.isAnime != prevAnime {
+                        self.scheduleApply()
+                    }
+                }
+            }
+            return
+        }
+
         let nfoCached = MediaNFOCache.shared.lookup(targetPath)
         if nfoCached.found {
             contentTypeNFO = Self.makeNFOSignals(from: nfoCached.value)
@@ -2806,7 +2850,7 @@ struct MediaTrack: Identifiable, Equatable {
                 visualScore = await Task.detached(priority: .utility) { () -> Double? in
                     let reader = IIVELocalVideoPreview()
                     defer { reader.close() }
-                    let fractions: [Double] = [0.20, 0.48, 0.72]
+                    let fractions: [Double] = [0.16, 0.32, 0.48, 0.64, 0.80]
                     var frameScores: [Double] = []
                     frameScores.reserveCapacity(fractions.count)
                     for frac in fractions {
@@ -2842,8 +2886,9 @@ struct MediaTrack: Identifiable, Equatable {
                 }
                 if updated {
                     let prevSR = self.sr, prevFI = self.fi, prevFactor = self.appleFIFactor
+                    let prevAnime = self.detectedAnimeResult.isAnime
                     self.applyAutoEnhancementProfileIfNeeded()
-                    if self.sr != prevSR || self.fi != prevFI || self.appleFIFactor != prevFactor {
+                    if self.sr != prevSR || self.fi != prevFI || self.appleFIFactor != prevFactor || self.detectedAnimeResult.isAnime != prevAnime {
                         self.scheduleApply()
                     }
                 }
@@ -2906,12 +2951,15 @@ struct MediaTrack: Identifiable, Equatable {
         lastAutoProfileKey = rec.key
 
         var summary = rec.summary
-        if !mpvDebandEnabled {
-            if lastAutoDebandValue != rec.lowBitrateDeband {
-                lastAutoDebandValue = rec.lowBitrateDeband
-                command(["set", "deband", rec.lowBitrateDeband ? "yes" : "no"])
-            }
-            if rec.lowBitrateDeband { summary += " · Deband" }
+        let animeDebandMode = rec.animeDetection.isAnime
+        let needDebandSync = (lastAutoDebandValue != rec.lowBitrateDeband) || (lastAppliedDebandAnimeState != animeDebandMode)
+        if needDebandSync {
+            lastAutoDebandValue = rec.lowBitrateDeband
+            lastAppliedDebandAnimeState = animeDebandMode
+            applyDeband()
+        }
+        if !mpvDebandEnabled && rec.lowBitrateDeband {
+            summary += " · Deband"
         }
 
         if autoProfileSummary != summary { autoProfileSummary = summary }

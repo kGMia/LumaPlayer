@@ -109,7 +109,7 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     uint64_t _splitRefreshSeeks;
     _Atomic(uint64_t) _splitGeneration;
     uint64_t _interactiveSeeks;
-    NSString *_preferredAudioDevice, *_audioOutputStatus;
+    NSString *_preferredAudioDevice, *_audioOutputStatus, *_nativeSpatialAudioMode;
     NSDictionary<NSString *, NSString *> *_trackPreferences;
     BOOL _audioDeviceFailed;
     NSString *_cropRatio;
@@ -198,6 +198,7 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     _view=view;_queue=dispatch_queue_create("org.iive.player.client",DISPATCH_QUEUE_SERIAL);
     _observed=[NSMutableDictionary dictionary];
     _preferredAudioDevice=@"auto";
+    _nativeSpatialAudioMode=@"multichannel";
     _activeRendererBackend=@"opengl";
     _gpuNextLuminance=NAN;
     _lastLuminanceSampleTime=0;
@@ -323,6 +324,8 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     NSString *clean=([mode isEqualToString:@"off"] || [mode isEqualToString:@"all"])?mode:@"multichannel";
     dispatch_async(_queue,^{
         if(!self->_mpv)return;
+        if([self->_nativeSpatialAudioMode isEqualToString:clean])return;
+        self->_nativeSpatialAudioMode=clean;
         BOOL useAVF=![clean isEqualToString:@"off"];
         if(useAVF) {
             mpv_set_property_string(self->_mpv,"avfoundation-spatial-audio",clean.UTF8String);
@@ -1335,6 +1338,96 @@ static NSArray *sanitizedFilterList(id rawVF) {
     }
     mpv_free_node_contents(&res);
     return luma;
+}
+- (void)captureAnalysisFrame:(void (^)(CGImageRef _Nullable))completion {
+    if (!completion) return;
+    if (_closed) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ completion(NULL); });
+        return;
+    }
+    dispatch_async(_queue, ^{
+        CGImageRef cgImage = NULL;
+        if (!self->_closed && self->_mpv && self->_fileLoaded && self->_mediaStarted) {
+            mpv_node args[3];
+            args[0].format = MPV_FORMAT_STRING; args[0].u.string = "screenshot-raw";
+            args[1].format = MPV_FORMAT_STRING; args[1].u.string = "scaled";
+            args[2].format = MPV_FORMAT_STRING; args[2].u.string = "bgr0";
+            mpv_node_list list = { .num = 3, .values = args, .keys = NULL };
+            mpv_node cmd = { .format = MPV_FORMAT_NODE_ARRAY, .u.list = &list };
+            mpv_node res = {0};
+            if (mpv_command_node(self->_mpv, &cmd, &res) >= 0) {
+                if (res.format == MPV_FORMAT_NODE_MAP && res.u.list) {
+                    int64_t w = 0, h = 0, stride = 0;
+                    const uint8_t *bytes = NULL;
+                    size_t size = 0;
+                    for (int i = 0; i < res.u.list->num; i++) {
+                        const char *k = res.u.list->keys[i];
+                        mpv_node *v = &res.u.list->values[i];
+                        if (!k) continue;
+                        if (!strcmp(k, "w") && v->format == MPV_FORMAT_INT64) w = v->u.int64;
+                        else if (!strcmp(k, "h") && v->format == MPV_FORMAT_INT64) h = v->u.int64;
+                        else if (!strcmp(k, "stride") && v->format == MPV_FORMAT_INT64) stride = v->u.int64;
+                        else if (!strcmp(k, "data") && v->format == MPV_FORMAT_BYTE_ARRAY && v->u.ba) {
+                            bytes = v->u.ba->data;
+                            size = v->u.ba->size;
+                        }
+                    }
+                    if (bytes && w > 0 && h > 0 && stride >= w * 4 && (size_t)stride * (size_t)h <= size) {
+                        const size_t dstW = 320;
+                        const size_t dstH = 180;
+                        const size_t dstBytesPerRow = dstW * 4;
+                        NSMutableData *rgba = [NSMutableData dataWithLength:dstBytesPerRow * dstH];
+                        uint8_t *dst = (uint8_t *)rgba.mutableBytes;
+                        if (dst) {
+                            BOOL box2x2 = (w >= (int64_t)(dstW * 2) && h >= (int64_t)(dstH * 2));
+                            for (size_t dy = 0; dy < dstH; dy++) {
+                                int64_t sy0 = (int64_t)((dy * (size_t)h) / dstH);
+                                if (sy0 >= h) sy0 = h - 1;
+                                const uint8_t *srcRow0 = bytes + (size_t)sy0 * (size_t)stride;
+                                const uint8_t *srcRow1 = box2x2 && (sy0 + 1 < h) ? (bytes + (size_t)(sy0 + 1) * (size_t)stride) : srcRow0;
+                                uint8_t *dstRow = dst + dy * dstBytesPerRow;
+                                for (size_t dx = 0; dx < dstW; dx++) {
+                                    int64_t sx0 = (int64_t)((dx * (size_t)w) / dstW);
+                                    if (sx0 >= w) sx0 = w - 1;
+                                    const uint8_t *p00 = srcRow0 + (size_t)sx0 * 4;
+                                    if (box2x2) {
+                                        int64_t sx1 = (sx0 + 1 < w) ? (sx0 + 1) : sx0;
+                                        const uint8_t *p10 = srcRow0 + (size_t)sx1 * 4;
+                                        const uint8_t *p01 = srcRow1 + (size_t)sx0 * 4;
+                                        const uint8_t *p11 = srcRow1 + (size_t)sx1 * 4;
+                                        dstRow[dx * 4 + 0] = (uint8_t)(((unsigned)p00[2] + p10[2] + p01[2] + p11[2] + 2u) >> 2);
+                                        dstRow[dx * 4 + 1] = (uint8_t)(((unsigned)p00[1] + p10[1] + p01[1] + p11[1] + 2u) >> 2);
+                                        dstRow[dx * 4 + 2] = (uint8_t)(((unsigned)p00[0] + p10[0] + p01[0] + p11[0] + 2u) >> 2);
+                                    } else {
+                                        dstRow[dx * 4 + 0] = p00[2];
+                                        dstRow[dx * 4 + 1] = p00[1];
+                                        dstRow[dx * 4 + 2] = p00[0];
+                                    }
+                                    dstRow[dx * 4 + 3] = 255;
+                                }
+                            }
+                            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                            CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)rgba);
+                            if (cs && provider) {
+                                cgImage = CGImageCreate(
+                                    dstW, dstH, 8, 32, dstBytesPerRow, cs,
+                                    ((CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big),
+                                    provider, NULL, false, kCGRenderingIntentDefault
+                                );
+                            }
+                            if (provider) CGDataProviderRelease(provider);
+                            if (cs) CGColorSpaceRelease(cs);
+                        }
+                    }
+                }
+                mpv_free_node_contents(&res);
+            }
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            completion(cgImage);
+            if (cgImage) CGImageRelease(cgImage);
+        });
+    });
 }
 - (NSDictionary *)resourceSnapshot {
     if(!_detailedTelemetry && !_metrics)return @{};

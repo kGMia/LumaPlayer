@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import "VideoView.h"
 NS_ASSUME_NONNULL_BEGIN
 @interface MPVSession : NSObject
@@ -43,6 +44,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Display-only sampling. Playback safety and diagnostic recording stay at 4 Hz.
 - (void)setDetailedTelemetryEnabled:(BOOL)enabled;
 - (void)setLuminanceSamplingEnabled:(BOOL)enabled;
+- (void)captureAnalysisFrame:(void (^)(CGImageRef _Nullable image))completion NS_SWIFT_NAME(captureAnalysisFrame(_:));
 // Queue mutations resolve IDs against the live playlist on the client queue.
 - (void)playPlaylistID:(int64_t)entryID;
 - (void)removePlaylistID:(int64_t)entryID;

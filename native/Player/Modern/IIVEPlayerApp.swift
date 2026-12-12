@@ -252,12 +252,28 @@ private struct PlayerWindowSceneHost: View {
     }
 }
 
+@MainActor private final class LazyFallbackPlayerModel: ObservableObject {
+    private var cached: PlayerModel?
+
+    func resolve(active: PlayerModel?, first: PlayerModel?) -> PlayerModel {
+        if let existing = active ?? first {
+            return existing
+        }
+        if let cached {
+            return cached
+        }
+        let created = PlayerModel()
+        cached = created
+        return created
+    }
+}
+
 private struct PlayerSettingsSceneHost: View {
     @ObservedObject private var registry = PlayerWindowRegistry.shared
-    @StateObject private var fallbackModel = PlayerModel()
+    @StateObject private var fallbackHolder = LazyFallbackPlayerModel()
 
     var body: some View {
-        let target = registry.activeModel ?? registry.models.first ?? fallbackModel
+        let target = fallbackHolder.resolve(active: registry.activeModel, first: registry.models.first)
         PlayerSettings(model: target)
             .playerFileDialogs(target.fileDialogs, host: .settings)
     }
@@ -265,10 +281,10 @@ private struct PlayerSettingsSceneHost: View {
 
 private struct LiveTextWindowSceneHost: View {
     @ObservedObject private var registry = PlayerWindowRegistry.shared
-    @StateObject private var fallbackModel = PlayerModel()
+    @StateObject private var fallbackHolder = LazyFallbackPlayerModel()
 
     var body: some View {
-        let target = registry.activeModel ?? registry.models.first ?? fallbackModel
+        let target = fallbackHolder.resolve(active: registry.activeModel, first: registry.models.first)
         LiveTextWindow(session: target.frameActions.textSession)
     }
 }

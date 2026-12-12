@@ -23,6 +23,7 @@
 #include "IIVEApple.h"
 #include "IIVEFSR.h"
 #include "iive_surface.h"
+#include "iive_temporal.h"
 #include "iive_latency.h"
 #include "iive_profile.h"
 #include "iive_queue_budget.h"
@@ -44,9 +45,10 @@ struct engine {
     CVPixelBufferRef cached_pre_sr;
     bool cached_left;
     float cached_split;
-    uint8_t prev_sig[384];
-    bool has_prev_sig;
-    int dropped_streak;
+    struct iive_temporal_state temporal;
+    enum iive_cadence_state last_cadence;
+    enum iive_scene_event last_scene_event;
+    float last_noise_floor;
     uint64_t reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
     int width, height, sr_w, sr_h, bad, pairs, mode, sr_mode;
     bool fallback, input_left, frc_random, is_10bit, prev_emitted, allow_dv8;
@@ -75,6 +77,10 @@ struct priv {
     uint64_t time_prefetch_deferrals;
     float split, job_split;
     uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
+    uint64_t scene_cuts, flash_events, fade_frames, mixed_frames;
+    enum iive_cadence_state cadence;
+    enum iive_scene_event scene_event;
+    float noise_floor;
     double input_ms, model_ms, output_ms;
     bool timing_valid, is_10bit;
     double gpu_span_ms, cpu_wait_ms;
@@ -112,7 +118,9 @@ static void clear_engine(struct engine *e, bool destroy) {
             if(e->mode==2||e->mode==3)iive_fsr_trim(e->stream);else iive_apple_trim(e->stream);
         }
     }
-    e->has_prev_sig=false;e->prev_emitted=false;e->dropped_streak=0;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
+    iive_temporal_reset(&e->temporal);
+    e->last_cadence=IIVE_CADENCE_UNKNOWN;e->last_scene_event=IIVE_SCENE_NORMAL;e->last_noise_floor=0.0f;
+    e->prev_emitted=false;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
 }
 static bool supported(struct mp_image *img, bool fi, int mode, bool allow_dv8) {
     // Allow up to 60fps nominal_fps even in 4x mode because upstream pre-decimation
@@ -262,84 +270,7 @@ static CVPixelBufferRef convert_input_scaled(struct engine *e, struct mp_image *
     return pixels;
 }
 
-static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cut, bool *is_dup, bool *is_relaxed_dup, bool *is_anime_dup, bool *is_large_motion) {
-    int sum_diff = 0, sum_luma = 0;
-    for (int i = 0; i < 384; i++) { int av = (int)a[i], bv = (int)b[i]; sum_diff += av - bv; sum_luma += av + bv; }
-    double delta = (double)sum_diff / 384.0;
-    double avg_luma = (double)sum_luma / 768.0;
-    // Adaptive dark-scene scaling (avgLuma < 55) prevents missed night-scene cuts.
-    double luma_scale = fmin(1.0, fmax(0.38, avg_luma / 55.0));
-    double total_mad = 0, total_norm = 0, max1 = 0, max2 = 0, max_bshift = 0;
-    int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0, cut_changed_blocks = 0;
-    double core_mad = 0, core_max1 = 0, core_max_bshift = 0;
-    int core_max_px = 0, core_mouth_blocks = 0, core_pan_blocks = 0, core_strong_blocks = 0;
-    int core_pos_shift_blocks = 0, core_neg_shift_blocks = 0;
-    for (int blk = 0; blk < 24; blk++) {
-        int base = blk * 16;
-        int sum_abs = 0, sum_signed = 0, sig_px = 0, mouth_px = 0, bmax_px = 0;
-        double nsum = 0;
-        for (int i = 0; i < 16; i++) {
-            int d = (int)a[base + i] - (int)b[base + i];
-            int ad = abs(d);
-            sum_abs += ad;
-            sum_signed += d;
-            if (ad >= 4) sig_px++;
-            if (ad >= 7) mouth_px++;
-            if (ad > bmax_px) bmax_px = ad;
-            nsum += fabs((double)d - delta);
-        }
-        double signed_mean = (double)sum_signed / 16.0;
-        double bmad = (double)sum_abs / 16.0;
-        double bshift = fabs(signed_mean);
-        total_mad += bmad;
-        total_norm += nsum / 16.0;
-        if (bmad >= max1) { max2 = max1; max1 = bmad; }
-        else if (bmad > max2) { max2 = bmad; }
-        if (bshift > max_bshift) max_bshift = bshift;
-        if (bmad >= 1.5 || bshift >= 0.85 || sig_px >= 3) moving_blocks++;
-        if (bmad >= 3.2 || sig_px >= 5) strong_blocks++;
-        if (bmad >= 18.0 * luma_scale) cut_changed_blocks++;
-        if (bshift >= 0.45) subtle_pan_blocks++;
-        if (bmad < 1.2) quiet_blocks++;
-        if (blk < 18) {
-            core_mad += bmad;
-            if (bmad > core_max1) core_max1 = bmad;
-            if (bshift > core_max_bshift) core_max_bshift = bshift;
-            if (bmax_px > core_max_px) core_max_px = bmax_px;
-            if (mouth_px >= 2) core_mouth_blocks++;
-            if (bshift >= 0.40) core_pan_blocks++;
-            if (signed_mean >= 0.25) core_pos_shift_blocks++;
-            else if (signed_mean <= -0.25) core_neg_shift_blocks++;
-            if (bmad >= 2.2 || sig_px >= 4) core_strong_blocks++;
-        }
-    }
-    double mean = total_mad / 24.0;
-    double norm_mean = total_norm / 24.0;
-    double trimmed_mean = (total_mad - max1 - max2) / 22.0;
-    // Dual-threshold hard scene-cut guard: catches flat-palette anime cuts (wide block coverage)
-    // while norm_mean prevents pure luminance flashes from false-triggering cuts.
-    *is_cut = ((mean > 42.0 * luma_scale) && (norm_mean > 28.0 * luma_scale)) ||
-              ((cut_changed_blocks >= 16) && (mean > 30.0 * luma_scale) && (norm_mean > 20.0 * luma_scale));
-    // Fine-grained static detection: distinguish true duplicates and zero-mean codec grain
-    // from localized small-subject motion (strong_blocks) and ultra-slow camera pans (subtle_pan_blocks).
-    bool strict_dup = (trimmed_mean < 0.45) && (max1 < 2.2) && (strong_blocks == 0) && (subtle_pan_blocks < 5);
-    bool grainy_static = (trimmed_mean < 0.95) && (max_bshift < 0.75) && (moving_blocks <= 1) && (strong_blocks == 0) && (subtle_pan_blocks < 4);
-    *is_dup = strict_dup || grainy_static;
-    // Relaxed duplicate check for pre_decimate=2 (large horizontal scrolling text/overlay covering up to ~30% blocks).
-    if (is_relaxed_dup) {
-        *is_relaxed_dup = (*is_dup) || (quiet_blocks >= 16 && subtle_pan_blocks < 7);
-    }
-    // L2 anime adaptive variable-cadence duplicate check (pre_decimate=3): excludes bottom subtitle row (blk >= 18),
-    // protects subtle mouth/eye animation and coherent 24fps camera pans while dropping 1s/2s/3s hold frames.
-    if (is_anime_dup) {
-        double core_trimmed = (core_mad - core_max1) / 17.0;
-        bool coherent_pan = (core_pos_shift_blocks >= 6) || (core_neg_shift_blocks >= 6);
-        *is_anime_dup = !coherent_pan && (core_trimmed < 0.85) && (core_max1 < 1.8) && (core_max_px < 10) && (core_mouth_blocks == 0) && (core_strong_blocks == 0) && (core_pan_blocks <= 2) && (core_max_bshift < 0.70);
-    }
-    if (is_large_motion) {
-        *is_large_motion = !(*is_cut) && (mean > 26.0 * luma_scale) && (strong_blocks >= 14);
-    }
-}
+
 static CVPixelBufferRef fused_sr_single(struct engine *e, CVPixelBufferRef src, float split) {
     if (!e->sr_stream || !src) return NULL;
     return (e->sr_mode == 1)
@@ -466,32 +397,45 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     if(job_canceled(p,generation)){if(input)CVPixelBufferRelease(input);mp_frame_unref(&frame);return;}
     if(backstep_preroll) e->preroll_bypassed++;
     bool cut=false, dup=false, large_motion=false;
-    int prev_dropped_streak = e->dropped_streak;
+    int prev_dropped_streak = e->temporal.dropped_streak;
     double pair_dt = (fi && e->previous) ? (img->pts - e->previous->pts) : 0;
     if(fi && !backstep_preroll) {
-        bool relaxed_dup = false, anime_dup = false;
         if (!has_curr_sig) has_curr_sig = iive_surface_luma_sig(&e->normalizer, input, curr_sig);
-        if(e->previous) {
-            if (pair_dt > 0.35) {
-                dup = true;
-            } else {
-                if (!e->has_prev_sig) e->has_prev_sig = iive_surface_luma_sig(&e->normalizer, e->previous_pixels, e->prev_sig);
-                if (has_curr_sig && e->has_prev_sig) analyze_sigs(curr_sig, e->prev_sig, &cut, &dup, &relaxed_dup, &anime_dup, &large_motion);
-                else cut = true;
+        int max_drop = o->max_drop > 0 ? o->max_drop : (o->pre_decimate == 3 ? 3 : 4);
+        if (e->previous && pair_dt > 0.35) {
+            dup = true;
+            if (has_curr_sig) {
+                memcpy(e->temporal.prev_sig, curr_sig, 384);
+                e->temporal.has_prev = true;
+                e->temporal.dropped_streak = 0;
+            }
+        } else {
+            if (e->previous && !e->temporal.has_prev && e->previous_pixels) {
+                if (iive_surface_luma_sig(&e->normalizer, e->previous_pixels, e->temporal.prev_sig))
+                    e->temporal.has_prev = true;
+            }
+            if (has_curr_sig) {
+                int eff_dec = o->pre_decimate > 0 ? o->pre_decimate : 1;
+                struct iive_temporal_result tr = iive_temporal_analyze(
+                    &e->temporal, curr_sig, eff_dec, pair_dt, max_drop);
+                e->last_cadence = tr.cadence;
+                e->last_scene_event = tr.scene_event;
+                e->last_noise_floor = (float)tr.noise_floor;
+                if (e->previous) {
+                    if (o->pre_decimate > 0 && tr.is_duplicate) {
+                        e->decimated_frames++;
+                        if (input) CVPixelBufferRelease(input);
+                        mp_frame_unref(&frame);
+                        return;
+                    }
+                    if (tr.is_duplicate) dup = true;
+                    if (tr.skip_interpolation) cut = true;
+                    large_motion = !cut && tr.core_trimmed_mad > 26.0 && tr.zncc < 0.65;
+                }
+            } else if (e->previous) {
+                cut = true;
             }
         }
-        // Zero-copy native pre-decimation (works on both 8-bit NV12 and 10-bit HDR10 P010 VideoToolbox surfaces):
-        // drops duplicate frames before updating e->previous so true motion spans expand cleanly without CPU downloads.
-        bool want_drop = (o->pre_decimate == 3) ? anime_dup : ((o->pre_decimate == 2) ? relaxed_dup : dup);
-        int max_drop = o->max_drop > 0 ? o->max_drop : (o->pre_decimate == 3 ? 3 : 4);
-        if (o->pre_decimate > 0 && e->previous && !backstep_preroll && want_drop && e->dropped_streak < max_drop && pair_dt < 0.25) {
-            e->dropped_streak++;
-            e->decimated_frames++;
-            if (input) CVPixelBufferRelease(input);
-            mp_frame_unref(&frame);
-            return;
-        }
-        e->dropped_streak = 0;
     }
     if(dup) e->duplicate_holds++;
     int local_mult = mult;
@@ -665,8 +609,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             e->previous_pixels = input;
             e->previous = img;
             e->prev_emitted = true;
-            if(has_curr_sig){memcpy(e->prev_sig,curr_sig,384);e->has_prev_sig=true;}
-            else{e->has_prev_sig=false;}
+            if(!has_curr_sig) e->temporal.has_prev = false;
             e->state = fi_ready ? "active" : "warming";
             return;
         }
@@ -739,8 +682,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
         }
         if(e->previous_pixels)CVPixelBufferRelease(e->previous_pixels);
         e->previous_pixels=input;e->previous=img;e->prev_emitted=true;
-        if(has_curr_sig){memcpy(e->prev_sig,curr_sig,384);e->has_prev_sig=true;}
-        else{e->has_prev_sig=false;}
+        if(!has_curr_sig) e->temporal.has_prev = false;
         e->state=backstep_preroll?"backstep-preroll":cut?"scene-cut-hold":dup?"duplicate-hold":(fi_out_count>0)?"active":"warming";
     } else {
         if(input)CVPixelBufferRelease(input);talloc_free(img);append(b,(struct mp_frame){MP_FRAME_VIDEO,out},false);e->state="active";
@@ -788,6 +730,13 @@ static void *worker(void *arg)
             p->reused_outputs=e.reused_outputs;p->duplicate_holds=e.duplicate_holds;p->pair_span=e.pair_span;p->state=e.state;p->is_10bit=e.is_10bit;p->shared_inputs=e.shared_inputs;p->copied_inputs=e.copied_inputs;p->normalized_inputs=e.normalized_inputs;p->input_ms=e.input_ms;p->model_ms=e.model_ms;p->output_ms=e.output_ms;p->input_surface=e.input_surface;p->last_ms=ms;
             p->preroll_bypassed=e.preroll_bypassed;
             p->decimated_frames=e.decimated_frames;
+            p->scene_cuts=e.temporal.scene_cuts;
+            p->flash_events=e.temporal.flash_events;
+            p->fade_frames=e.temporal.fade_frames;
+            p->mixed_frames=e.temporal.mixed_frames;
+            p->cadence=e.last_cadence;
+            p->scene_event=e.last_scene_event;
+            p->noise_floor=e.last_noise_floor;
             if(strcmp(e.state,"seek-preroll") && strcmp(e.state,"backstep-preroll") && strcmp(e.state,"duplicate-hold")) {
                 p->total_ms+=ms;p->peak_ms=fmax(p->peak_ms,ms);p->jobs++;
             }
@@ -924,6 +873,13 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
     mp_tags_set_str(tags,"decimated_frames",mp_tprintf(32,"%llu",(unsigned long long)p->decimated_frames));
     mp_tags_set_str(tags,"preroll_bypassed",mp_tprintf(32,"%llu",(unsigned long long)p->preroll_bypassed));
     if(p->opts->mode==1) {
+        mp_tags_set_str(tags,"cadence",iive_cadence_name(p->cadence));
+        mp_tags_set_str(tags,"scene_event",iive_scene_event_name(p->scene_event));
+        mp_tags_set_str(tags,"scene_cuts",mp_tprintf(32,"%llu",(unsigned long long)p->scene_cuts));
+        mp_tags_set_str(tags,"flash_events",mp_tprintf(32,"%llu",(unsigned long long)p->flash_events));
+        mp_tags_set_str(tags,"fade_frames",mp_tprintf(32,"%llu",(unsigned long long)p->fade_frames));
+        mp_tags_set_str(tags,"mixed_frames",mp_tprintf(32,"%llu",(unsigned long long)p->mixed_frames));
+        mp_tags_set_str(tags,"noise_floor",mp_tprintf(32,"%.2f",p->noise_floor));
         mp_tags_set_str(tags,"pair_budget_ms",mp_tprintf(32,"%.3f",iive_pair_budget_ms(p->pair_span,p->source_fps,p->speed)));
         mp_tags_set_str(tags,"factor",p->opts->factor==4?"4x":"2x");
         mp_tags_set_str(tags,"quality",(p->is_10bit&&p->opts->quality==0)?"normal":(p->opts->quality==2?"quality":p->opts->quality==1?"normal":"low_latency"));

@@ -14,6 +14,7 @@ COPIED_FILES = [
     ("native/mpv-filter/iive_preroll.h", "video/filter/iive_preroll.h"),
     ("native/mpv-filter/iive_surface.h", "video/filter/iive_surface.h"),
     ("native/mpv-filter/iive_surface.c", "video/filter/iive_surface.c"),
+    ("native/mpv-filter/iive_temporal.h", "video/filter/iive_temporal.h"),
     ("native/mpv-filter/iive_latency.h", "video/filter/iive_latency.h"),
     ("native/mpv-filter/iive_profile.h", "video/filter/iive_profile.h"),
     ("native/mpv-filter/iive_latency.h", "video/decode/iive_latency.h"),

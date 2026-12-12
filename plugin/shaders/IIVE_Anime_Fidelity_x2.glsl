@@ -44,15 +44,22 @@ vec4 hook() {
     float tNeg = HOOKED_tex(HOOKED_pos - tangent * HOOKED_pt * 0.65).x;
     float tangentAvg = 0.5 * (tPos + tNeg);
 
-    // Engage gently only on coherent strokes; preserve subtle detail & film grain
-    float edgeWeight = smoothstep(0.04, 0.18, grad) * 0.22;
-    float aa = mix(c, tangentAvg, edgeWeight);
-
-    // Subtle micro-contrast recovery strictly clamped to local 3x3 bounds (zero overshoot)
+    // Noise-aware coherence gate: coherent edges have high directional gradient relative to
+    // local 3x3 range, whereas isolated film grain has high local range with weak coherence.
     float lmin = min(c, min(min(min(n, s), min(w, e)), min(min(nw, ne), min(sw, se))));
     float lmax = max(c, max(max(max(n, s), max(w, e)), max(max(nw, ne), max(sw, se))));
+    float localRange = lmax - lmin;
+    float coherence = grad / (localRange + 0.015);
+    float noiseGate = smoothstep(0.28, 0.62, coherence);
+
+    // Engage gently only on coherent strokes; preserve subtle detail & film grain
+    float edgeWeight = smoothstep(0.04, 0.18, grad) * noiseGate * 0.22;
+    float aa = mix(c, tangentAvg, edgeWeight);
+
+    // Subtle micro-contrast recovery with over-sharpen guard on already-crisp native BD lines
+    float sharpGuard = 1.0 - 0.45 * smoothstep(0.45, 0.85, localRange);
     float avg4 = 0.25 * (n + s + w + e);
-    float crisp = aa + (aa - avg4) * (0.14 * smoothstep(0.03, 0.16, grad));
+    float crisp = aa + (aa - avg4) * (0.14 * smoothstep(0.035, 0.16, grad) * noiseGate * sharpGuard);
 
     return vec4(clamp(crisp, lmin, lmax), 0.0, 0.0, 1.0);
 }

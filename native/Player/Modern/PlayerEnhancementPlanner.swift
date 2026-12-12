@@ -1024,15 +1024,17 @@ enum PlayerEnhancementPlanner {
 }
 
 /// Lightweight, zero-dependency cel-art vs. photographic frame analyzer.
-/// Evaluates downscaled 160x90 keyframes using three orthogonal visual cues:
+/// Evaluates downscaled 320x180 keyframes using five orthogonal visual cues:
 ///   1. Flat cel-shading fraction (near-zero Sobel luma gradient)
 ///   2. Edge bimodality (sharp ink contours vs. continuous photographic micro-texture)
 ///   3. Local RGB neighbor smoothness (quantized cel fills vs. sensor noise / natural gradients)
+///   4. Connected dark-stroke valley ratio (1–2px dark ink lines vs. photographic step edges/specks)
+///   5. Quantized 512-bin RGB palette entropy (curated cel palette vs. continuous natural gamut)
 /// Returns a calibrated score in [-1.0, +1.0] (+1.0 = strong 2D cel animation, -1.0 = live-action).
 enum AnimeVisualClassifier {
     static func score(image: CGImage) -> Double? {
-        let w = 160
-        let h = 90
+        let w = 320
+        let h = 180
         let bytesPerRow = w * 4
         var rgba = [UInt8](repeating: 0, count: bytesPerRow * h)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -1047,23 +1049,29 @@ enum AnimeVisualClassifier {
               ) else {
             return nil
         }
-        ctx.interpolationQuality = .low
+        ctx.interpolationQuality = .medium
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
         let pixelCount = w * h
         var luma = [Float](repeating: 0, count: pixelCount)
+        var paletteHist = [Int](repeating: 0, count: 512)
         var lumaSum: Double = 0
         var lumaSqSum: Double = 0
         for i in 0..<pixelCount {
             let base = i * 4
-            let r = Float(rgba[base]) * (1.0 / 255.0)
-            let g = Float(rgba[base + 1]) * (1.0 / 255.0)
-            let b = Float(rgba[base + 2]) * (1.0 / 255.0)
+            let r8 = rgba[base]
+            let g8 = rgba[base + 1]
+            let b8 = rgba[base + 2]
+            let r = Float(r8) * (1.0 / 255.0)
+            let g = Float(g8) * (1.0 / 255.0)
+            let b = Float(b8) * (1.0 / 255.0)
             let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
             luma[i] = y
             let yd = Double(y)
             lumaSum += yd
             lumaSqSum += yd * yd
+            let bin = (Int(r8 >> 5) << 6) | (Int(g8 >> 5) << 3) | Int(b8 >> 5)
+            paletteHist[bin] += 1
         }
 
         let meanLuma = lumaSum / Double(pixelCount)
@@ -1073,17 +1081,31 @@ enum AnimeVisualClassifier {
             return nil
         }
 
+        // Normalized Shannon entropy of the 8x8x8 quantized RGB palette (0..1).
+        var entropy = 0.0
+        let invPixels = 1.0 / Double(pixelCount)
+        for count in paletteHist where count > 0 {
+            let p = Double(count) * invPixels
+            entropy -= p * log2(p)
+        }
+        let normEntropy = entropy / 9.0 // log2(512) == 9
+
         var flatCount = 0
         var midTexCount = 0
         var strongEdgeCount = 0
         var smoothColorCount = 0
+        var darkValleyMask = [UInt8](repeating: 0, count: pixelCount)
         let interiorCount = (w - 2) * (h - 2)
 
         for y in 1..<(h - 1) {
             let row = y * w
             let rowUp = (y - 1) * w
             let rowDn = (y + 1) * w
+            let hasR2Y = y >= 2 && y < (h - 2)
+            let rowUp2 = hasR2Y ? (y - 2) * w : rowUp
+            let rowDn2 = hasR2Y ? (y + 2) * w : rowDn
             for x in 1..<(w - 1) {
+                let c  = luma[row + x]
                 let nw = luma[rowUp + x - 1]
                 let n  = luma[rowUp + x]
                 let ne = luma[rowUp + x + 1]
@@ -1106,6 +1128,26 @@ enum AnimeVisualClassifier {
                     strongEdgeCount += 1
                 }
 
+                // Local dark-stroke valley check (1–2px ink lines are darker than both opposing sides).
+                let vThresh: Float = 0.045
+                var isDarkValley =
+                    (min(wl, el) - c >= vThresh) ||
+                    (min(n, s) - c >= vThresh) ||
+                    (min(nw, se) - c >= vThresh) ||
+                    (min(ne, sw) - c >= vThresh)
+                if !isDarkValley && x >= 2 && x < (w - 2) && hasR2Y {
+                    let wl2 = luma[row + x - 2]
+                    let el2 = luma[row + x + 2]
+                    let n2  = luma[rowUp2 + x]
+                    let s2  = luma[rowDn2 + x]
+                    isDarkValley =
+                        (min(max(wl, wl2), max(el, el2)) - c >= vThresh) ||
+                        (min(max(n, n2), max(s, s2)) - c >= vThresh)
+                }
+                if isDarkValley && grad >= 0.06 {
+                    darkValleyMask[row + x] = 1
+                }
+
                 let idx = (row + x) * 4
                 let rIdx = (row + x + 1) * 4
                 let dIdx = (rowDn + x) * 4
@@ -1118,17 +1160,38 @@ enum AnimeVisualClassifier {
             }
         }
 
+        // Spatial 8-neighbor connectivity filter: keeps continuous ink lines, rejects isolated dark specks.
+        var connectedDarkStrokes = 0
+        for y in 2..<(h - 2) {
+            let row = y * w
+            let rowUp = (y - 1) * w
+            let rowDn = (y + 1) * w
+            for x in 2..<(w - 2) {
+                guard darkValleyMask[row + x] != 0 else { continue }
+                let neighbors =
+                    Int(darkValleyMask[rowUp + x - 1]) + Int(darkValleyMask[rowUp + x]) + Int(darkValleyMask[rowUp + x + 1]) +
+                    Int(darkValleyMask[row + x - 1]) + Int(darkValleyMask[row + x + 1]) +
+                    Int(darkValleyMask[rowDn + x - 1]) + Int(darkValleyMask[rowDn + x]) + Int(darkValleyMask[rowDn + x + 1])
+                if neighbors >= 1 {
+                    connectedDarkStrokes += 1
+                }
+            }
+        }
+
         let denom = Double(max(1, interiorCount))
         let flatRatio = Double(flatCount) / denom
         let bimodalRatio = Double(strongEdgeCount) / Double(max(1, midTexCount))
         let chromaSmoothRatio = Double(smoothColorCount) / denom
+        let darkStrokeRatio = Double(connectedDarkStrokes) / Double(max(1, strongEdgeCount))
 
         func clampUnit(_ v: Double) -> Double { max(-1.0, min(1.0, v)) }
         let sFlat = clampUnit((flatRatio - 0.34) / 0.24)
         let sBimodal = clampUnit((bimodalRatio - 0.22) / 0.18)
         let sChroma = clampUnit((chromaSmoothRatio - 0.40) / 0.22)
+        let sDarkStroke = strongEdgeCount >= 30 ? clampUnit((darkStrokeRatio - 0.10) / 0.16) : 0.0
+        let sEntropy = clampUnit((0.50 - normEntropy) / 0.22)
 
-        return clampUnit(0.42 * sFlat + 0.33 * sBimodal + 0.25 * sChroma)
+        return clampUnit(0.28 * sFlat + 0.22 * sBimodal + 0.18 * sChroma + 0.18 * sDarkStroke + 0.14 * sEntropy)
     }
 
     static func aggregate(scores: [Double]) -> Double? {

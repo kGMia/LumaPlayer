@@ -106,18 +106,29 @@ static float3 finalWarpedBlendedRGB(uint2 p,
     half factor = 1.0h / (1.0h + exp(-half(m)));
     float3 blended = clamp(float3(w0 * factor + w1 * (1.0h - factor)), 0.0f, 1.0f);
 
-    // Anime DRBA: preserve linear camera pans/zooms while snapping non-linear cel jumps & ink ghosting
-    // back to the temporally nearest crisp source frame based on bidirectional flow linearity & photometric error.
+    // Occlusion-aware Anime DRBA: preserve linear camera pans/zooms and high-confidence
+    // single-sided disocclusions (where RIFE's mask already commits strongly to w0 or w1),
+    // while snapping ambiguous dual-blend ghosting & non-linear cel jumps to the nearest source.
     if (drbaParams.y > 0.001f) {
         float t = drbaParams.x;
         float strength = drbaParams.y;
         float flowMag = length(d0) + length(d1);
         float flowErr = length(d0 * (1.0f - t) + d1 * t) / (flowMag + 0.75f);
         float photoErr = length(float3(w0) - float3(w1));
-        float nonLinear = clamp(smoothstep(0.18f, 0.52f, flowErr) * 0.65f +
-                                smoothstep(0.14f, 0.42f, photoErr) * 0.75f, 0.0f, 1.0f);
-        float motionGate = max(smoothstep(0.35f, 1.5f, flowMag), smoothstep(0.18f, 0.40f, photoErr));
-        float snapWeight = clamp(nonLinear * strength * motionGate, 0.0f, 1.0f);
+
+        // Zero-extra-inference occlusion confidence from RIFE's own sigmoid mask:
+        // maskConf -> 1.0 means confident single-sided occlusion; maskConf -> 0.0 means
+        // ambiguous 50/50 blend where cel ghosting / jelly artifacts concentrate.
+        float maskConf = abs(float(factor) - 0.5f) * 2.0f;
+        float occlAmbiguity = 1.0f - smoothstep(0.58f, 0.94f, maskConf);
+
+        float nonLinear = clamp(smoothstep(0.16f, 0.50f, flowErr) * 0.65f +
+                                smoothstep(0.13f, 0.40f, photoErr) * 0.78f, 0.0f, 1.0f);
+        float motionGate = max(smoothstep(0.35f, 1.50f, flowMag), smoothstep(0.16f, 0.38f, photoErr));
+        // Confident single-sided disocclusions keep >=30% guard against extreme flow breaks,
+        // while ambiguous dual-blend boundaries receive full DRBA snap protection.
+        float occlScale = mix(0.30f, 1.0f, occlAmbiguity);
+        float snapWeight = clamp(nonLinear * strength * motionGate * occlScale, 0.0f, 1.0f);
         if (snapWeight > 0.001f) {
             constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
             half3 nearest = (t < 0.5f) ? src0.sample(nearestSampler, center).rgb

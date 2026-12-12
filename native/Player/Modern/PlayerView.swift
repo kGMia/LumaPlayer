@@ -528,12 +528,27 @@ struct EnhancementInspector: View {
                 row("GPU-normalized SR inputs", model.meta("iive-sr")["normalized_inputs"] ?? "N/A")
                 row("SR input / model / output", model.stageTimes("iive-sr"))
                 row("SR GPU span / CPU wait", model.modelTiming("iive-sr"))
-                row("FI input", model.meta(model.fi == "rife" ? "iive-rife" : "iive-fi")["input_surface"] ?? "N/A")
-                if model.fi == "apple", let dupHolds = model.meta("iive-fi")["duplicate_holds"] {
+                let fiFilter = model.fi == "rife" ? "iive-rife" : "iive-fi"
+                let fiMeta = model.meta(fiFilter)
+                row("FI input", fiMeta["input_surface"] ?? "N/A")
+                if let cadence = fiMeta["cadence"], !cadence.isEmpty {
+                    let ev = fiMeta["scene_event"] ?? "normal"
+                    let cadenceLabel = ev == "normal" ? cadence.capitalized : "\(cadence.capitalized) · \(ev.replacingOccurrences(of: "-", with: " ").capitalized)"
+                    row("FI cadence", cadenceLabel)
+                    let cuts = fiMeta["scene_cuts"] ?? "0"
+                    let flashes = fiMeta["flash_events"] ?? "0"
+                    let mixed = fiMeta["mixed_frames"] ?? "0"
+                    let decimated = fiMeta["decimated_frames"] ?? "0"
+                    row("FI temporal events", "Cuts \(cuts) · Flash \(flashes) · Mixed \(mixed) · Drop \(decimated)")
+                    if let nf = fiMeta["noise_floor"] {
+                        row("FI noise floor", nf)
+                    }
+                }
+                if model.fi == "apple", let dupHolds = fiMeta["duplicate_holds"] {
                     row("FI static holds", dupHolds)
                 }
-                row("FI input / model / output", model.stageTimes(model.fi == "rife" ? "iive-rife" : "iive-fi"))
-                row("FI GPU span / CPU wait", model.modelTiming(model.fi == "rife" ? "iive-rife" : "iive-fi"))
+                row("FI input / model / output", model.stageTimes(fiFilter))
+                row("FI GPU span / CPU wait", model.modelTiming(fiFilter))
                 row("A/V clock offset", model.number("avsync").map { String(format: "%.1f ms", $0 * 1000) } ?? "N/A")
                 row("Drag preview seeks", model.number("iive-scrub-seeks").map { String(Int($0)) } ?? "N/A")
                 row("Paused comparison seeks", model.number("iive-split-refresh-seeks").map { String(Int($0)) } ?? "N/A")

@@ -23,6 +23,7 @@
 #include "video/sws_utils.h"
 #include "IIVERIFE.h"
 #include "iive_surface.h"
+#include "iive_temporal.h"
 #include "iive_latency.h"
 #include "iive_profile.h"
 #include "iive_queue_budget.h"
@@ -44,9 +45,10 @@ struct engine {
     float active_drba;
     CVPixelBufferPoolRef input_pool;
     struct mp_image *previous;
-    uint8_t prev_sig[384];
-    bool has_prev_sig;
-    int dropped_streak;
+    struct iive_temporal_state temporal;
+    enum iive_cadence_state last_cadence;
+    enum iive_scene_event last_scene_event;
+    float last_noise_floor;
     uint64_t decimated_frames;
     int width, height, bad, pairs, tier;
     bool fallback, nv12, is_10bit, native_output, switching, prev_emitted;
@@ -85,6 +87,10 @@ struct priv {
     uint64_t tier_switches;
     double tier_switch_ms;
     uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, preroll_bypassed, decimated_frames;
+    uint64_t scene_cuts, flash_events, fade_frames, mixed_frames;
+    enum iive_cadence_state cadence;
+    enum iive_scene_event scene_event;
+    float noise_floor;
     uint64_t initializations, preparation_generation;
     double initialization_ms, preparation_ms[5];
     bool preparation_valid, compilation_cache_hit;
@@ -118,6 +124,8 @@ static void clear_engine(struct engine *e, bool destroy) {
         if(e->stream)iive_stream_reset(e->stream);
         if(e->input_pool)CVPixelBufferPoolFlush(e->input_pool,kCVPixelBufferPoolFlushExcessBuffers);
     }
+    iive_temporal_reset(&e->temporal);
+    e->last_cadence=IIVE_CADENCE_UNKNOWN;e->last_scene_event=IIVE_SCENE_NORMAL;e->last_noise_floor=0.0f;
     e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->switching=false;e->switch_started=0;e->native_output=false;e->prev_emitted=false;e->prev_emitted_pts=MP_NOPTS_VALUE;e->state="warming";
 }
 static bool supported(struct mp_image *img, int fps)
@@ -252,57 +260,6 @@ static bool drain(struct engine *e, struct batch *b, struct mp_image *attributes
     }
     return true;
 }
-static bool rife_is_decimate_dup(const uint8_t a[384], const uint8_t b[384], int mode) {
-    double total_mad = 0, max1 = 0, max2 = 0, max_bshift = 0;
-    int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0;
-    // L2 Anime-specific core-region stats (top 3 rows = 18 blocks, excluding bottom subtitle row gy==3).
-    double core_mad = 0, core_max1 = 0, core_max_bshift = 0;
-    int core_max_px = 0, core_mouth_blocks = 0, core_pan_blocks = 0, core_strong_blocks = 0;
-    int core_pos_shift_blocks = 0, core_neg_shift_blocks = 0;
-    for (int blk = 0; blk < 24; blk++) {
-        bool is_core = (blk < 18);
-        int base = blk * 16, sum_abs = 0, sum_signed = 0, sig_px = 0, mouth_px = 0, blk_max_px = 0;
-        for (int i = 0; i < 16; i++) {
-            int d = (int)a[base + i] - (int)b[base + i];
-            int ad = abs(d); sum_abs += ad; sum_signed += d;
-            if (ad >= 4) sig_px++;
-            if (ad >= 7) mouth_px++;
-            if (ad > blk_max_px) blk_max_px = ad;
-        }
-        double signed_mean = (double)sum_signed / 16.0;
-        double bmad = (double)sum_abs / 16.0, bshift = fabs(signed_mean);
-        total_mad += bmad;
-        if (bmad >= max1) { max2 = max1; max1 = bmad; } else if (bmad > max2) { max2 = bmad; }
-        if (bshift > max_bshift) max_bshift = bshift;
-        if (bmad >= 1.5 || bshift >= 0.85 || sig_px >= 3) moving_blocks++;
-        if (bmad >= 3.2 || sig_px >= 5) strong_blocks++;
-        if (bshift >= 0.45) subtle_pan_blocks++;
-        if (bmad < 1.2) quiet_blocks++;
-        if (is_core) {
-            core_mad += bmad;
-            if (bmad > core_max1) core_max1 = bmad;
-            if (bshift > core_max_bshift) core_max_bshift = bshift;
-            if (blk_max_px > core_max_px) core_max_px = blk_max_px;
-            if (mouth_px >= 2) core_mouth_blocks++;
-            if (bshift >= 0.40) core_pan_blocks++;
-            if (signed_mean >= 0.25) core_pos_shift_blocks++;
-            else if (signed_mean <= -0.25) core_neg_shift_blocks++;
-            if (bmad >= 2.2 || sig_px >= 4) core_strong_blocks++;
-        }
-    }
-    if (mode == 3) {
-        double core_trimmed = (core_mad - core_max1) / 17.0;
-        bool coherent_pan = (core_pos_shift_blocks >= 6) || (core_neg_shift_blocks >= 6);
-        return !coherent_pan && (core_trimmed < 0.85) && (core_max1 < 1.8) && (core_max_px < 10) &&
-               (core_mouth_blocks == 0) && (core_strong_blocks == 0) &&
-               (core_pan_blocks <= 2) && (core_max_bshift < 0.70);
-    }
-    double trimmed_mean = (total_mad - max1 - max2) / 22.0;
-    bool strict_dup = (trimmed_mean < 0.45) && (max1 < 2.2) && (strong_blocks == 0) && (subtle_pan_blocks < 5);
-    bool grainy_static = (trimmed_mean < 0.95) && (max_bshift < 0.75) && (moving_blocks <= 1) && (strong_blocks == 0) && (subtle_pan_blocks < 4);
-    if (strict_dup || grainy_static) return true;
-    return mode == 2 && quiet_blocks >= 16 && subtle_pan_blocks < 7;
-}
 static void tail(struct engine *e, struct batch *b) {
     if(e->previous){
         if(e->prev_emitted) {
@@ -315,7 +272,7 @@ static void tail(struct engine *e, struct batch *b) {
         }
     }
     e->prev_emitted=false;e->prev_emitted_pts=MP_NOPTS_VALUE;
-    e->has_prev_sig=false;e->dropped_streak=0;
+    iive_temporal_reset(&e->temporal);
 }
 // Owns frame and all engine resources. Called exclusively by the worker.
 // Reset may race a model compile/conversion. Check between expensive stages;
@@ -412,10 +369,6 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         }
         if(!e->stream)error_stage="initialization";
     }
-    if(e->stream && fabsf(e->active_drba - drba) > 1e-4f){
-        iive_stream_set_drba(e->stream, drba);
-        e->active_drba = drba;
-    }
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
     double phase=seconds();
     CVPixelBufferRef pixels=e->stream?convert_input(e,img):NULL;
@@ -428,24 +381,35 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
     bool backstep_preroll=img->iive_backstep_preroll;
     uint8_t curr_sig[384];
     bool has_sig = false;
+    bool skip_scene_ai = false;
+    float effective_drba = drba;
     if (pixels && !backstep_preroll) {
         has_sig = iive_surface_luma_sig(&e->normalizer, pixels, curr_sig);
-        if (has_sig && o->pre_decimate > 0) {
+        if (has_sig) {
             double pair_dt = e->previous ? (img->pts - e->previous->pts) : 0.0;
             int max_drop = o->max_drop > 0 ? o->max_drop : (o->pre_decimate == 3 ? 3 : 4);
-            if (e->previous && e->has_prev_sig && pair_dt > 0.0 && pair_dt < 0.25 && e->dropped_streak < max_drop && rife_is_decimate_dup(curr_sig, e->prev_sig, o->pre_decimate)) {
-                e->dropped_streak++;
+            struct iive_temporal_result tr = iive_temporal_analyze(
+                &e->temporal, curr_sig, o->pre_decimate, pair_dt, max_drop);
+            e->last_cadence = tr.cadence;
+            e->last_scene_event = tr.scene_event;
+            e->last_noise_floor = (float)tr.noise_floor;
+            if (e->previous && tr.is_duplicate) {
                 e->decimated_frames++;
                 CVPixelBufferRelease(pixels);
                 mp_frame_unref(&frame);
                 return;
             }
-            memcpy(e->prev_sig, curr_sig, sizeof(curr_sig));
-            e->has_prev_sig = true;
-            e->dropped_streak = 0;
+            if (e->previous && tr.skip_interpolation) {
+                skip_scene_ai = true;
+            }
+            effective_drba = drba * tr.drba_scale;
         }
     }
-    int n=pixels?iive_stream_push_preroll_sig_split(e->stream,pixels,img->pts,backstep_preroll,has_sig?curr_sig:NULL,has_sig?384:0,split):-1;
+    if(e->stream && fabsf(e->active_drba - effective_drba) > 1e-4f){
+        iive_stream_set_drba(e->stream, effective_drba);
+        e->active_drba = effective_drba;
+    }
+    int n=pixels?iive_stream_push_preroll_sig_split(e->stream,pixels,img->pts,(backstep_preroll || skip_scene_ai)?1:0,has_sig?curr_sig:NULL,has_sig?384:0,split):-1;
     if(backstep_preroll)e->preroll_bypassed++;
     if(pixels && n<0){error=iive_stream_last_error(e->stream);error_stage="push";}
     if(n>=0)e->timing_valid=iive_stream_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms)==1;
@@ -596,6 +560,13 @@ static void *worker(void *arg)
             p->shared_inputs=e.shared_inputs;p->copied_inputs=e.copied_inputs;p->normalized_inputs=e.normalized_inputs;
             p->preroll_bypassed=e.preroll_bypassed;
             p->decimated_frames=e.decimated_frames;
+            p->scene_cuts=e.temporal.scene_cuts;
+            p->flash_events=e.temporal.flash_events;
+            p->fade_frames=e.temporal.fade_frames;
+            p->mixed_frames=e.temporal.mixed_frames;
+            p->cadence=e.last_cadence;
+            p->scene_event=e.last_scene_event;
+            p->noise_floor=e.last_noise_floor;
             if(e.input_surface)p->input_surface=e.input_surface;
             if(!e.fallback && !e.switching && strcmp(e.state,"backstep-preroll") && (e.input_ms>0 || e.model_ms>0 || e.output_ms>0)) {
                 p->input_ms=e.input_ms;p->model_ms=e.model_ms;p->output_ms=e.output_ms;
@@ -750,6 +721,13 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
     mp_tags_set_str(tags,"canceled_preparations",mp_tprintf(32,"%llu",(unsigned long long)p->canceled_preparations));
     mp_tags_set_str(tags,"preroll_bypassed",mp_tprintf(32,"%llu",(unsigned long long)p->preroll_bypassed));
     mp_tags_set_str(tags,"decimated_frames",mp_tprintf(32,"%llu",(unsigned long long)p->decimated_frames));
+    mp_tags_set_str(tags,"cadence",iive_cadence_name(p->cadence));
+    mp_tags_set_str(tags,"scene_event",iive_scene_event_name(p->scene_event));
+    mp_tags_set_str(tags,"scene_cuts",mp_tprintf(32,"%llu",(unsigned long long)p->scene_cuts));
+    mp_tags_set_str(tags,"flash_events",mp_tprintf(32,"%llu",(unsigned long long)p->flash_events));
+    mp_tags_set_str(tags,"fade_frames",mp_tprintf(32,"%llu",(unsigned long long)p->fade_frames));
+    mp_tags_set_str(tags,"mixed_frames",mp_tprintf(32,"%llu",(unsigned long long)p->mixed_frames));
+    mp_tags_set_str(tags,"noise_floor",mp_tprintf(32,"%.2f",p->noise_floor));
     mp_tags_set_str(tags,"drba",mp_tprintf(32,"%.2f",p->drba));
     mp_tags_set_str(tags,"initializations",mp_tprintf(32,"%llu",(unsigned long long)p->initializations));
     if(p->initializations) {

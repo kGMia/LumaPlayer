@@ -32,16 +32,23 @@ vec4 hook() {
     float gy = (sw + 2.0 * s + se) - (nw + 2.0 * n + ne);
     float grad = sqrt(gx * gx + gy * gy);
 
-    // Local 3x3 bounds for strict anti-ringing clamp.
+    // Local 3x3 bounds & noise-aware coherence for strict anti-ringing without grain amplification.
     float lmin = min(c, min(min(min(n, s), min(w, e)), min(min(nw, ne), min(sw, se))));
     float lmax = max(c, max(max(max(n, s), max(w, e)), max(max(nw, ne), max(sw, se))));
+    float localRange = lmax - lmin;
+    // Normalized Sobel coherence distinguishes true 2D ink strokes from isolated film grain.
+    float coherence = (grad * 0.25) / (localRange + 0.015);
+    float noiseGate = smoothstep(0.24, 0.58, coherence);
+    // Converge sharpening on already razor-sharp native BD edges to prevent white halos.
+    float sharpGuard = 1.0 - 0.45 * smoothstep(0.45, 0.85, localRange);
 
-    // Adaptive unsharp mask + subtle dark-line thinning along strong cel edges.
+    // Adaptive unsharp mask + subtle dark-line thinning along coherent cel edges only.
     float avg = (n + s + w + e) * 0.25;
     float detail = c - avg;
-    float edgeMask = smoothstep(0.025, 0.14, grad);
-    float thinStrength = (c < avg) ? 0.42 : 0.24;
-    float enhanced = c + detail * (0.38 + thinStrength * edgeMask);
+    float edgeMask = smoothstep(0.03, 0.15, grad) * noiseGate;
+    float thinStrength = (c < avg) ? 0.42 : 0.22;
+    float baseGain = 0.34 * smoothstep(0.02, 0.09, grad) * noiseGate;
+    float enhanced = c + detail * (baseGain + thinStrength * edgeMask) * sharpGuard;
 
     // Clamp tightly within local neighborhood to prevent haloing or HDR overshoot.
     enhanced = clamp(enhanced, lmin, lmax);

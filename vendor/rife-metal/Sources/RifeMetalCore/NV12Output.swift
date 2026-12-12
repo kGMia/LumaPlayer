@@ -19,7 +19,9 @@ public final class NV12Output {
     }
     public static func allocate(_ pool:CVPixelBufferPool,is10Bit:Bool=false)throws->CVPixelBuffer {
         var pixels:CVPixelBuffer?
-        let limits=[kCVPixelBufferPoolAllocationThresholdKey:12] as CFDictionary
+        // 4x interpolation + Anime Decimate (max_drop=3 -> up to 15 synthesized frames per pair)
+        // plus mpv ready queue + vo_gpu_next in-flight surfaces can hold >12 buffers concurrently.
+        let limits=[kCVPixelBufferPoolAllocationThresholdKey:36] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limits,&pixels)==kCVReturnSuccess,let pixels else {throw IFNetError.textureAllocationFailed}
         if is10Bit {
             CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)

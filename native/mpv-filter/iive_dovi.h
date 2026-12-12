@@ -21,7 +21,14 @@ static bool iive_dovi_decode(struct gl_shader_cache *sc, pl_shader *shader,
     adjustment.contrast = eq->contrast;
     adjustment.hue = eq->hue;
     adjustment.saturation = eq->saturation;
+#if PL_API_VER >= 368
+    pl_shader_decode_color_ex(*shader, pl_color_decode_args(
+        .repr = &repr,
+        .color_adjustment = &adjustment,
+    ));
+#else
     pl_shader_decode_color(*shader, &repr, &adjustment);
+#endif
     const struct pl_shader_res *res = pl_shader_finalize(*shader);
     if (!res || res->input != PL_SHADER_SIG_COLOR || res->output != PL_SHADER_SIG_COLOR ||
         res->num_descriptors || res->num_vertex_attribs || res->num_constants ||

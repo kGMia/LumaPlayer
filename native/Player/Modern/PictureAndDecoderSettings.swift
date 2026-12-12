@@ -23,7 +23,26 @@ extension PlayerModel {
         command(["set", key, String(value)])
     }
     func applyDeband() {
-        command(["set", "deband", mpvDebandEnabled ? "yes" : "no"])
+        let activeDeband = mpvDebandEnabled || (lastAutoDebandValue ?? false)
+        let isAnime = detectedAnimeResult.isAnime
+        if isAnime {
+            // Edge-protected low-threshold debanding for 8-bit anime: clears sky/shadow banding
+            // without softening 1px ink lines or injecting heavy film grain on flat cel fills.
+            command(["set", "deband-iterations", "2"])
+            command(["set", "deband-threshold", "34"])
+            command(["set", "deband-range", "16"])
+            command(["set", "deband-grain", "12"])
+            command(["set", "scale-antiring", "0.65"])
+            command(["set", "sigmoid-upscaling", sdr ? "yes" : "no"])
+        } else {
+            command(["set", "deband-iterations", "1"])
+            command(["set", "deband-threshold", "48"])
+            command(["set", "deband-range", "16"])
+            command(["set", "deband-grain", "32"])
+            command(["set", "scale-antiring", "0.5"])
+            command(["set", "sigmoid-upscaling", "no"])
+        }
+        command(["set", "deband", activeDeband ? "yes" : "no"])
     }
     func applyPictureSettings() {
         command(["set", "video-rotate", String(rotation)])
