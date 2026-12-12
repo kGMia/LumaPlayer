@@ -14,10 +14,59 @@ enum RemoteMediaOrigin: Equatable, Sendable {
     }
 }
 
+enum RemoteMediaCompanion {
+    static let subtitlePriority: [String] = ["ass", "ssa", "srt", "vtt", "sub"]
+
+    /// Matches companion external subtitle and NFO files from the already-fetched WebDAV directory listing
+    /// without issuing any extra PROPFIND network requests.
+    static func match(for item: WebDAVItem, in siblings: [WebDAVItem]) -> (subtitle: URL?, nfo: URL?) {
+        guard !siblings.isEmpty else { return (nil, nil) }
+        let parentPath = item.url.deletingLastPathComponent().standardized.path
+        let baseStem = (item.name as NSString).deletingPathExtension.lowercased()
+        guard !baseStem.isEmpty else { return (nil, nil) }
+
+        var bestSub: (rank: Int, exact: Bool, url: URL)? = nil
+        var exactNFO: URL? = nil
+        var folderNFO: URL? = nil
+
+        for sib in siblings where !sib.directory && !sib.name.hasPrefix(".") {
+            guard sib.url.deletingLastPathComponent().standardized.path == parentPath else { continue }
+            let ext = (sib.name as NSString).pathExtension.lowercased()
+            let stem = (sib.name as NSString).deletingPathExtension.lowercased()
+            if ext == "nfo" {
+                if stem == baseStem {
+                    exactNFO = sib.url
+                } else if stem == "tvshow" || stem == "movie" {
+                    if folderNFO == nil { folderNFO = sib.url }
+                }
+            } else if let rank = subtitlePriority.firstIndex(of: ext) {
+                let exact = (stem == baseStem)
+                let prefixed = !exact && stem.hasPrefix(baseStem) && {
+                    let nextIdx = stem.index(stem.startIndex, offsetBy: baseStem.count)
+                    let ch = stem[nextIdx]
+                    return ch == "." || ch == "_" || ch == "-" || ch == " "
+                }()
+                if exact || prefixed {
+                    if let cur = bestSub {
+                        if (exact && !cur.exact) || (exact == cur.exact && rank < cur.rank) {
+                            bestSub = (rank, exact, sib.url)
+                        }
+                    } else {
+                        bestSub = (rank, exact, sib.url)
+                    }
+                }
+            }
+        }
+        return (bestSub?.url, exactNFO ?? folderNFO)
+    }
+}
+
 struct RemoteQueueEntry: Sendable {
     let key: String
     let item: WebDAVItem
     let origin: RemoteMediaOrigin
+    var companionSubtitleURL: URL? = nil
+    var companionNFOURL: URL? = nil
     var playbackIdentity: String? {
         switch origin {
         case .webDAV(let credentials):
@@ -123,7 +172,14 @@ extension PlayerModel {
             guard remoteEntries.count < 5000 else { break }
             queuedSources.insert(candidate.url)
             let key = "iive-media://" + UUID().uuidString
-            remoteEntries[key] = RemoteQueueEntry(key: key, item: candidate, origin: origin)
+            let companion = RemoteMediaCompanion.match(for: candidate, in: siblings)
+            remoteEntries[key] = RemoteQueueEntry(
+                key: key,
+                item: candidate,
+                origin: origin,
+                companionSubtitleURL: companion.subtitle,
+                companionNFOURL: companion.nfo
+            )
             keys.append(key)
         }
         guard !keys.isEmpty else { folderQueueStatus = remoteEntries.count >= 5000 ? "The remote queue has reached its 5,000-item limit." : "These files are already in the play queue."; return }
@@ -148,6 +204,20 @@ extension PlayerModel {
                 let request = try await entry.origin.resolve(entry.item)
                 guard !Task.isCancelled, let self, self.session === currentSession else { return }
                 var options = self.networkCachePolicy.applying(to: request.options, url: request.url)
+                if let subURL = entry.companionSubtitleURL,
+                   let checkedSub = try? NetworkMediaRequest.parse(subURL.absoluteString) {
+                    options["sub-file"] = checkedSub.absoluteString
+                }
+                if let nfoURL = entry.companionNFOURL, case .webDAV(let creds) = entry.origin {
+                    Task(priority: .utility) { [weak self] in
+                        guard let data = try? await Self.fetchWebDAVCompanionNFO(nfoURL, credentials: creds),
+                              let metadata = NFOParser.parse(data),
+                              metadata.hasContent else { return }
+                        await MainActor.run { [weak self] in
+                            self?.applyRemoteNFOSignals(metadata, forKey: key)
+                        }
+                    }
+                }
                 if self.playbackMemoryGeneration == memoryGeneration {
                     self.remotePlaybackContext = nil
                     if let identity = entry.playbackIdentity, let version = request.contentVersion {
@@ -193,6 +263,20 @@ extension PlayerModel {
                 self.folderQueueStatus = NetworkMediaError.message(for: error)
             }
         }
+    }
+
+    private static func fetchWebDAVCompanionNFO(_ url: URL, credentials: NetworkServerCredentials) async throws -> Data {
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        if let auth = try NetworkMediaRequest.authorization(username: credentials.username, password: credentials.password) {
+            req.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), data.count <= 512 * 1024 else {
+            throw NetworkMediaError.invalid("Unable to load companion NFO.")
+        }
+        return data
     }
 }
 

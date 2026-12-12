@@ -35,6 +35,7 @@ struct LocalMediaBrowser: View {
     @State private var settledQuery = ""
     @State private var globalSearchScope = false
     @State private var globalSearchHits: [MediaLibraryFTSIndex.GlobalSearchHit] = []
+    @State private var remoteContinueWatching: [MediaLibraryFTSIndex.GlobalSearchHit] = []
     @State private var pendingSearchQuery: String? = nil
     @State private var pendingRevealEntryID: String? = nil
     @State private var highlightedEntryID: String? = nil
@@ -839,9 +840,9 @@ struct LocalMediaBrowser: View {
                             }
                         }
                     }
-                    if !model.recent.isEmpty {
+                    if !model.recent.isEmpty || !remoteContinueWatching.isEmpty {
                         Section("Continue Watching") {
-                            ForEach(Array(model.recent.prefix(6)), id: \.self) { recentPath in
+                            ForEach(Array(model.recent.prefix(5)), id: \.self) { recentPath in
                                 let url = URL(fileURLWithPath: recentPath)
                                 let savedPos = model.playbackMemory.savedPosition(for: recentPath)
                                 let label = savedPos.map { "\(url.lastPathComponent) · \(formatResumeTime($0))" } ?? url.lastPathComponent
@@ -849,6 +850,25 @@ struct LocalMediaBrowser: View {
                                     model.open(url)
                                 } label: {
                                     Label(label, systemImage: model.path == recentPath ? "play.fill" : "clock.arrow.circlepath")
+                                }
+                            }
+                            ForEach(Array(remoteContinueWatching.prefix(4))) { hit in
+                                if case .remote(let serverID, let serverName, _, let itemID, _, let isContainer, let containerKey, let duration, let resumePos) = hit.source {
+                                    let timeSuffix = resumePos.map { " · \(formatResumeTime($0))" } ?? ""
+                                    Button {
+                                        mediaServerStore.openRemoteSearchHit(
+                                            serverID: serverID,
+                                            itemID: itemID,
+                                            title: hit.name,
+                                            isContainer: isContainer,
+                                            containerKey: containerKey,
+                                            duration: duration,
+                                            resumePos: resumePos,
+                                            model: model
+                                        )
+                                    } label: {
+                                        Label("\(hit.name) (\(serverName))\(timeSuffix)", systemImage: "play.tv")
+                                    }
                                 }
                             }
                         }
@@ -1283,7 +1303,7 @@ struct LocalMediaBrowser: View {
                             .padding(.top, 4)
                         }
 
-                        if !isWebDAV, directory == nil, !model.recent.isEmpty {
+                        if !isWebDAV, directory == nil, (!model.recent.isEmpty || !remoteContinueWatching.isEmpty) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Continue Watching")
                                     .font(.caption.weight(.semibold))
@@ -1335,6 +1355,53 @@ struct LocalMediaBrowser: View {
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 7)
+                                    }
+                                    let remoteItems = Array(remoteContinueWatching.prefix(4))
+                                    ForEach(Array(remoteItems.enumerated()), id: \.element.id) { rIndex, hit in
+                                        if case .remote(let serverID, let serverName, let serverKind, let itemID, _, let isContainer, let containerKey, let duration, let resumePos) = hit.source {
+                                            if !recentItems.isEmpty || rIndex > 0 {
+                                                Divider().opacity(0.35).padding(.horizontal, 12)
+                                            }
+                                            HStack(spacing: 8) {
+                                                Button {
+                                                    mediaServerStore.openRemoteSearchHit(
+                                                        serverID: serverID,
+                                                        itemID: itemID,
+                                                        title: hit.name,
+                                                        isContainer: isContainer,
+                                                        containerKey: containerKey,
+                                                        duration: duration,
+                                                        resumePos: resumePos,
+                                                        model: model
+                                                    )
+                                                } label: {
+                                                    HStack(spacing: 8) {
+                                                        Image(systemName: "play.tv.fill")
+                                                            .font(.callout)
+                                                            .foregroundStyle(.tint)
+                                                        VStack(alignment: .leading, spacing: 2) {
+                                                            Text(hit.name)
+                                                                .font(.caption.weight(.medium))
+                                                                .lineLimit(1)
+                                                            HStack(spacing: 4) {
+                                                                Text("\(serverKind) · \(serverName)")
+                                                                if let resumePos {
+                                                                    Text("· \(formatResumeTime(resumePos))")
+                                                                }
+                                                            }
+                                                            .font(.caption2.monospacedDigit())
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                        }
+                                                        Spacer(minLength: 0)
+                                                    }
+                                                    .contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                        }
                                     }
                                 }
                                 .padding(.bottom, 4)
@@ -1602,6 +1669,13 @@ struct LocalMediaBrowser: View {
             guard tagRefresh > 0, active, !isWebDAV, let directory else { return }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             await scanLocalFolderTreeForTags(root: directory)
+        }
+        .task(id: "remote-cw|\(active)|\(mediaServerStore.items.count)") {
+            guard active else { return }
+            let hits = await MediaLibraryFTSIndex.shared.recentRemoteContinueWatching(limit: 8)
+            if !Task.isCancelled {
+                remoteContinueWatching = hits
+            }
         }
         .task(id: active) {
             guard active, directory == nil, selectedServerID == nil else { return }

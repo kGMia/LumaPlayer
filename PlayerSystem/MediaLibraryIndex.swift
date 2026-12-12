@@ -712,6 +712,59 @@ actor MediaLibraryFTSIndex {
         }
         return results
     }
+
+    /// Returns recently played remote media items (Jellyfin / Emby / Plex) with saved resume positions
+    /// so Continue Watching can aggregate local files and connected media servers seamlessly.
+    func recentRemoteContinueWatching(limit: Int = 8) -> [GlobalSearchHit] {
+        guard limit > 0, let db = ensureOpen() else { return [] }
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT server_id, item_id, server_name, server_kind, title, subtitle,
+                   is_container, container_key, duration, resume_pos
+            FROM remote_items
+            WHERE is_container = 0 AND resume_pos > 5
+            ORDER BY updated_at DESC
+            LIMIT ?;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+
+        var results: [GlobalSearchHit] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let sidC = sqlite3_column_text(stmt, 0),
+                  let itemC = sqlite3_column_text(stmt, 1),
+                  let titleC = sqlite3_column_text(stmt, 4) else { continue }
+            let sidStr = String(cString: sidC)
+            guard let serverUUID = UUID(uuidString: sidStr) else { continue }
+            let itemID = String(cString: itemC)
+            let serverName = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "Media Server"
+            let serverKind = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? "Jellyfin"
+            let title = String(cString: titleC)
+            let subtitle = sqlite3_column_text(stmt, 5).map { String(cString: $0) } ?? ""
+            let isContainer = sqlite3_column_int(stmt, 6) != 0
+            let containerKey = sqlite3_column_text(stmt, 7).map { String(cString: $0) } ?? ""
+            let dur = sqlite3_column_double(stmt, 8)
+            let res = sqlite3_column_double(stmt, 9)
+            results.append(GlobalSearchHit(
+                id: "remote:\(sidStr):\(itemID)",
+                dirPath: "remote:\(sidStr)",
+                name: title,
+                source: .remote(
+                    serverID: serverUUID,
+                    serverName: serverName,
+                    serverKind: serverKind,
+                    itemID: itemID,
+                    subtitle: subtitle,
+                    isContainer: isContainer,
+                    containerKey: containerKey,
+                    duration: dur > 0 ? dur : nil,
+                    resumePos: res > 0 ? res : nil
+                )
+            ))
+        }
+        return results
+    }
 }
 
 /// Extracted @Observable store for browsing Jellyfin / Emby / Plex media servers directly inside the sidebar poster wall.
