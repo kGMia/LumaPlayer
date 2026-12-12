@@ -231,6 +231,38 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "    if (base.x + 1 < yW && base.y + 1 < yH)\n"
 "        outY.write((left1 ? origY : interpY).read(uint2(base.x + 1, base.y + 1)), uint2(base.x + 1, base.y + 1));\n"
 "    outUV.write((left0 ? origUV : interpUV).read(gid), gid);\n"
+"}\n"
+"\n"
+"// Edge-clamping GPU copy into an extended-pixel NV12/P010 buffer required by\n"
+"// VTLowLatencyFrameInterpolation when input surfaces lack macroblock padding.\n"
+"kernel void nv12PadCopy(\n"
+"    texture2d<float, access::read> srcY [[texture(0)]],\n"
+"    texture2d<float, access::read> srcUV [[texture(1)]],\n"
+"    texture2d<float, access::write> dstY [[texture(2)]],\n"
+"    texture2d<float, access::write> dstUV [[texture(3)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    uint dstYW = dstY.get_width();\n"
+"    uint dstYH = dstY.get_height();\n"
+"    uint srcMaxX = srcY.get_width() - 1u;\n"
+"    uint srcMaxY = srcY.get_height() - 1u;\n"
+"    uint2 base = gid << 1;\n"
+"    for (uint dy = 0; dy < 2; dy++) {\n"
+"        uint py = base.y + dy;\n"
+"        if (py >= dstYH) continue;\n"
+"        uint sy = min(py, srcMaxY);\n"
+"        for (uint dx = 0; dx < 2; dx++) {\n"
+"            uint px = base.x + dx;\n"
+"            if (px >= dstYW) continue;\n"
+"            dstY.write(srcY.read(uint2(min(px, srcMaxX), sy)), uint2(px, py));\n"
+"        }\n"
+"    }\n"
+"    uint dstUVW = dstUV.get_width();\n"
+"    uint dstUVH = dstUV.get_height();\n"
+"    if (gid.x < dstUVW && gid.y < dstUVH) {\n"
+"        uint uvMaxX = srcUV.get_width() - 1u;\n"
+"        uint uvMaxY = srcUV.get_height() - 1u;\n"
+"        dstUV.write(srcUV.read(uint2(min(gid.x, uvMaxX), min(gid.y, uvMaxY))), gid);\n"
+"    }\n"
 "}\n";
 
 @interface AppleMetalBridge : NSObject
@@ -240,6 +272,7 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 @property (nonatomic, strong) id<MTLComputePipelineState> rgbaToNV12;
 @property (nonatomic, strong) id<MTLComputePipelineState> rgbaSplitToNV12;
 @property (nonatomic, strong) id<MTLComputePipelineState> nv12SplitCopy;
+@property (nonatomic, strong) id<MTLComputePipelineState> nv12PadCopy;
 @end
 
 @implementation AppleMetalBridge
@@ -259,13 +292,15 @@ static NSString *const kFRCConvertShaderSource = @"\n"
         id<MTLFunction> f2 = [lib newFunctionWithName:@"rgba16FToNV12Fused"];
         id<MTLFunction> f3 = [lib newFunctionWithName:@"rgba16FSplitToNV12Fused"];
         id<MTLFunction> f4 = [lib newFunctionWithName:@"nv12SplitCopy"];
-        if (!f1 || !f2 || !f3 || !f4) return;
+        id<MTLFunction> f5 = [lib newFunctionWithName:@"nv12PadCopy"];
+        if (!f1 || !f2 || !f3 || !f4 || !f5) return;
         id<MTLComputePipelineState> p1 = [dev newComputePipelineStateWithFunction:f1 error:&err];
         id<MTLComputePipelineState> p2 = [dev newComputePipelineStateWithFunction:f2 error:&err];
         id<MTLComputePipelineState> p3 = [dev newComputePipelineStateWithFunction:f3 error:&err];
         id<MTLComputePipelineState> p4 = [dev newComputePipelineStateWithFunction:f4 error:&err];
+        id<MTLComputePipelineState> p5 = [dev newComputePipelineStateWithFunction:f5 error:&err];
         id<MTLCommandQueue> q = [dev newCommandQueue];
-        if (!p1 || !p2 || !p3 || !p4 || !q) {
+        if (!p1 || !p2 || !p3 || !p4 || !p5 || !q) {
             NSLog(@"IIVE Apple Metal pipeline creation failed: %@", err);
             return;
         }
@@ -276,6 +311,7 @@ static NSString *const kFRCConvertShaderSource = @"\n"
         b.rgbaToNV12 = p2;
         b.rgbaSplitToNV12 = p3;
         b.nv12SplitCopy = p4;
+        b.nv12PadCopy = p5;
         instance = b;
     });
     return instance;
@@ -320,6 +356,9 @@ static void iive_apple_prewarm_metal(void) {
 @property CVMetalTextureCacheRef textureCache;
 @property CVPixelBufferRef cachedNV12;
 @property CVPixelBufferRef cachedRGBA;
+@property CVPixelBufferRef cachedPaddedNV12;
+@property size_t reqExtRight;
+@property size_t reqExtBottom;
 @property BOOL timingValid;
 @property double lastGpuMs;
 @property double lastWaitMs;
@@ -418,6 +457,7 @@ static void park_warm_engine(AppleEngine *engine) {
     [_processor endSession];
     if (_cachedNV12) CFRelease(_cachedNV12);
     if (_cachedRGBA) CFRelease(_cachedRGBA);
+    if (_cachedPaddedNV12) CFRelease(_cachedPaddedNV12);
     if (_textureCache) CFRelease(_textureCache);
     if (_frcInputs) CFRelease(_frcInputs);
     if (_frcOutputs) CFRelease(_frcOutputs);
@@ -753,6 +793,67 @@ static BOOL encodeNV12SplitCopy(AppleMetalBridge *bridge,
     return ok;
 }
 
+static BOOL hasRequiredExtendedPixels(AppleEngine *engine, CVPixelBufferRef buf) {
+    if (!buf) return NO;
+    if (engine.reqExtRight == 0 && engine.reqExtBottom == 0) return YES;
+    size_t extL = 0, extR = 0, extT = 0, extB = 0;
+    CVPixelBufferGetExtendedPixels(buf, &extL, &extR, &extT, &extB);
+    return (extR >= engine.reqExtRight) && (extB >= engine.reqExtBottom);
+}
+
+static CVMetalTextureCacheRef ensureEngineTextureCache(AppleEngine *engine, AppleMetalBridge *bridge) {
+    if (engine.textureCache) return engine.textureCache;
+    if (!bridge) return NULL;
+    CVMetalTextureCacheRef cache = NULL;
+    if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, bridge.device, NULL, &cache) == kCVReturnSuccess && cache) {
+        engine.textureCache = cache;
+    }
+    return engine.textureCache;
+}
+
+static BOOL encodeNV12PadCopy(AppleMetalBridge *bridge,
+                              CVMetalTextureCacheRef cache,
+                              id<MTLCommandBuffer> cmd,
+                              CVPixelBufferRef srcYUV,
+                              CVPixelBufferRef dstYUV) {
+    if (!bridge || !cache || !cmd || !srcYUV || !dstYUV) return NO;
+    size_t srcW = CVPixelBufferGetWidth(srcYUV);
+    size_t srcH = CVPixelBufferGetHeight(srcYUV);
+    size_t srcUVW = CVPixelBufferGetWidthOfPlane(srcYUV, 1);
+    size_t srcUVH = CVPixelBufferGetHeightOfPlane(srcYUV, 1);
+    size_t extL = 0, extR = 0, extT = 0, extB = 0;
+    CVPixelBufferGetExtendedPixels(dstYUV, &extL, &extR, &extT, &extB);
+    size_t dstW = CVPixelBufferGetWidth(dstYUV) + extR;
+    size_t dstH = CVPixelBufferGetHeight(dstYUV) + extB;
+    size_t dstUVW = CVPixelBufferGetWidthOfPlane(dstYUV, 1) + (extR / 2);
+    size_t dstUVH = CVPixelBufferGetHeightOfPlane(dstYUV, 1) + (extB / 2);
+    BOOL is10Bit = (CVPixelBufferGetPixelFormatType(dstYUV) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    MTLPixelFormat yFmt = is10Bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+    MTLPixelFormat uvFmt = is10Bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+    CVMetalTextureRef sY = NULL, sUV = NULL, dY = NULL, dUV = NULL;
+    BOOL ok = (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, srcYUV, NULL, yFmt, srcW, srcH, 0, &sY) == kCVReturnSuccess &&
+               CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, srcYUV, NULL, uvFmt, srcUVW, srcUVH, 1, &sUV) == kCVReturnSuccess &&
+               CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, dstYUV, NULL, yFmt, dstW, dstH, 0, &dY) == kCVReturnSuccess &&
+               CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, dstYUV, NULL, uvFmt, dstUVW, dstUVH, 1, &dUV) == kCVReturnSuccess);
+    if (ok) {
+        size_t gridW = MAX(dstUVW, (dstW + 1) / 2);
+        size_t gridH = MAX(dstUVH, (dstH + 1) / 2);
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:bridge.nv12PadCopy];
+        [enc setTexture:CVMetalTextureGetTexture(sY) atIndex:0];
+        [enc setTexture:CVMetalTextureGetTexture(sUV) atIndex:1];
+        [enc setTexture:CVMetalTextureGetTexture(dY) atIndex:2];
+        [enc setTexture:CVMetalTextureGetTexture(dUV) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(gridW, gridH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+    }
+    if (sY) CFRelease(sY);
+    if (sUV) CFRelease(sUV);
+    if (dY) CFRelease(dY);
+    if (dUV) CFRelease(dUV);
+    return ok;
+}
+
 static void *create_apple_engine(int w, int h, int fi, float scale, int multiplier, int quality, BOOL is10Bit) { @autoreleasepool {
     id<VTFrameProcessorConfiguration> config = nil;
     int mult = (multiplier == 4) ? 4 : 2;
@@ -869,7 +970,10 @@ static void *create_apple_engine(int w, int h, int fi, float scale, int multipli
         engine.frcInputs = frcIn;
         engine.frcOutputs = frcOut;
     } else {
-        engine.inputPoolAttrs = withMetalCompatibility(config.sourcePixelBufferAttributes);
+        NSDictionary *srcAttrs = config.sourcePixelBufferAttributes;
+        engine.reqExtRight = [srcAttrs[(NSString *)kCVPixelBufferExtendedPixelsRightKey] unsignedLongValue];
+        engine.reqExtBottom = [srcAttrs[(NSString *)kCVPixelBufferExtendedPixelsBottomKey] unsignedLongValue];
+        engine.inputPoolAttrs = withMetalCompatibility(srcAttrs);
         engine.outputPoolAttrs = withMetalCompatibility(config.destinationPixelBufferAttributes);
         engine.outputPoolMaxAge = 0.25;
         if (!ensureOutputPool(engine)) return NULL;
@@ -1084,9 +1188,13 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
     CVPixelBufferRef procPrev = previous;
     CVPixelBufferRef ownedCurrRGBA = NULL;
     CVPixelBufferRef ownedPrevRGBA = NULL;
+    CVPixelBufferRef ownedCurrPad = NULL;
+    CVPixelBufferRef ownedPrevPad = NULL;
     CVPixelBufferPoolRef destPool = engine.usesRGBA16F ? engine.frcOutputs : engine.outputs;
     BOOL prevCached = NO;
-    AppleMetalBridge *bridge = (engine.usesRGBA16F || wantSplit) ? [AppleMetalBridge shared] : nil;
+    BOOL prevCompliant = engine.usesRGBA16F || hasRequiredExtendedPixels(engine, previous);
+    BOOL currCompliant = engine.usesRGBA16F || hasRequiredExtendedPixels(engine, current);
+    AppleMetalBridge *bridge = (engine.usesRGBA16F || wantSplit || !prevCompliant || !currCompliant) ? [AppleMetalBridge shared] : nil;
 
     if (engine.usesRGBA16F) {
         if (!bridge || !engine.textureCache) return 0;
@@ -1106,6 +1214,53 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
         procCurr = ownedCurrRGBA;
         CVBufferPropagateAttachments(previous, procPrev);
         CVBufferPropagateAttachments(current, procCurr);
+    } else if (!prevCompliant || !currCompliant) {
+        CVPixelBufferPoolRef inPool = ensureInputPool(engine);
+        CVMetalTextureCacheRef cache = ensureEngineTextureCache(engine, bridge);
+        if (!bridge || !inPool || !cache) return 0;
+        BOOL prevPadCached = (!prevCompliant && engine.cachedNV12 == previous && engine.cachedPaddedNV12 != NULL);
+        if (!prevCompliant) {
+            if (prevPadCached) {
+                procPrev = engine.cachedPaddedNV12;
+            } else {
+                if (CVPixelBufferPoolCreatePixelBuffer(NULL, inPool, &ownedPrevPad) != kCVReturnSuccess || !ownedPrevPad) {
+                    return 0;
+                }
+                CVBufferPropagateAttachments(previous, ownedPrevPad);
+                procPrev = ownedPrevPad;
+            }
+        }
+        if (!currCompliant) {
+            if (current == previous && procPrev != previous) {
+                ownedCurrPad = CVPixelBufferRetain(procPrev);
+                procCurr = ownedCurrPad;
+            } else {
+                if (CVPixelBufferPoolCreatePixelBuffer(NULL, inPool, &ownedCurrPad) != kCVReturnSuccess || !ownedCurrPad) {
+                    if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+                    return 0;
+                }
+                CVBufferPropagateAttachments(current, ownedCurrPad);
+                procCurr = ownedCurrPad;
+            }
+        }
+        BOOL needPrevCopy = (!prevCompliant && !prevPadCached);
+        BOOL needCurrCopy = (!currCompliant && !(current == previous && !prevCompliant));
+        if (needPrevCopy || needCurrCopy) {
+            id<MTLCommandBuffer> padCmd = [bridge.queue commandBuffer];
+            BOOL padOK = (padCmd != nil);
+            if (padOK && needPrevCopy) padOK = encodeNV12PadCopy(bridge, cache, padCmd, previous, procPrev);
+            if (padOK && needCurrCopy) padOK = encodeNV12PadCopy(bridge, cache, padCmd, current, procCurr);
+            if (padOK) {
+                [padCmd commit];
+                [padCmd waitUntilCompleted];
+                padOK = (padCmd.status == MTLCommandBufferStatusCompleted && !padCmd.error);
+            }
+            if (!padOK) {
+                if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+                if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
+                return 0;
+            }
+        }
     }
 
     CVPixelBufferRef bufs[IIVE_MAX_FI_OUTS] = {0};
@@ -1116,6 +1271,8 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
             for (int j = 0; j < i; j++) if (bufs[j]) CVPixelBufferRelease(bufs[j]);
             if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
             if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+            if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+            if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
             return 0;
         }
         double frac = (double)(i + 1) / (double)phaseDenom;
@@ -1153,6 +1310,8 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
         for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
         if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
         if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+        if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+        if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
         return 0;
     }
 
@@ -1241,8 +1400,19 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
     if (![engine.processor processWithParameters:parameters error:&error]) {
         NSLog(@"IIVE Apple FI frame failed: %@", error);
         for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
+        if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+        if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
         return 0;
     }
+    if (!currCompliant && ownedCurrPad) {
+        if (engine.cachedNV12) CFRelease(engine.cachedNV12);
+        if (engine.cachedPaddedNV12) CFRelease(engine.cachedPaddedNV12);
+        engine.cachedNV12 = CVPixelBufferRetain(current);
+        engine.cachedPaddedNV12 = ownedCurrPad;
+        ownedCurrPad = NULL;
+    }
+    if (ownedPrevPad) { CVPixelBufferRelease(ownedPrevPad); ownedPrevPad = NULL; }
+    if (ownedCurrPad) { CVPixelBufferRelease(ownedCurrPad); ownedCurrPad = NULL; }
     CVPixelBufferRef selected[IIVE_MAX_FI_OUTS] = {0};
     BOOL used[IIVE_MAX_FI_OUTS] = {0};
     for (int i = 0; i < reqCount; i++) {
@@ -1391,8 +1561,13 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
     CVPixelBufferRef procPrev = previous;
     CVPixelBufferRef ownedCurrRGBA = NULL;
     CVPixelBufferRef ownedPrevRGBA = NULL;
+    CVPixelBufferRef ownedCurrPad = NULL;
+    CVPixelBufferRef ownedPrevPad = NULL;
     CVPixelBufferPoolRef destPool = engine.usesRGBA16F ? engine.frcOutputs : engine.outputs;
     BOOL prevCached = NO;
+    BOOL prevPadCached = NO;
+    BOOL prevCompliant = engine.usesRGBA16F || hasRequiredExtendedPixels(engine, previous);
+    BOOL currCompliant = engine.usesRGBA16F || hasRequiredExtendedPixels(engine, current);
 
     if (engine.usesRGBA16F) {
         if (!engine.textureCache) return 0;
@@ -1412,6 +1587,34 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
         procCurr = ownedCurrRGBA;
         CVBufferPropagateAttachments(previous, procPrev);
         CVBufferPropagateAttachments(current, procCurr);
+    } else if (!prevCompliant || !currCompliant) {
+        CVPixelBufferPoolRef inPool = ensureInputPool(engine);
+        if (!inPool || !ensureEngineTextureCache(engine, bridge)) return 0;
+        prevPadCached = (!prevCompliant && engine.cachedNV12 == previous && engine.cachedPaddedNV12 != NULL);
+        if (!prevCompliant) {
+            if (prevPadCached) {
+                procPrev = engine.cachedPaddedNV12;
+            } else {
+                if (CVPixelBufferPoolCreatePixelBuffer(NULL, inPool, &ownedPrevPad) != kCVReturnSuccess || !ownedPrevPad) {
+                    return 0;
+                }
+                CVBufferPropagateAttachments(previous, ownedPrevPad);
+                procPrev = ownedPrevPad;
+            }
+        }
+        if (!currCompliant) {
+            if (current == previous && procPrev != previous) {
+                ownedCurrPad = CVPixelBufferRetain(procPrev);
+                procCurr = ownedCurrPad;
+            } else {
+                if (CVPixelBufferPoolCreatePixelBuffer(NULL, inPool, &ownedCurrPad) != kCVReturnSuccess || !ownedCurrPad) {
+                    if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+                    return 0;
+                }
+                CVBufferPropagateAttachments(current, ownedCurrPad);
+                procCurr = ownedCurrPad;
+            }
+        }
     }
 
     CVPixelBufferRef bufs[IIVE_MAX_FI_OUTS] = {0};
@@ -1422,6 +1625,8 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
             for (int j = 0; j < i; j++) if (bufs[j]) CVPixelBufferRelease(bufs[j]);
             if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
             if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+            if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+            if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
             return 0;
         }
         double frac = (double)(i + 1) / (double)phaseDenom;
@@ -1459,6 +1664,8 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
         for (int i = 0; i < genCount; i++) if (bufs[i]) CVPixelBufferRelease(bufs[i]);
         if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
         if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+        if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+        if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
         return 0;
     }
 
@@ -1483,6 +1690,13 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
         }
         if (ok) {
             ok = encodeNV12ToRGBA16F(bridge, engine.textureCache, cmd, current, procCurr, matrixCode);
+        }
+    } else if (ok && (!prevCompliant || !currCompliant)) {
+        if (!prevCompliant && !prevPadCached) {
+            ok = encodeNV12PadCopy(bridge, engine.textureCache, cmd, previous, procPrev);
+        }
+        if (ok && !currCompliant && !(current == previous && !prevCompliant)) {
+            ok = encodeNV12PadCopy(bridge, engine.textureCache, cmd, current, procCurr);
         }
     }
     if (ok) {
@@ -1532,6 +1746,8 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
         for (int i = 0; i < reqCount; i++) if (srOuts[i]) CVPixelBufferRelease(srOuts[i]);
         if (ownedPrevRGBA) CVPixelBufferRelease(ownedPrevRGBA);
         if (ownedCurrRGBA) CVPixelBufferRelease(ownedCurrRGBA);
+        if (ownedPrevPad) CVPixelBufferRelease(ownedPrevPad);
+        if (ownedCurrPad) CVPixelBufferRelease(ownedCurrPad);
         return 0;
     }
     if (engine.usesRGBA16F) {
@@ -1541,6 +1757,16 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
         engine.cachedRGBA = ownedCurrRGBA;
         ownedCurrRGBA = NULL;
         if (ownedPrevRGBA) { CVPixelBufferRelease(ownedPrevRGBA); ownedPrevRGBA = NULL; }
+    } else {
+        if (!currCompliant && ownedCurrPad) {
+            if (engine.cachedNV12) CFRelease(engine.cachedNV12);
+            if (engine.cachedPaddedNV12) CFRelease(engine.cachedPaddedNV12);
+            engine.cachedNV12 = CVPixelBufferRetain(current);
+            engine.cachedPaddedNV12 = ownedCurrPad;
+            ownedCurrPad = NULL;
+        }
+        if (ownedPrevPad) { CVPixelBufferRelease(ownedPrevPad); ownedPrevPad = NULL; }
+        if (ownedCurrPad) { CVPixelBufferRelease(ownedCurrPad); ownedCurrPad = NULL; }
     }
     engine.hasSubmitted = YES;
     engine.processedPairs++;
@@ -1667,6 +1893,7 @@ void iive_apple_trim(void *handle) {
     engine.mfxOutTex = nil;
     if (engine.cachedNV12) { CFRelease(engine.cachedNV12); engine.cachedNV12 = NULL; }
     if (engine.cachedRGBA) { CFRelease(engine.cachedRGBA); engine.cachedRGBA = NULL; }
+    if (engine.cachedPaddedNV12) { CFRelease(engine.cachedPaddedNV12); engine.cachedPaddedNV12 = NULL; }
     if (engine.textureCache) CVMetalTextureCacheFlush(engine.textureCache, 0);
     if (engine.frcInputs) CVPixelBufferPoolFlush(engine.frcInputs, kCVPixelBufferPoolFlushExcessBuffers);
     if (engine.frcOutputs) CVPixelBufferPoolFlush(engine.frcOutputs, kCVPixelBufferPoolFlushExcessBuffers);

@@ -221,18 +221,22 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
 }
 static CVPixelBufferRef convert_input_scaled(struct engine *e, struct mp_image *img, int target_w, int target_h) {
     e->input_left = false;
-    CVPixelBufferRef pixels = iive_fsr_input(e->stream);
+    CVPixelBufferRef pixels = e->is_10bit ? iive_fsr_input_10bit(e->stream) : iive_fsr_input(e->stream);
     if (!pixels) return NULL;
     e->copied_inputs++;
-    e->input_surface = "pre-downscaled";
+    e->input_surface = e->is_10bit ? "pre-downscaled-p010" : "pre-downscaled";
     if (CVPixelBufferLockBaseAddress(pixels, 0)) { CVPixelBufferRelease(pixels); return NULL; }
     struct mp_image view = {0};
-    mp_image_setfmt(&view, IMGFMT_NV12);
+    mp_image_setfmt(&view, e->is_10bit ? IMGFMT_P010 : IMGFMT_NV12);
     mp_image_set_size(&view, target_w, target_h);
     view.params.color = img->params.color;
     view.params.repr = img->params.repr;
     view.params.chroma_location = PL_CHROMA_CENTER;
-    view.params.repr.sys = PL_COLOR_SYSTEM_BT_709;
+    if (e->is_10bit) {
+        if (view.params.repr.sys == PL_COLOR_SYSTEM_UNKNOWN || view.params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) view.params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+    } else {
+        view.params.repr.sys = PL_COLOR_SYSTEM_BT_709;
+    }
     view.params.repr.levels = PL_COLOR_LEVELS_LIMITED;
     for (int i = 0; i < 2; i++) {
         view.planes[i] = CVPixelBufferGetBaseAddressOfPlane(pixels, i);
@@ -242,9 +246,18 @@ static CVPixelBufferRef convert_input_scaled(struct engine *e, struct mp_image *
     mp_image_unref_data(&view);
     CVPixelBufferUnlockBaseAddress(pixels, 0);
     if (result < 0) { CVPixelBufferRelease(pixels); return NULL; }
-    CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    if (e->is_10bit) {
+        CFStringRef cvMat = (img->params.repr.sys == PL_COLOR_SYSTEM_BT_709) ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_2020;
+        CFStringRef cvPrim = (img->params.color.primaries == PL_COLOR_PRIM_DISPLAY_P3) ? kCVImageBufferColorPrimaries_P3_D65 : (img->params.color.primaries == PL_COLOR_PRIM_BT_709 ? kCVImageBufferColorPrimaries_ITU_R_709_2 : kCVImageBufferColorPrimaries_ITU_R_2020);
+        CFStringRef cvTrc = (img->params.color.transfer == PL_COLOR_TRC_HLG) ? kCVImageBufferTransferFunction_ITU_R_2100_HLG : kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
+        CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, cvMat, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, cvPrim, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, cvTrc, kCVAttachmentMode_ShouldPropagate);
+    } else {
+        CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    }
     CVBufferSetAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
     return pixels;
 }
@@ -376,7 +389,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     int mult = (fi && o->factor == 4) ? 4 : 2;
     struct mp_image *img=frame.data;bool usable=supported(img,fi,e->mode,o->dv8);
     bool use_hdr_p010 = (fi || is_mfx || is_fsr) && (img->params.color.transfer == PL_COLOR_TRC_PQ || img->params.color.transfer == PL_COLOR_TRC_HLG);
-    bool use_pre = (is_fsr && !use_hdr_p010 && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
+    bool use_pre = (is_fsr && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
     int sr_w = use_pre ? o->pre_w : img->w;
     int sr_h = use_pre ? o->pre_h : img->h;
     if((e->stream || e->sr_stream || e->previous) && (img->w!=e->width || img->h!=e->height || sr_w!=e->sr_w || sr_h!=e->sr_h || use_hdr_p010!=e->is_10bit || !usable ||
@@ -562,8 +575,15 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             } else {
                 if(is_fsr && use_pre && split > 0.001f) {
                     bool orig_left = false;
-                    CVPixelBufferRef orig_pb = iive_surface_acquire(img);
-                    if (!orig_pb) orig_pb = iive_surface_acquire_fsr_nv12(img, &orig_left);
+                    CVPixelBufferRef orig_pb = NULL;
+                    if (e->is_10bit) {
+                        orig_pb = iive_surface_acquire_hdr_p010_ex(img, e->allow_dv8);
+                        if (!orig_pb) orig_pb = iive_surface_acquire_fsr_p010(img, &orig_left);
+                        else orig_left = (img->params.chroma_location == PL_CHROMA_LEFT);
+                    } else {
+                        orig_pb = iive_surface_acquire(img);
+                        if (!orig_pb) orig_pb = iive_surface_acquire_fsr_nv12(img, &orig_left);
+                    }
                     pixels = iive_fsr_process_split_orig(e->stream, input, orig_pb, e->input_left, orig_left, split);
                     if (orig_pb) CVPixelBufferRelease(orig_pb);
                 } else {
