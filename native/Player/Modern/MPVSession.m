@@ -104,7 +104,7 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     dispatch_source_t _interactionTimer;
     NSString *_scrubPath, *_splitPath;
     BOOL _scrubResume, _scrubDirty, _splitDirty, _interactionWaiting;
-    double _scrubTarget, _splitTarget, _lastShaderSplit, _interactionIssuedAt, _interactionLastDispatch;
+    double _scrubTarget, _splitTarget, _lastShaderSplit, _rifeDRBATarget, _interactionIssuedAt, _interactionLastDispatch;
     double _splitUpdatedAt, _splitPendingSince;
     uint64_t _splitRefreshSeeks;
     _Atomic(uint64_t) _splitGeneration;
@@ -568,6 +568,20 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
         if ([self->_scrubPath isEqual:path]) [self endScrubRestoringPlayback:YES];
     });
 }
+- (void)setRifeDRBA:(double)strength {
+    if (_closed) return;
+    double clamped = fmax(0.0, fmin(1.0, strength));
+    dispatch_async(_queue, ^{
+        self->_rifeDRBATarget = clamped;
+        if (!self->_mpv || !self->_fileLoaded) return;
+        for (NSString *filter in self->_filters) {
+            if ([filter containsString:@"iive-rife"]) {
+                [self send:@[@"vf-command", @"iive-rife", @"drba", [NSString stringWithFormat:@"%.2f", clamped]]];
+                break;
+            }
+        }
+    });
+}
 - (void)updateSplit:(double)ratio expectedPath:(NSString *)path {
     if (_closed || !isfinite(ratio) || ratio<0 || ratio>1) return;
     uint64_t generation=atomic_fetch_add_explicit(&_splitGeneration,1,memory_order_relaxed)+1;
@@ -925,6 +939,15 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
         }
         self->_restoreRemote=NO;
         if(ok) for(NSString *key in effective) {
+            if ([key isEqualToString:@"sub-file"] || [key isEqualToString:@"sub-files"] ||
+                [key isEqualToString:@"audio-file"] || [key isEqualToString:@"audio-files"]) {
+                NSString *listKey = [key hasPrefix:@"sub"] ? @"file-local-options/sub-files" : @"file-local-options/audio-files";
+                mpv_node item = { .format = MPV_FORMAT_STRING, .u.string = (char *)effective[key].UTF8String };
+                mpv_node_list list = { .num = 1, .values = &item, .keys = NULL };
+                mpv_node arrNode = { .format = MPV_FORMAT_NODE_ARRAY, .u.list = &list };
+                if (mpv_set_property(self->_mpv, listKey.UTF8String, MPV_FORMAT_NODE, &arrNode) < 0) ok = NO;
+                continue;
+            }
             NSString *prop=[@"file-local-options/" stringByAppendingString:key];
             if(mpv_set_property_string(self->_mpv,prop.UTF8String,effective[key].UTF8String)<0)ok=NO;
         }
@@ -1169,6 +1192,14 @@ static BOOL iiveShadersSupportSplit(NSArray<NSString *> *shaders) {
             self->_switchTiming.vf_rebuilds++;
             self->_filters=[filters copy];self->_lastSpeed=0;
             self->_observed[@"vf"]=[self property:@"vf"];
+            if (self->_rifeDRBATarget > 0.0005) {
+                for (NSString *filter in filters) {
+                    if ([filter containsString:@"iive-rife"]) {
+                        [self send:@[@"vf-command", @"iive-rife", @"drba", [NSString stringWithFormat:@"%.2f", self->_rifeDRBATarget]]];
+                        break;
+                    }
+                }
+            }
             // Seamless attach while playing: only issue an exact refresh seek when paused
             // so live playback never suffers a pause + GOP re-decode stall on first frame.
             if(isPaused) {

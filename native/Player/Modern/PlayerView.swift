@@ -162,6 +162,10 @@ struct PlayerView: View {
         model.inspector && !model.miniPlayer
     }
 
+    private var isAnyChromeVisible: Bool {
+        !model.hasActiveMediaSession || controlsVisible || topBarVisible || showOverlaySidebar || model.quickSettings || model.queuePopover || model.miniPlayer
+    }
+
     private var shouldShowToolbar: Bool {
         if model.miniPlayer { return false }
         // Keep native toolbar items installed throughout fullscreen. The system's
@@ -344,11 +348,15 @@ struct PlayerView: View {
         .background(PlayerWindowBridge(model: model).frame(width: 0, height: 0))
         .onAppear {
             model.onCanvasSingleClick = { handleSingleClick() }
+            model.setChromeVisible(isAnyChromeVisible)
             if !UserDefaults.standard.bool(forKey: "hasCompletedOnboarding"),
                !model.loaded,
                ProcessInfo.processInfo.arguments.count <= 1 {
                 model.showOnboarding = true
             }
+        }
+        .onChange(of: isAnyChromeVisible) { _, visible in
+            model.setChromeVisible(visible)
         }
         .onContinuousHover { phase in
             switch phase {

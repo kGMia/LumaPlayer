@@ -26,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)previewScrubTo:(double)seconds expectedPath:(NSString *)path NS_SWIFT_NAME(previewScrub(to:expectedPath:));
 - (void)cancelScrubForPath:(NSString *)path NS_SWIFT_NAME(cancelScrub(forPath:));
 - (void)updateSplit:(double)ratio expectedPath:(NSString *)path NS_SWIFT_NAME(updateSplit(_:expectedPath:));
+- (void)setRifeDRBA:(double)strength NS_SWIFT_NAME(setRifeDRBA(_:));
 - (void)saveFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveSourceFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveHDRFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;

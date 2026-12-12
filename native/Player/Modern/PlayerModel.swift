@@ -279,9 +279,7 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var systemHDRActive = false {
         didSet {
             if oldValue != systemHDRActive {
-                let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
-                videoView?.setLuminanceSamplingEnabled(sampleLuma)
-                session?.setLuminanceSamplingEnabled(sampleLuma)
+                syncLuminanceSampling()
                 applyColorProfile()
             }
         }
@@ -356,11 +354,20 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var hasMotionVideo = false {
         didSet {
             menuState.sync(from: self)
-            let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
-            videoView?.setLuminanceSamplingEnabled(sampleLuma)
-            session?.setLuminanceSamplingEnabled(sampleLuma)
+            syncLuminanceSampling()
             if !hasMotionVideo { adaptiveLightGlass = false }
         }
+    }
+    private(set) var chromeVisible = true
+    func setChromeVisible(_ visible: Bool) {
+        guard chromeVisible != visible else { return }
+        chromeVisible = visible
+        syncLuminanceSampling()
+    }
+    private func syncLuminanceSampling() {
+        let sampleLuma = chromeVisible && !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
+        videoView?.setLuminanceSamplingEnabled(sampleLuma)
+        session?.setLuminanceSamplingEnabled(sampleLuma)
     }
     @Published var audioArtist = ""
     @Published var audioAlbum = ""
@@ -377,6 +384,8 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var showOnboarding = false
     let offlineExport = EnhancedOfflineExporter()
     var activeAppliedFilters: [String] = []
+    var activeAppliedShaders: [String] = []
+    var lastAppliedRifeDRBA: Double = -1.0
     @Published var networkBuffering = false
     @Published var networkReconnecting = false
     @Published var networkRetryAvailable = false
@@ -784,10 +793,14 @@ struct MediaTrack: Identifiable, Equatable {
             if preferencesReady { configure() }
         }
     }
-    @Published var rifeAnimeDRBA = UserDefaults.standard.bool(forKey: "rifeAnimeDRBA") {
+    @Published var rifeDRBAMode: String = {
+        let d = UserDefaults.standard
+        if let v = d.string(forKey: "rifeDRBAMode"), ["auto", "on", "off"].contains(v) { return v }
+        return d.bool(forKey: "rifeAnimeDRBA") ? "on" : "auto"
+    }() {
         didSet {
-            defaults.set(rifeAnimeDRBA, forKey: "rifeAnimeDRBA")
-            if preferencesReady { configure() }
+            defaults.set(rifeDRBAMode, forKey: "rifeDRBAMode")
+            if preferencesReady { apply(); broadcastSharedSettings() }
         }
     }
     @Published var autoDownsampleLowEffectiveSource = UserDefaults.standard.bool(forKey: "autoDownsampleLowEffectiveSource") {
@@ -961,9 +974,7 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var chromeTheme = UserDefaults.standard.string(forKey: "chromeTheme") ?? "dark" {
         didSet {
             UserDefaults.standard.set(chromeTheme, forKey: "chromeTheme")
-            let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
-            videoView?.setLuminanceSamplingEnabled(sampleLuma)
-            session?.setLuminanceSamplingEnabled(sampleLuma)
+            syncLuminanceSampling()
             applyMiniWindowAppearance()
             broadcastSharedSettings()
         }
@@ -1293,8 +1304,8 @@ struct MediaTrack: Identifiable, Equatable {
         if fiMaximumHeight != nextFIMaxH { fiMaximumHeight = nextFIMaxH; enhancementChanged = true }
         let nextAnimeDecimate = defaults.bool(forKey: "animeAdaptiveDecimation")
         if animeAdaptiveDecimation != nextAnimeDecimate { animeAdaptiveDecimation = nextAnimeDecimate; enhancementChanged = true }
-        let nextRifeDRBA = defaults.bool(forKey: "rifeAnimeDRBA")
-        if rifeAnimeDRBA != nextRifeDRBA { rifeAnimeDRBA = nextRifeDRBA; enhancementChanged = true }
+        let nextRifeDRBAMode = defaults.string(forKey: "rifeDRBAMode") ?? (defaults.bool(forKey: "rifeAnimeDRBA") ? "on" : "auto")
+        if ["auto", "on", "off"].contains(nextRifeDRBAMode), rifeDRBAMode != nextRifeDRBAMode { rifeDRBAMode = nextRifeDRBAMode; enhancementChanged = true }
         let nextAutoDownsample = defaults.bool(forKey: "autoDownsampleLowEffectiveSource")
         if autoDownsampleLowEffectiveSource != nextAutoDownsample { autoDownsampleLowEffectiveSource = nextAutoDownsample; enhancementChanged = true }
         if enhancementChanged { configure() }
@@ -1713,9 +1724,7 @@ struct MediaTrack: Identifiable, Equatable {
         applySubtitleAppearance()
         applyDecoder()
         applyMiniWindowAppearance()
-        let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
-        view.setLuminanceSamplingEnabled(sampleLuma)
-        session.setLuminanceSamplingEnabled(sampleLuma)
+        syncLuminanceSampling()
         if let pending = pendingRemote {
             pendingRemote = nil
             if pending.playNext { playNextRemoteBatch(pending.explicitItems ?? [pending.item], origin: pending.origin) }
@@ -2146,7 +2155,7 @@ struct MediaTrack: Identifiable, Equatable {
                              "fiMaximumFPS": fiMaximumFPS, "fiMaximumHeight": fiMaximumHeight] { defaults.set(value, forKey: key) }
         defaults.set(dynamicSRScale, forKey: "dynamicSRScale")
         defaults.set(animeAdaptiveDecimation, forKey: "animeAdaptiveDecimation")
-        defaults.set(rifeAnimeDRBA, forKey: "rifeAnimeDRBA")
+        defaults.set(rifeDRBAMode, forKey: "rifeDRBAMode")
         srScaleEligible = false; lastDynamicMetalFXScale = 0
         defaults.set(master, forKey: "master"); shaderFailed = false; unverifiedSamples = 0
         defaults.set(targetFPS, forKey: "fps"); defaults.set(appleFIFactor, forKey: "appleFIFactor"); defaults.set(appleFIQuality, forKey: "appleFIQuality"); defaults.set(automatic, forKey: "automatic")
@@ -2163,7 +2172,7 @@ struct MediaTrack: Identifiable, Equatable {
     }
     func resetActivationLimits() {
         preferencesReady = false
-        srMinimumScale = 1.3; dynamicSRScale = true; srMaximumHeight = 0; fiMaximumFPS = 30; fiMaximumHeight = 0; animeAdaptiveDecimation = false; rifeAnimeDRBA = false
+        srMinimumScale = 1.3; dynamicSRScale = true; srMaximumHeight = 0; fiMaximumFPS = 30; fiMaximumHeight = 0; animeAdaptiveDecimation = false; rifeDRBAMode = "auto"
         preferencesReady = true
         configure()
     }
@@ -2513,7 +2522,7 @@ struct MediaTrack: Identifiable, Equatable {
             lastAutoDebandValue = nil
             contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil
             contentTypeAnalysisPath = ""
-            contentTypeNFO = nil
+            contentTypeNFO = Self.makeNFOSignals(from: MediaNFOCache.shared.lookup(path).value)
             contentTypeVisualScore = nil
             if !autoProfileSummary.isEmpty { autoProfileSummary = "" }
             let savedOverride = playbackMemory.animeOverride(forScope: animeOverrideScopeKey(for: path))
@@ -2521,7 +2530,7 @@ struct MediaTrack: Identifiable, Equatable {
             if animeClassificationOverride != savedOverride { animeClassificationOverride = savedOverride }
             if detectedAnimeResult != .none { detectedAnimeResult = .none }
             startupQuietUntil = now + 0.65
-            fileEpoch = path; shaderFailed = false; unverifiedSamples = 0; fallback = false; badSamples = 0; settledSamples = 0; lastPlan = ""
+            fileEpoch = path; shaderFailed = false; unverifiedSamples = 0; fallback = false; badSamples = 0; settledSamples = 0; lastPlan = ""; lastAppliedRifeDRBA = -1.0
         }
         if !isTransientEmptySwitch, nextLoaded, let queuedMS = mediaServerQueueMetadata[nextPath] {
             if activeMediaServerPlayback?.streamURL != nextPath {
@@ -2682,6 +2691,11 @@ struct MediaTrack: Identifiable, Equatable {
                 }
             }
         }
+        if fi == "rife", fiEffectActive, lastAppliedRifeDRBA >= 0,
+           let reportedDRBA = Double(meta("iive-rife")["drba"] ?? ""),
+           abs(reportedDRBA - lastAppliedRifeDRBA) > 0.01 {
+            session?.setRifeDRBA(lastAppliedRifeDRBA)
+        }
         if let isRec = value["metrics-recording"] as? Bool {
             if recordingMetrics != isRec { recordingMetrics = isRec }
             let samples = (value["metrics-samples"] as? NSNumber)?.intValue ?? 0
@@ -2746,6 +2760,16 @@ struct MediaTrack: Identifiable, Equatable {
             studio: metadata.studio,
             plot: metadata.plot
         )
+    }
+
+    func applyRemoteNFOSignals(_ metadata: MediaNFOMetadata, forKey key: String) {
+        guard !key.isEmpty, let signals = Self.makeNFOSignals(from: metadata) else { return }
+        MediaNFOCache.shared.store(key, value: metadata)
+        guard path == key else { return }
+        contentTypeNFO = signals
+        lastAutoProfileKey = ""
+        applyAutoEnhancementProfileIfNeeded()
+        apply()
     }
 
     private func scheduleContentTypeAnalysisIfNeeded(for targetPath: String, duration targetDuration: Double) {
@@ -2978,7 +3002,7 @@ struct MediaTrack: Identifiable, Equatable {
             animeAdaptiveDecimation: animeAdaptiveDecimation,
             isAnimeSource: detectedAnimeResult.isAnime,
             autoEnhancementProfile: autoEnhancementProfile,
-            rifeDRBA: rifeAnimeDRBA,
+            rifeDRBAMode: rifeDRBAMode,
             autoDownsampleLowEffectiveSource: autoDownsampleLowEffectiveSource,
             effectiveSourceProfile: effectiveSourceProfile,
             deinterlaceMode: deinterlaceMode,
@@ -3022,13 +3046,19 @@ struct MediaTrack: Identifiable, Equatable {
         if fiEffectActive != output.fiEffectActive { fiEffectActive = output.fiEffectActive }
         if activeFIDisplayTag != output.activeFIDisplayTag { activeFIDisplayTag = output.activeFIDisplayTag }
         activeAppliedFilters = output.filters
+        activeAppliedShaders = output.shaders
         let plan = output.filters.joined(separator: ",") + "|" + output.shaders.joined(separator: ";")
         if plan != lastPlan {
             let currentEpoch = (telemetry.raw["media-epoch"] as? NSNumber)?.uint64Value ?? 0
             session?.applyFilters(output.filters, shaders: output.shaders, expectedEpoch: currentEpoch); lastPlan = plan; settledSamples = 0
+            lastAppliedRifeDRBA = -1.0
             if srCompare && supportsSplitComparison {
                 session?.updateSplit(srSplitRatio, expectedPath: path)
             }
+        }
+        if abs(output.rifeDRBAStrength - lastAppliedRifeDRBA) > 1e-4 {
+            session?.setRifeDRBA(output.rifeDRBAStrength)
+            lastAppliedRifeDRBA = output.rifeDRBAStrength
         }
         if lastDeinterlaceMode != deinterlaceMode {
             command(["set", "deinterlace", deinterlaceMode]); lastDeinterlaceMode = deinterlaceMode
@@ -3306,7 +3336,7 @@ struct MediaTrack: Identifiable, Equatable {
         transportArtwork = image
     }
 
-    func shutdown() { configureTask?.cancel(); configureTask = nil; applyTask?.cancel(); applyTask = nil; systemHDRPlayback.close(restoring: false); effectiveSourceTask?.cancel(); effectiveSourceTask = nil; effectiveSourceKey = ""; nextPrewarmTask?.cancel(); nextPrewarmTask = nil; nextPrewarmKey = ""; fsrPrewarmTask?.cancel(); fsrPrewarmTask = nil; fsrPrewarmKey = ""; contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil; contentTypeAnalysisPath = ""; contentTypeNFO = nil; contentTypeVisualScore = nil; effectiveSourceProfile = nil; effectiveSourceAnalyzing = false; preScaleActiveLabel = ""; preFPSActiveLabel = ""; srEffectActive = false; fiEffectActive = false; activeFIDisplayTag = ""; subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil; introOutroTask?.cancel(); introOutroTask = nil; introOutroRequestKey = ""; chapterAnalysisTask?.cancel(); chapterAnalysisTask = nil; chapterWriteTask?.cancel(); chapterWriteTask = nil; folderBatchTask?.cancel(); folderBatchTask = nil; folderBatchBusy = false; folderBatchPaused = false; folderBatchETA = ""; folderBatchItems = []; ManagedProcessRunner.terminateAll(); chapterAnalysisKey = ""; chapterAnalysisBusy = false; chapterWriteBusy = false; chapterAnalysisProgress = 0; chapterAnalysisEngineUsed = .native; chapterAnalysisAccuracyUsed = .balanced; chapterAnalysisStatus = ""; generatedChapters = []; chapterSummaries = [:]; tagRecommendationTask?.cancel(); tagRecommendationTask = nil; tagRecommendationKey = ""; tagRecommendationBusy = false; tagRecommendationProgress = 0; tagRecommendationEngineUsed = .native; tagRecommendationStatus = ""; recommendedTags = []; recommendedTagOverview = ""; selectedRecommendedTags = []; skipSegments = []; dismissedSkipSegmentIDs = []; autoSkippedSegmentIDs = []; mediaSwitch = MediaSwitchPresentation(); playbackGeometry.reset(); windowLifecycle.resetTransientState(); savePosition(isStopping: true); playbackActivity = .idle; resumeNotice = PlaybackResumeNotice(); resumedFrom = nil; remotePlaybackContext = nil; activeMediaServerPlayback = nil; mediaServerQueueMetadata.removeAll(); onMediaServerProgressUpdate = nil; networkResumeStatus = ""; localPreparationTask?.cancel(); localPreparationTask = nil; localMemoryContext = nil; networkBuffering = false; networkReconnecting = false; networkRetryAvailable = false; networkRetryAttempt = 0; remoteMetadataDeferred = false; metadataContinuity = PlaybackContinuityGate(); performanceContinuity = PlaybackContinuityGate(); remoteResolution?.cancel(); remoteResolution = nil; remoteEntries.removeAll(); pendingRemote = nil; streamResolving = false; streamResolveMessage = ""; pendingStreamChapters = nil; Task { await remoteMetadata.clear() }; mediaTitleNotice = MediaTitleNotice(); transportTitleHovered = false; transportTitle = ""; transportArtworkTask?.cancel(); transportArtworkTask = nil; transportArtworkPath = ""; transportArtwork = nil; mediaOpening = false; pendingNetwork = nil; showNetworkSheet = false; recordingMetrics = false; recordedMetricsSamples = 0; audioArtwork.clear(); audioOnly = false; hasMotionVideo = false; audioArtist = ""; audioAlbum = ""; cancelScrubbing(); seekPreviewTask?.cancel(); seekPreviewTask = nil; frameActions.close(); liveCaptions.stop(); liveCaptionPlacement = "off"; secondarySubtitleID = "no"; queuePopover = false; quickSettings = false; cancelFolderScan(); queueDateTask?.cancel(); customQueueOrder = []; queueDates = [:]; queueMembership = ""; queueDateMembership = ""; queueOrderRequest = ""; deferredSnapshot = nil; windowModes.prepareForShutdown(self); savePosition(); session?.shutdown(); fileDialogs.shutdown(); windowModes.resetAfterClose(self); session = nil; lastDecoderOption = ""; colorProfileTask?.cancel(); cachedPlaylist = nil; cachedChapters = nil; telemetry.reset(); timeline.reset(); enhancementWarming = false; loaded = false; adaptiveLightGlass = false; muted = false; queue = []; chapters = []; queueIndex = -1; path = ""; title = PlayerIdentity.displayName; paused = true; audioTracks = []; subtitles = []; audioID = "no"; subtitleID = "no"; srStatus = "Off"; fiStatus = "Off"; error = ""; skipResumePath = nil; lastAutoProfileKey = ""; lastAudioDeviceKey = ""; autoProfileSummary = ""; animeClassificationOverride = .auto; detectedAnimeResult = .none; lastPlan = ""; fileEpoch = ""; menuState.sync(from: self); nowPlaying.clear() }
+    func shutdown() { configureTask?.cancel(); configureTask = nil; applyTask?.cancel(); applyTask = nil; systemHDRPlayback.close(restoring: false); effectiveSourceTask?.cancel(); effectiveSourceTask = nil; effectiveSourceKey = ""; nextPrewarmTask?.cancel(); nextPrewarmTask = nil; nextPrewarmKey = ""; fsrPrewarmTask?.cancel(); fsrPrewarmTask = nil; fsrPrewarmKey = ""; contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil; contentTypeAnalysisPath = ""; contentTypeNFO = nil; contentTypeVisualScore = nil; effectiveSourceProfile = nil; effectiveSourceAnalyzing = false; preScaleActiveLabel = ""; preFPSActiveLabel = ""; srEffectActive = false; fiEffectActive = false; activeFIDisplayTag = ""; subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil; introOutroTask?.cancel(); introOutroTask = nil; introOutroRequestKey = ""; chapterAnalysisTask?.cancel(); chapterAnalysisTask = nil; chapterWriteTask?.cancel(); chapterWriteTask = nil; folderBatchTask?.cancel(); folderBatchTask = nil; folderBatchBusy = false; folderBatchPaused = false; folderBatchETA = ""; folderBatchItems = []; ManagedProcessRunner.terminateAll(); chapterAnalysisKey = ""; chapterAnalysisBusy = false; chapterWriteBusy = false; chapterAnalysisProgress = 0; chapterAnalysisEngineUsed = .native; chapterAnalysisAccuracyUsed = .balanced; chapterAnalysisStatus = ""; generatedChapters = []; chapterSummaries = [:]; tagRecommendationTask?.cancel(); tagRecommendationTask = nil; tagRecommendationKey = ""; tagRecommendationBusy = false; tagRecommendationProgress = 0; tagRecommendationEngineUsed = .native; tagRecommendationStatus = ""; recommendedTags = []; recommendedTagOverview = ""; selectedRecommendedTags = []; skipSegments = []; dismissedSkipSegmentIDs = []; autoSkippedSegmentIDs = []; mediaSwitch = MediaSwitchPresentation(); playbackGeometry.reset(); windowLifecycle.resetTransientState(); savePosition(isStopping: true); playbackActivity = .idle; resumeNotice = PlaybackResumeNotice(); resumedFrom = nil; remotePlaybackContext = nil; activeMediaServerPlayback = nil; mediaServerQueueMetadata.removeAll(); onMediaServerProgressUpdate = nil; networkResumeStatus = ""; localPreparationTask?.cancel(); localPreparationTask = nil; localMemoryContext = nil; networkBuffering = false; networkReconnecting = false; networkRetryAvailable = false; networkRetryAttempt = 0; remoteMetadataDeferred = false; metadataContinuity = PlaybackContinuityGate(); performanceContinuity = PlaybackContinuityGate(); remoteResolution?.cancel(); remoteResolution = nil; remoteEntries.removeAll(); pendingRemote = nil; streamResolving = false; streamResolveMessage = ""; pendingStreamChapters = nil; Task { await remoteMetadata.clear() }; mediaTitleNotice = MediaTitleNotice(); transportTitleHovered = false; transportTitle = ""; transportArtworkTask?.cancel(); transportArtworkTask = nil; transportArtworkPath = ""; transportArtwork = nil; mediaOpening = false; pendingNetwork = nil; showNetworkSheet = false; recordingMetrics = false; recordedMetricsSamples = 0; audioArtwork.clear(); audioOnly = false; hasMotionVideo = false; audioArtist = ""; audioAlbum = ""; cancelScrubbing(); seekPreviewTask?.cancel(); seekPreviewTask = nil; frameActions.close(); liveCaptions.stop(); liveCaptionPlacement = "off"; secondarySubtitleID = "no"; queuePopover = false; quickSettings = false; cancelFolderScan(); queueDateTask?.cancel(); customQueueOrder = []; queueDates = [:]; queueMembership = ""; queueDateMembership = ""; queueOrderRequest = ""; deferredSnapshot = nil; windowModes.prepareForShutdown(self); savePosition(); session?.shutdown(); fileDialogs.shutdown(); windowModes.resetAfterClose(self); session = nil; lastDecoderOption = ""; colorProfileTask?.cancel(); cachedPlaylist = nil; cachedChapters = nil; telemetry.reset(); timeline.reset(); enhancementWarming = false; loaded = false; adaptiveLightGlass = false; muted = false; queue = []; chapters = []; queueIndex = -1; path = ""; title = PlayerIdentity.displayName; paused = true; audioTracks = []; subtitles = []; audioID = "no"; subtitleID = "no"; srStatus = "Off"; fiStatus = "Off"; error = ""; skipResumePath = nil; lastAutoProfileKey = ""; lastAudioDeviceKey = ""; autoProfileSummary = ""; animeClassificationOverride = .auto; detectedAnimeResult = .none; lastPlan = ""; lastAppliedRifeDRBA = -1.0; activeAppliedFilters = []; activeAppliedShaders = []; fileEpoch = ""; menuState.sync(from: self); nowPlaying.clear() }
 }
 private extension String { var nonempty: String? { isEmpty ? nil : self } }
 

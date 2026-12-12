@@ -1000,11 +1000,14 @@ struct SavedExportPreset: Codable, Identifiable, Equatable {
 extension PlayerModel {
     var exportableFilters: [String] {
         // Reuse the active enhancement filter chain, forcing split=0 and fallback=no so offline encoding never silently degrades.
-        activeAppliedFilters.map { filter in
+        var result = activeAppliedFilters.map { filter -> String in
             var out = filter
             let isIIVE = out.contains("iive-fsrcnnx") || out.contains("iive-apple") || out.contains("iive-rife")
             if isIIVE {
                 out = out.replacingOccurrences(of: #"split=[0-9.]+"#, with: "split=0.0", options: .regularExpression)
+                if out.contains("iive-rife") && lastAppliedRifeDRBA > 0.001 && !out.contains("drba=") {
+                    out += String(format: ":drba=%.2f", lastAppliedRifeDRBA)
+                }
                 if out.range(of: #"fallback=(yes|no|1|0)"#, options: .regularExpression) != nil {
                     out = out.replacingOccurrences(of: #"fallback=(yes|no|1|0)"#, with: "fallback=no", options: .regularExpression)
                 } else {
@@ -1013,6 +1016,33 @@ extension PlayerModel {
             }
             return out
         }
+        // Offline mpv --o encoding does not execute vo_gpu GLSL user shaders; map active GLSL SR/Anime shaders
+        // to their native Metal SR equivalent (and SDR old-anime color restore) so export matches preview.
+        let hasNativeSR = result.contains { $0.contains("iive-fsrcnnx") || $0.contains("mode=sr") || $0.contains("mode=metalfx") || $0.contains(":sr=") }
+        let normSR = PlayerEnhancementPlanner.normalizedSRMode(sr)
+        if master && !activeAppliedShaders.isEmpty && !hasNativeSR {
+            let dv8Arg = isDolbyVisionProfile8 ? ":dv8=yes" : ""
+            switch normSR {
+            case "anime_fidelity", "anime_restoration", "anime_lineart", "fsrcnnx16":
+                if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
+                    result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
+                } else {
+                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
+                }
+            case "fsrcnnx8":
+                if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
+                    result.append("@iive-sr:iive-fsrcnnx=tier=fast:split=0.0\(dv8Arg):fallback=no")
+                } else {
+                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
+                }
+            default:
+                break
+            }
+            if sdr && activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") }) {
+                result.append("@iive-color:lavfi=[eq=saturation=1.06:contrast=1.02]")
+            }
+        }
+        return result
     }
 
     var activeExportPipelineSummary: String {
@@ -1020,18 +1050,27 @@ extension PlayerModel {
         if master {
             if fi != "off" {
                 if fi == "rife" {
-                    parts.append("RIFE \(targetFPS)fps")
+                    let drbaTag = lastAppliedRifeDRBA > 0.001 ? " DRBA" : ""
+                    let fpsLabel = targetFPS == 0 ? "2×" : (targetFPS == 4 ? "4×" : "\(targetFPS)fps")
+                    parts.append("RIFE\(drbaTag) \(fpsLabel)")
                 } else if fi == "apple" {
                     parts.append("Apple Optical Flow \(appleFIFactor)×")
                 }
             }
-            if sr != "off" {
-                switch sr {
+            let normSR = PlayerEnhancementPlanner.normalizedSRMode(sr)
+            if normSR != "off" {
+                let hasColorRestore = sdr && activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") })
+                switch normSR {
                 case "fsrcnnx_metal8": parts.append("FSRCNNX 8 Metal 2×")
                 case "fsrcnnx_metal16": parts.append("FSRCNNX 16 Metal 2×")
                 case "apple": parts.append("Apple SR")
                 case "metalfx": parts.append("MetalFX Spatial")
-                default: parts.append(sr.uppercased())
+                case "anime_fidelity": parts.append("Anime Fidelity → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
+                case "anime_restoration": parts.append("Anime Restore → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
+                case "anime_lineart": parts.append("Anime LineArt → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
+                case "fsrcnnx16": parts.append("FSRCNNX 16 → Metal 2×")
+                case "fsrcnnx8": parts.append("FSRCNNX 8 → Metal 2×")
+                default: parts.append(normSR.uppercased())
                 }
             }
             if let audioSummary = activeAudioSummary {

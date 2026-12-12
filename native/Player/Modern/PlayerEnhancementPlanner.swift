@@ -96,7 +96,7 @@ enum PlayerEnhancementPlanner {
         let animeAdaptiveDecimation: Bool
         var isAnimeSource: Bool = false
         var autoEnhancementProfile: Bool = false
-        var rifeDRBA: Bool = false
+        var rifeDRBAMode: String = "auto"
         let autoDownsampleLowEffectiveSource: Bool
         let effectiveSourceProfile: EffectiveSourceProfile?
         let deinterlaceMode: String
@@ -142,6 +142,7 @@ enum PlayerEnhancementPlanner {
         let srEffectActive: Bool
         let fiEffectActive: Bool
         let activeFIDisplayTag: String
+        let rifeDRBAStrength: Double
         let nextSRScaleEligible: Bool
         let nextLastDynamicMetalFXScale: Double
 
@@ -669,6 +670,7 @@ enum PlayerEnhancementPlanner {
         var nextSRActive = false
         var nextFIActive = false
         var nextFIDisplayTag = ""
+        var nextRifeDRBAStrength = 0.0
         var nextSRScaleEligible = input.prevSRScaleEligible
         var nextLastDynamicMetalFXScale = input.prevLastDynamicMetalFXScale
         let fallbackOption = input.automatic ? "yes" : "no"
@@ -762,10 +764,17 @@ enum PlayerEnhancementPlanner {
                     if input.targetFPS == 0 || preFPSExpr != nil { return "2x" }
                     return "auto"
                 }()
-                let useRifeDRBA = input.rifeDRBA || (input.isAnimeSource && (input.autoEnhancementProfile || isAnimeSRMode(srMode) || useAnimeAdaptiveDecimation))
+                let useRifeDRBA: Bool = {
+                    switch input.rifeDRBAMode {
+                    case "on": return true
+                    case "off": return false
+                    default: return input.isAnimeSource && (input.autoEnhancementProfile || isAnimeSRMode(srMode) || useAnimeAdaptiveDecimation)
+                    }
+                }()
+                nextRifeDRBAStrength = useRifeDRBA ? 0.85 : 0.0
                 let decimateArg = preDecimateMode > 0 ? ":pre_decimate=\(preDecimateMode):max_drop=\(preMaxDrop)" : ""
-                let drbaArg = useRifeDRBA ? ":drba=0.85" : ""
-                fiFilterToInsert = "@iive-rife:iive-rife=fps=\(effectiveRifeTargetFPS):factor=\(rifeFactorArg):tier=\(effectiveTier)\(decimateArg)\(drbaArg):fallback=\(fallbackOption)"
+                // DRBA strength is applied live via vf-command iive-rife drba so Auto/On/Off toggles never rebuild the filter graph.
+                fiFilterToInsert = "@iive-rife:iive-rife=fps=\(effectiveRifeTargetFPS):factor=\(rifeFactorArg):tier=\(effectiveTier)\(decimateArg):fallback=\(fallbackOption)"
                 let is4x = (input.targetFPS == 4 && effectiveRifeFactor == 4 && abs(Double(effectiveRifeTargetFPS) - fps * 4.0) < 1.2)
                 let is2x = !is4x && (input.targetFPS == 0 || input.targetFPS == 4 || preFPSExpr != nil || abs(Double(effectiveRifeTargetFPS) - fps * 2.0) < 0.6)
                 let cadenceSuffix = is4x ? " (4×)" : (is2x ? " (2×)" : "")
@@ -854,7 +863,7 @@ enum PlayerEnhancementPlanner {
                 let is16 = srMode == "fsrcnnx_metal16"
                 let model = is16 ? "quality" : "fast"
                 let initialSplit = input.srCompare ? String(format: "%.3f", input.srSplitRatio) : "0.0"
-                if input.sdr, let dims = preScaleDims {
+                if let dims = preScaleDims {
                     usesInternalFSRPreScale = true
                     srFilterToInsert = "@iive-sr:iive-fsrcnnx=tier=\(model):split=\(initialSplit):pre_w=\(dims.width):pre_h=\(dims.height)\(dv8Arg):fallback=\(fallbackOption)"
                 } else {
@@ -1007,6 +1016,7 @@ enum PlayerEnhancementPlanner {
             srEffectActive: nextSRActive,
             fiEffectActive: nextFIActive,
             activeFIDisplayTag: nextFIDisplayTag,
+            rifeDRBAStrength: nextRifeDRBAStrength,
             nextSRScaleEligible: nextSRScaleEligible,
             nextLastDynamicMetalFXScale: nextLastDynamicMetalFXScale
         )

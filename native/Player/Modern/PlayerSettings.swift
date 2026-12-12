@@ -240,8 +240,12 @@ struct PlayerSettings: View {
                         Toggle("Anime Adaptive Decimation (Variable 1s/2s/3s Cadence)", isOn: $model.animeAdaptiveDecimation)
                         Text("Dynamically drops held duplicate frames per shot in 24–30fps anime (on 1s, 2s, or 3s) while protecting mouth/eye movement, hard subtitles, and 24fps camera pans, then interpolates smoothly across each true motion span.")
                             .font(.caption).foregroundStyle(.secondary)
-                        Toggle("Anime DRBA Mode (RIFE Cadence-Preserving Interpolation)", isOn: $model.rifeAnimeDRBA)
-                        Text("Uses bidirectional flow-linearity and residual checks inside RIFE to preserve crisp anime cel transitions during nonlinear jumps while keeping linear camera pans smooth. Automatically enabled for detected anime.")
+                        Picker("Anime DRBA Mode (RIFE)", selection: $model.rifeDRBAMode) {
+                            Text("Auto (Anime)").tag("auto")
+                            Text("On").tag("on")
+                            Text("Off").tag("off")
+                        }
+                        Text("Uses bidirectional flow-linearity and residual checks inside RIFE to preserve crisp anime cel transitions during nonlinear jumps while keeping linear camera pans smooth. Switches live without rebuilding the filter.")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("Limits use the source video's resolution and container frame rate. Super resolution also compares the current viewport scale against the source display size.")
                             .font(.caption).foregroundStyle(.secondary)
