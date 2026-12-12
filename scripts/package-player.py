@@ -70,7 +70,11 @@ with tempfile.TemporaryDirectory(prefix='player-package-', dir=root / 'build') a
         if not info.get(key):
             raise SystemExit(f'Missing bundle metadata: {key}')
     for name in ('LICENSE', 'THIRD-PARTY.md', 'MSAL-LICENSE', 'AppIcon.icns',
-                 'Shaders/FSRCNNX_x2_8-0-4-1.glsl', 'Shaders/FSRCNNX_x2_16-0-4-1.glsl'):
+                 'Shaders/FSRCNNX_x2_8-0-4-1.glsl', 'Shaders/FSRCNNX_x2_16-0-4-1.glsl',
+                 'Shaders/IIVE_Anime_LineArt_x2.glsl',
+                 'Shaders/IIVE_Anime_Fidelity_x2.glsl',
+                 'Shaders/IIVE_CfL_Chroma.glsl',
+                 'Shaders/IIVE_Anime_Color_Restore.glsl'):
         if not (staged / 'Contents/Resources' / name).is_file():
             raise SystemExit(f'Missing resource: {name}')
     linkage = Path(temporary) / 'linkage.json'

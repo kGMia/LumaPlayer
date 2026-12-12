@@ -53,6 +53,8 @@ for source, node in nodes.items():
     for rpath in set(node['rpaths']):
         if rpath.startswith('/') and not rpath.startswith(('/usr/lib/', '/System/Library/')):
             changes += ['-delete_rpath', rpath]
+    if target == resources / 'mpv' and '@executable_path/../Frameworks' not in node['rpaths']:
+        changes += ['-add_rpath', '@executable_path/../Frameworks']
     if changes:
         subprocess.run(['install_name_tool', *changes, str(target)], check=True)
     if not source.is_relative_to(app):
@@ -106,6 +108,7 @@ for library, bundles in resource_sets.items():
         shutil.copytree(source, resources / name, dirs_exist_ok=True)
 for name in ('RifeMetal_RifeMetal.bundle/Contents/Resources/rife-v4.26.rmw',
              'RifeMetal_RifeMetalCore.bundle/Contents/Resources/default.metallib',
+             'RifeMetal_RifeMetalCore.bundle/Contents/Resources/BackwardWarp.metal',
              'RifeMetal_RifeMetalCore.bundle/Contents/Resources/NV12Input.metal',
              'RifeMetal_RifeMetalCore.bundle/Contents/Resources/NV12Output.metal',
              'FSRCNNXMetal_FSRCNNXMetal.bundle/Contents/Resources/default.metallib',
