@@ -64,4 +64,26 @@ public final class NV12Output {
         let w=pipeline.threadExecutionWidth,h=max(1,pipeline.maxTotalThreadsPerThreadgroup/w)
         enc.dispatchThreads(MTLSize(width:planes[1].width,height:planes[1].height,depth:1),threadsPerThreadgroup:MTLSize(width:w,height:h,depth:1))
     }
+    public func encodeFinalWarpBlend(_ enc:MTLComputeCommandEncoder,pipeline:MTLComputePipelineState,
+                                     src0:MTLTexture,src1:MTLTexture,
+                                     flow:MTLBuffer,mask:MTLBuffer,
+                                     fullWidth:Int,fullHeight:Int,intWidth:Int,intHeight:Int,valueScale:Float,
+                                     splitX:UInt32=0,timestep:Float=0.5,drbaStrength:Float=0.0) {
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(src0,index:0);enc.setTexture(src1,index:1)
+        enc.setTexture(planes[0],index:2);enc.setTexture(planes[1],index:3)
+        enc.setBuffer(flow,offset:0,index:0);enc.setBuffer(mask,offset:0,index:1)
+        var full=SIMD2<UInt32>(UInt32(fullWidth),UInt32(fullHeight))
+        var internalSize=SIMD2<UInt32>(UInt32(intWidth),UInt32(intHeight))
+        var scale=valueScale
+        var split=splitX
+        var drba=SIMD2<Float>(timestep,drbaStrength)
+        enc.setBytes(&full,length:MemoryLayout<SIMD2<UInt32>>.stride,index:2)
+        enc.setBytes(&internalSize,length:MemoryLayout<SIMD2<UInt32>>.stride,index:3)
+        enc.setBytes(&scale,length:MemoryLayout<Float>.stride,index:4)
+        enc.setBytes(&split,length:MemoryLayout<UInt32>.stride,index:5)
+        enc.setBytes(&drba,length:MemoryLayout<SIMD2<Float>>.stride,index:6)
+        let w=pipeline.threadExecutionWidth,h=max(1,pipeline.maxTotalThreadsPerThreadgroup/w)
+        enc.dispatchThreads(MTLSize(width:planes[1].width,height:planes[1].height,depth:1),threadsPerThreadgroup:MTLSize(width:w,height:h,depth:1))
+    }
 }

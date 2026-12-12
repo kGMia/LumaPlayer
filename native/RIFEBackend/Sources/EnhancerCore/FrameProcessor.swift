@@ -23,6 +23,7 @@ public final class FrameProcessor {
  public private(set) var sceneCuts=0
  public private(set) var duplicates=0
  public private(set) var fallback=false
+ public var drbaStrength:Float=0.0
  private var bad=0
  private var pushes=0
  private let nativeNV12Output:Bool
@@ -87,7 +88,7 @@ public final class FrameProcessor {
   }
   return false
  }
- public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false,precomputedSignature:[UInt8]?=nil) throws -> [VideoFrame] {
+ public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false,precomputedSignature:[UInt8]?=nil,splitRatio:Float=0.0) throws -> [VideoFrame] {
   lastTiming=nil
   guard pts.isNumeric,CVPixelBufferGetWidth(pixels)==width,CVPixelBufferGetHeight(pixels)==height,[kCVPixelFormatType_32BGRA,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange].contains(CVPixelBufferGetPixelFormatType(pixels)) else {throw BackendError.invalid("Expected fixed-size BGRA8, NV12, or P010 and numeric PTS")}
   let validPreSig=(precomputedSignature?.count == 384) ? precomputedSignature : nil
@@ -149,7 +150,7 @@ public final class FrameProcessor {
   let useYUVOut=nativeNV12Output && (pxFmt==kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || pxFmt==kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
   if cut || duplicate {
    stream.reset();_=try stream.push(pixels,timesteps:[])
-  } else { outputs=try stream.push(pixels,timesteps:times,outputNV12:useYUVOut) }
+  } else { outputs=try stream.push(pixels,timesteps:times,outputNV12:useYUVOut,splitRatio:splitRatio,drbaStrength:drbaStrength) }
   let ms=(ProcessInfo.processInfo.systemUptime-start)*1000
   if !times.isEmpty && !cut && !duplicate {
    lastTiming=stream.lastTiming

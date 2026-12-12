@@ -317,8 +317,16 @@ bool iive_surface_supported_input(const struct mp_image *img) {
 }
 int iive_surface_scale_input(struct mp_sws_context *sws, struct mp_image *dst, struct mp_image *src) {
     if (!src || !dst) return -1;
-    if (!(mp_imgfmt_get_desc(src->imgfmt).flags & MP_IMGFLAG_HWACCEL))
+    if (!(mp_imgfmt_get_desc(src->imgfmt).flags & MP_IMGFLAG_HWACCEL)) {
+        if (src->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
+            struct mp_image sw_view = *src;
+            sw_view.params.repr.sys = (src->params.sys_orig != PL_COLOR_SYSTEM_UNKNOWN &&
+                                       src->params.sys_orig != PL_COLOR_SYSTEM_DOLBYVISION)
+                ? src->params.sys_orig : PL_COLOR_SYSTEM_BT_2020_NC;
+            return mp_sws_scale(sws, dst, &sw_view);
+        }
         return mp_sws_scale(sws,dst,src);
+    }
     if (src->imgfmt!=IMGFMT_VIDEOTOOLBOX || !src->planes[3]) return -1;
     CVPixelBufferRef p=(CVPixelBufferRef)src->planes[3];
     enum mp_imgfmt sw_fmt=vt_software_imgfmt(p);
@@ -327,6 +335,11 @@ int iive_surface_scale_input(struct mp_sws_context *sws, struct mp_image *dst, s
     mp_image_setfmt(&view,sw_fmt);
     mp_image_set_size(&view,src->w,src->h);
     view.params.hw_subfmt=0;
+    if (view.params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
+        view.params.repr.sys = (src->params.sys_orig != PL_COLOR_SYSTEM_UNKNOWN &&
+                                src->params.sys_orig != PL_COLOR_SYSTEM_DOLBYVISION)
+            ? src->params.sys_orig : PL_COLOR_SYSTEM_BT_2020_NC;
+    }
     for (int i=0;i<2;i++) {
         view.planes[i]=CVPixelBufferGetBaseAddressOfPlane(p,i);
         view.stride[i]=CVPixelBufferGetBytesPerRowOfPlane(p,i);
@@ -377,9 +390,9 @@ CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *img, bool 
     if(out_left)*out_left=(img->params.chroma_location==PL_CHROMA_LEFT);
     return CVPixelBufferRetain(pixels);
 }
-CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *img) {
+CVPixelBufferRef iive_surface_acquire_hdr_p010_ex(const struct mp_image *img, bool allow_dovi) {
     if(!img || (img->fields & MP_IMGFIELD_INTERLACED) ||
-       img->params.repr.sys==PL_COLOR_SYSTEM_DOLBYVISION ||
+       (!allow_dovi && img->params.repr.sys==PL_COLOR_SYSTEM_DOLBYVISION) ||
        img->params.repr.levels!=PL_COLOR_LEVELS_LIMITED) return NULL;
     enum pl_color_transfer trc = img->params.color.transfer;
     if(trc!=PL_COLOR_TRC_PQ && trc!=PL_COLOR_TRC_HLG) return NULL;
@@ -404,6 +417,9 @@ CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *img) {
     }
     pthread_mutex_unlock(&mutex);
     return result;
+}
+CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *img) {
+    return iive_surface_acquire_hdr_p010_ex(img, false);
 }
 CVPixelBufferRef iive_surface_acquire(const struct mp_image *img) {
     if (!iive_is_supported_sdr(img))

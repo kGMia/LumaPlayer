@@ -28,7 +28,7 @@
 #include "iive_queue_budget.h"
 #include "iive_preroll.h"
 #define CAPACITY 16
-struct opts { int mode, factor, quality, max_fps, pre_decimate, max_drop, prefetch, pre_w, pre_h, sr_mode; float scale; float split; bool fallback; };
+struct opts { int mode, factor, quality, max_fps, pre_decimate, max_drop, prefetch, pre_w, pre_h, sr_mode; float scale; float split; bool fallback, dv8; };
 struct batch {struct mp_frame frames[CAPACITY]; bool synthesized[CAPACITY]; double enqueued[CAPACITY]; int count;};
 struct engine {
     struct mp_sws_context *sws;
@@ -40,8 +40,6 @@ struct engine {
     void *sr_stream;
     struct mp_image *previous;
     CVPixelBufferRef previous_pixels, cached_input, cached_output;
-    CVPixelBufferPoolRef split_pool;
-    int split_pool_w, split_pool_h;
     double cached_pre_pts;
     CVPixelBufferRef cached_pre_sr;
     bool cached_left;
@@ -51,7 +49,7 @@ struct engine {
     int dropped_streak;
     uint64_t reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
     int width, height, sr_w, sr_h, bad, pairs, mode, sr_mode;
-    bool fallback, input_left, frc_random, is_10bit, prev_emitted;
+    bool fallback, input_left, frc_random, is_10bit, prev_emitted, allow_dv8;
     uint64_t shared_inputs, copied_inputs, normalized_inputs;
     const char *input_surface;
     const char *state;
@@ -76,7 +74,7 @@ struct priv {
     bool time_prefetch_blocked;
     uint64_t time_prefetch_deferrals;
     float split, job_split;
-    uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, reused_outputs, preroll_bypassed, duplicate_holds;
+    uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
     double input_ms, model_ms, output_ms;
     bool timing_valid, is_10bit;
     double gpu_span_ms, cpu_wait_ms;
@@ -99,8 +97,6 @@ static void clear_engine(struct engine *e, bool destroy) {
     if(e->previous_pixels)CVPixelBufferRelease(e->previous_pixels);
     e->previous_pixels=NULL;
     if(destroy){
-        if(e->split_pool){CVPixelBufferPoolRelease(e->split_pool);e->split_pool=NULL;}
-        e->split_pool_w=e->split_pool_h=0;
         if(e->sr_stream){
             if(e->sr_mode==2||e->sr_mode==3)iive_fsr_destroy(e->sr_stream);else iive_apple_destroy(e->sr_stream);
             e->sr_stream=NULL;
@@ -118,11 +114,17 @@ static void clear_engine(struct engine *e, bool destroy) {
     }
     e->has_prev_sig=false;e->prev_emitted=false;e->dropped_streak=0;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
 }
-static bool supported(struct mp_image *img, bool fi, int mode) {
+static bool supported(struct mp_image *img, bool fi, int mode, bool allow_dv8) {
     // Allow up to 60fps nominal_fps even in 4x mode because upstream pre-decimation
     // (lavfi fps=...) updates frame PTS spacing while container nominal_fps may stay 60.
+    bool is_dovi = (img->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION);
+    bool dovi_hdr_bl = (img->params.transfer_orig == PL_COLOR_TRC_PQ ||
+                        img->params.transfer_orig == PL_COLOR_TRC_HLG) &&
+                       (img->params.sys_orig == PL_COLOR_SYSTEM_BT_2020_NC ||
+                        img->params.sys_orig == PL_COLOR_SYSTEM_UNKNOWN);
+    bool dovi_allowed = is_dovi && dovi_hdr_bl && !fi && (mode == 2 || mode == 3 || mode == 4) && allow_dv8;
     if(!(img->w>0 && img->h>0 && !(img->w%2) && !(img->h%2) &&
-         img->params.repr.sys!=PL_COLOR_SYSTEM_DOLBYVISION &&
+         (!is_dovi || dovi_allowed) &&
          img->pts!=MP_NOPTS_VALUE && isfinite(img->pts) &&
          img->nominal_fps>0 && (!fi || img->nominal_fps<=60.01) && iive_surface_supported_input(img)))
         return false;
@@ -156,7 +158,7 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
     if (e->is_10bit) {
         bool is_fsr = (e->mode == 2 || e->mode == 3);
         if (is_fsr) e->input_left = (img->params.chroma_location == PL_CHROMA_LEFT);
-        CVPixelBufferRef hdr_shared = iive_surface_acquire_hdr_p010(img);
+        CVPixelBufferRef hdr_shared = iive_surface_acquire_hdr_p010_ex(img, e->allow_dv8);
         if (hdr_shared) { e->shared_inputs++; e->input_surface="shared-hdr-p010"; return hdr_shared; }
         CVPixelBufferRef pixels = is_fsr ? iive_fsr_input_10bit(e->stream) : iive_apple_input(e->stream);
         if (!pixels) return NULL;
@@ -165,7 +167,7 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
         struct mp_image view={0}; mp_image_setfmt(&view, IMGFMT_P010); mp_image_set_size(&view, img->w, img->h);
         view.params.color = img->params.color; view.params.repr = img->params.repr;
         view.params.chroma_location = img->params.chroma_location != PL_CHROMA_UNKNOWN ? img->params.chroma_location : PL_CHROMA_CENTER;
-        if (view.params.repr.sys == PL_COLOR_SYSTEM_UNKNOWN) view.params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+        if (view.params.repr.sys == PL_COLOR_SYSTEM_UNKNOWN || view.params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) view.params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
         view.params.repr.levels = PL_COLOR_LEVELS_LIMITED;
         for (int i=0;i<2;i++) { view.planes[i]=CVPixelBufferGetBaseAddressOfPlane(pixels,i); view.stride[i]=CVPixelBufferGetBytesPerRowOfPlane(pixels,i); }
         int result = iive_surface_scale_input(e->sws, &view, img); mp_image_unref_data(&view);
@@ -217,30 +219,6 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
     CVBufferSetAttachment(pixels,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,kCVAttachmentMode_ShouldPropagate);
     return pixels;
 }
-static CVPixelBufferRef acquire_split_surface(struct engine *e, int w, int h) {
-    if (!e->split_pool || e->split_pool_w != w || e->split_pool_h != h) {
-        if (e->split_pool) { CVPixelBufferPoolRelease(e->split_pool); e->split_pool = NULL; }
-        e->split_pool_w = e->split_pool_h = 0;
-        CFDictionaryRef empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        int fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &w);
-        CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &h);
-        CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fmt);
-        const void *keys[4] = { kCVPixelBufferWidthKey, kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferIOSurfacePropertiesKey };
-        const void *vals[4] = { cf_w, cf_h, cf_fmt, empty };
-        CFDictionaryRef pb_attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        CVReturn pr = CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, pb_attrs, &e->split_pool);
-        if (pb_attrs) CFRelease(pb_attrs);
-        if (cf_fmt) CFRelease(cf_fmt);
-        if (cf_h) CFRelease(cf_h);
-        if (cf_w) CFRelease(cf_w);
-        if (empty) CFRelease(empty);
-        if (pr != kCVReturnSuccess || !e->split_pool) return NULL;
-        e->split_pool_w = w; e->split_pool_h = h;
-    }
-    CVPixelBufferRef pb = NULL;
-    return CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, e->split_pool, &pb) == kCVReturnSuccess ? pb : NULL;
-}
 static CVPixelBufferRef convert_input_scaled(struct engine *e, struct mp_image *img, int target_w, int target_h) {
     e->input_left = false;
     CVPixelBufferRef pixels = iive_fsr_input(e->stream);
@@ -270,72 +248,22 @@ static CVPixelBufferRef convert_input_scaled(struct engine *e, struct mp_image *
     CVBufferSetAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
     return pixels;
 }
-static CVPixelBufferRef composite_original_split(struct engine *e, struct mp_image *orig_img, CVPixelBufferRef sr_pixels, float split) {
-    if (!orig_img || !sr_pixels || split <= 0.001f) return sr_pixels;
-    int out_w = (int)CVPixelBufferGetWidth(sr_pixels);
-    int out_h = (int)CVPixelBufferGetHeight(sr_pixels);
-    int split_x = ((int)lrintf((float)out_w * split)) & ~1;
-    if (split_x <= 0) return sr_pixels;
-    if (split_x > out_w) split_x = out_w;
-    CVPixelBufferRef comp = acquire_split_surface(e, out_w, out_h);
-    if (!comp) return sr_pixels;
-    if (CVPixelBufferLockBaseAddress(comp, 0)) { CVPixelBufferRelease(comp); return sr_pixels; }
-    struct mp_image view = {0};
-    mp_image_setfmt(&view, IMGFMT_NV12);
-    mp_image_set_size(&view, out_w, out_h);
-    view.params.color = orig_img->params.color;
-    view.params.repr = orig_img->params.repr;
-    view.params.chroma_location = PL_CHROMA_CENTER;
-    view.params.repr.sys = PL_COLOR_SYSTEM_BT_709;
-    view.params.repr.levels = PL_COLOR_LEVELS_LIMITED;
-    for (int i = 0; i < 2; i++) {
-        view.planes[i] = CVPixelBufferGetBaseAddressOfPlane(comp, i);
-        view.stride[i] = CVPixelBufferGetBytesPerRowOfPlane(comp, i);
-    }
-    int scale_res = iive_surface_scale_input(e->sws, &view, orig_img);
-    mp_image_unref_data(&view);
-    if (scale_res < 0) {
-        CVPixelBufferUnlockBaseAddress(comp, 0);
-        CVPixelBufferRelease(comp);
-        return sr_pixels;
-    }
-    if (split_x < out_w && CVPixelBufferLockBaseAddress(sr_pixels, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-        size_t copy_w = (size_t)(out_w - split_x);
-        uint8_t *dst_y = CVPixelBufferGetBaseAddressOfPlane(comp, 0);
-        const uint8_t *src_y = CVPixelBufferGetBaseAddressOfPlane(sr_pixels, 0);
-        size_t dst_sy = CVPixelBufferGetBytesPerRowOfPlane(comp, 0);
-        size_t src_sy = CVPixelBufferGetBytesPerRowOfPlane(sr_pixels, 0);
-        for (int y = 0; y < out_h; y++) {
-            memcpy(dst_y + (size_t)y * dst_sy + split_x, src_y + (size_t)y * src_sy + split_x, copy_w);
-        }
-        uint8_t *dst_uv = CVPixelBufferGetBaseAddressOfPlane(comp, 1);
-        const uint8_t *src_uv = CVPixelBufferGetBaseAddressOfPlane(sr_pixels, 1);
-        size_t dst_suv = CVPixelBufferGetBytesPerRowOfPlane(comp, 1);
-        size_t src_suv = CVPixelBufferGetBytesPerRowOfPlane(sr_pixels, 1);
-        int uv_h = out_h / 2;
-        for (int y = 0; y < uv_h; y++) {
-            memcpy(dst_uv + (size_t)y * dst_suv + split_x, src_uv + (size_t)y * src_suv + split_x, copy_w);
-        }
-        CVPixelBufferUnlockBaseAddress(sr_pixels, kCVPixelBufferLock_ReadOnly);
-    }
-    CVPixelBufferUnlockBaseAddress(comp, 0);
-    CVBufferSetAttachment(comp, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(comp, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(comp, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
-    CVBufferSetAttachment(comp, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
-    CVPixelBufferRelease(sr_pixels);
-    return comp;
-}
-static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cut, bool *is_dup, bool *is_relaxed_dup) {
+
+static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cut, bool *is_dup, bool *is_relaxed_dup, bool *is_anime_dup, bool *is_large_motion) {
     int sum_diff = 0, sum_luma = 0;
     for (int i = 0; i < 384; i++) { int av = (int)a[i], bv = (int)b[i]; sum_diff += av - bv; sum_luma += av + bv; }
     double delta = (double)sum_diff / 384.0;
     double avg_luma = (double)sum_luma / 768.0;
+    // Adaptive dark-scene scaling (avgLuma < 55) prevents missed night-scene cuts.
+    double luma_scale = fmin(1.0, fmax(0.38, avg_luma / 55.0));
     double total_mad = 0, total_norm = 0, max1 = 0, max2 = 0, max_bshift = 0;
-    int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0;
+    int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0, cut_changed_blocks = 0;
+    double core_mad = 0, core_max1 = 0, core_max_bshift = 0;
+    int core_max_px = 0, core_mouth_blocks = 0, core_pan_blocks = 0, core_strong_blocks = 0;
+    int core_pos_shift_blocks = 0, core_neg_shift_blocks = 0;
     for (int blk = 0; blk < 24; blk++) {
         int base = blk * 16;
-        int sum_abs = 0, sum_signed = 0, sig_px = 0;
+        int sum_abs = 0, sum_signed = 0, sig_px = 0, mouth_px = 0, bmax_px = 0;
         double nsum = 0;
         for (int i = 0; i < 16; i++) {
             int d = (int)a[base + i] - (int)b[base + i];
@@ -343,10 +271,13 @@ static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cu
             sum_abs += ad;
             sum_signed += d;
             if (ad >= 4) sig_px++;
+            if (ad >= 7) mouth_px++;
+            if (ad > bmax_px) bmax_px = ad;
             nsum += fabs((double)d - delta);
         }
+        double signed_mean = (double)sum_signed / 16.0;
         double bmad = (double)sum_abs / 16.0;
-        double bshift = fabs((double)sum_signed) / 16.0;
+        double bshift = fabs(signed_mean);
         total_mad += bmad;
         total_norm += nsum / 16.0;
         if (bmad >= max1) { max2 = max1; max1 = bmad; }
@@ -354,15 +285,28 @@ static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cu
         if (bshift > max_bshift) max_bshift = bshift;
         if (bmad >= 1.5 || bshift >= 0.85 || sig_px >= 3) moving_blocks++;
         if (bmad >= 3.2 || sig_px >= 5) strong_blocks++;
+        if (bmad >= 18.0 * luma_scale) cut_changed_blocks++;
         if (bshift >= 0.45) subtle_pan_blocks++;
         if (bmad < 1.2) quiet_blocks++;
+        if (blk < 18) {
+            core_mad += bmad;
+            if (bmad > core_max1) core_max1 = bmad;
+            if (bshift > core_max_bshift) core_max_bshift = bshift;
+            if (bmax_px > core_max_px) core_max_px = bmax_px;
+            if (mouth_px >= 2) core_mouth_blocks++;
+            if (bshift >= 0.40) core_pan_blocks++;
+            if (signed_mean >= 0.25) core_pos_shift_blocks++;
+            else if (signed_mean <= -0.25) core_neg_shift_blocks++;
+            if (bmad >= 2.2 || sig_px >= 4) core_strong_blocks++;
+        }
     }
     double mean = total_mad / 24.0;
     double norm_mean = total_norm / 24.0;
     double trimmed_mean = (total_mad - max1 - max2) / 22.0;
-    // Adaptive dark-scene scaling (avgLuma < 55) prevents missed night-scene cuts.
-    double luma_scale = fmin(1.0, fmax(0.38, avg_luma / 55.0));
-    *is_cut = (mean > 42.0 * luma_scale) && (norm_mean > 28.0 * luma_scale);
+    // Dual-threshold hard scene-cut guard: catches flat-palette anime cuts (wide block coverage)
+    // while norm_mean prevents pure luminance flashes from false-triggering cuts.
+    *is_cut = ((mean > 42.0 * luma_scale) && (norm_mean > 28.0 * luma_scale)) ||
+              ((cut_changed_blocks >= 16) && (mean > 30.0 * luma_scale) && (norm_mean > 20.0 * luma_scale));
     // Fine-grained static detection: distinguish true duplicates and zero-mean codec grain
     // from localized small-subject motion (strong_blocks) and ultra-slow camera pans (subtle_pan_blocks).
     bool strict_dup = (trimmed_mean < 0.45) && (max1 < 2.2) && (strong_blocks == 0) && (subtle_pan_blocks < 5);
@@ -371,6 +315,16 @@ static void analyze_sigs(const uint8_t a[384], const uint8_t b[384], bool *is_cu
     // Relaxed duplicate check for pre_decimate=2 (large horizontal scrolling text/overlay covering up to ~30% blocks).
     if (is_relaxed_dup) {
         *is_relaxed_dup = (*is_dup) || (quiet_blocks >= 16 && subtle_pan_blocks < 7);
+    }
+    // L2 anime adaptive variable-cadence duplicate check (pre_decimate=3): excludes bottom subtitle row (blk >= 18),
+    // protects subtle mouth/eye animation and coherent 24fps camera pans while dropping 1s/2s/3s hold frames.
+    if (is_anime_dup) {
+        double core_trimmed = (core_mad - core_max1) / 17.0;
+        bool coherent_pan = (core_pos_shift_blocks >= 6) || (core_neg_shift_blocks >= 6);
+        *is_anime_dup = !coherent_pan && (core_trimmed < 0.85) && (core_max1 < 1.8) && (core_max_px < 10) && (core_mouth_blocks == 0) && (core_strong_blocks == 0) && (core_pan_blocks <= 2) && (core_max_bshift < 0.70);
+    }
+    if (is_large_motion) {
+        *is_large_motion = !(*is_cut) && (mean > 26.0 * luma_scale) && (strong_blocks >= 14);
     }
 }
 static CVPixelBufferRef fused_sr_single(struct engine *e, CVPixelBufferRef src, float split) {
@@ -420,7 +374,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool is_fsr = (e->mode == 2 || e->mode == 3);
     bool is_mfx = (e->mode == 4);
     int mult = (fi && o->factor == 4) ? 4 : 2;
-    struct mp_image *img=frame.data;bool usable=supported(img,fi,e->mode);
+    struct mp_image *img=frame.data;bool usable=supported(img,fi,e->mode,o->dv8);
     bool use_hdr_p010 = (fi || is_mfx || is_fsr) && (img->params.color.transfer == PL_COLOR_TRC_PQ || img->params.color.transfer == PL_COLOR_TRC_HLG);
     bool use_pre = (is_fsr && !use_hdr_p010 && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
     int sr_w = use_pre ? o->pre_w : img->w;
@@ -492,30 +446,31 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     uint8_t curr_sig[384];
     bool has_curr_sig = false;
     double phase=seconds();
-    bool pre_sr_hit = (use_pre && e->cached_pre_sr && img->pts != MP_NOPTS_VALUE && e->cached_pre_pts != MP_NOPTS_VALUE && fabs(img->pts - e->cached_pre_pts) < 1e-5);
+    bool pre_sr_hit = (use_pre && e->cached_pre_sr && fabsf(split - e->cached_split) < 1e-4f && img->pts != MP_NOPTS_VALUE && e->cached_pre_pts != MP_NOPTS_VALUE && fabs(img->pts - e->cached_pre_pts) < 1e-5);
     CVPixelBufferRef input = pre_sr_hit ? NULL : (use_pre ? convert_input_scaled(e, img, sr_w, sr_h) : convert_input(e, img, (fi && !backstep_preroll) ? curr_sig : NULL, &has_curr_sig));
     e->input_ms=(seconds()-phase)*1000;
     if(!pre_sr_hit && !input){tail(e,b);clear_engine(e,true);e->fallback=true;e->state="error-bypass";append(b,frame,false);return;}
     if(job_canceled(p,generation)){if(input)CVPixelBufferRelease(input);mp_frame_unref(&frame);return;}
     if(backstep_preroll) e->preroll_bypassed++;
-    bool cut=false, dup=false;
+    bool cut=false, dup=false, large_motion=false;
+    int prev_dropped_streak = e->dropped_streak;
     double pair_dt = (fi && e->previous) ? (img->pts - e->previous->pts) : 0;
     if(fi && !backstep_preroll) {
-        bool relaxed_dup = false;
+        bool relaxed_dup = false, anime_dup = false;
         if (!has_curr_sig) has_curr_sig = iive_surface_luma_sig(&e->normalizer, input, curr_sig);
         if(e->previous) {
             if (pair_dt > 0.35) {
                 dup = true;
             } else {
                 if (!e->has_prev_sig) e->has_prev_sig = iive_surface_luma_sig(&e->normalizer, e->previous_pixels, e->prev_sig);
-                if (has_curr_sig && e->has_prev_sig) analyze_sigs(curr_sig, e->prev_sig, &cut, &dup, &relaxed_dup);
+                if (has_curr_sig && e->has_prev_sig) analyze_sigs(curr_sig, e->prev_sig, &cut, &dup, &relaxed_dup, &anime_dup, &large_motion);
                 else cut = true;
             }
         }
         // Zero-copy native pre-decimation (works on both 8-bit NV12 and 10-bit HDR10 P010 VideoToolbox surfaces):
         // drops duplicate frames before updating e->previous so true motion spans expand cleanly without CPU downloads.
-        bool want_drop = (o->pre_decimate == 2) ? relaxed_dup : dup;
-        int max_drop = o->max_drop > 0 ? o->max_drop : 4;
+        bool want_drop = (o->pre_decimate == 3) ? anime_dup : ((o->pre_decimate == 2) ? relaxed_dup : dup);
+        int max_drop = o->max_drop > 0 ? o->max_drop : (o->pre_decimate == 3 ? 3 : 4);
         if (o->pre_decimate > 0 && e->previous && !backstep_preroll && want_drop && e->dropped_streak < max_drop && pair_dt < 0.25) {
             e->dropped_streak++;
             e->decimated_frames++;
@@ -528,31 +483,38 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     if(dup) e->duplicate_holds++;
     int local_mult = mult;
     if(fi && o->max_fps > 0 && e->previous && isfinite(pair_dt) && pair_dt > 0.001 && pair_dt <= 0.5) {
-        int cap = (int)llround(pair_dt * (double)o->max_fps);
-        if(cap < 1) cap = 1;
-        if(cap < local_mult) local_mult = cap;
+        int desired = (int)llround(pair_dt * (double)o->max_fps);
+        if(desired < 1) desired = 1;
+        if (o->pre_decimate == 3) {
+            int max_span = (o->quality > 0) ? 8 : mult;
+            if (desired > max_span) desired = max_span;
+            local_mult = desired;
+        } else if (desired < local_mult) {
+            local_mult = desired;
+        }
     }
     int local_interp_n = local_mult - 1;
-    bool hold = cut || dup || backstep_preroll;
+    bool anime_ghost_hold = (o->pre_decimate == 3 && prev_dropped_streak > 0 && large_motion);
+    bool hold = cut || dup || backstep_preroll || anime_ghost_hold;
     if(fi && hold) e->frc_random = true;
     bool fi_ready = !fi || (e->stream != NULL);
     bool needs_output=!fi || (fi_ready && e->previous && !hold && local_interp_n > 0);
     struct mp_image *out=NULL;
-    struct mp_image *fi_outs[3]={NULL,NULL,NULL};
+    struct mp_image *fi_outs[7]={NULL};
     CVPixelBufferRef fused_curr_sr=NULL;
     int fi_out_count=0;
     if(needs_output) {
         phase=seconds();
         if(fi) {
-            CVPixelBufferRef fi_bufs[3]={NULL,NULL,NULL};
+            CVPixelBufferRef fi_bufs[7]={NULL};
             int got = 0;
             if (e->sr_stream && e->sr_mode == 1) {
                 got = iive_apple_process_fi_metalfx(e->stream, e->sr_stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, true, split, &fused_curr_sr, fi_bufs, local_interp_n);
             } else {
-                got = iive_apple_process_fi_ex(e->stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, fi_bufs, local_interp_n);
+                got = iive_apple_process_fi_split(e->stream, input, e->previous_pixels, img->pts, e->previous->pts, e->frc_random, (!e->sr_stream ? split : 0.0f), fi_bufs, local_interp_n);
                 if (got == local_interp_n && e->sr_stream && (e->sr_mode == 2 || e->sr_mode == 3)) {
-                    CVPixelBufferRef batch_in[4] = {NULL, NULL, NULL, NULL};
-                    CVPixelBufferRef batch_out[4] = {NULL, NULL, NULL, NULL};
+                    CVPixelBufferRef batch_in[8] = {NULL};
+                    CVPixelBufferRef batch_out[8] = {NULL};
                     int batch_n = 0;
                     for (int k = 0; k < got; k++) batch_in[batch_n++] = fi_bufs[k];
                     batch_in[batch_n++] = input;
@@ -595,14 +557,18 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             if(pre_sr_hit) {
                 pixels = CVPixelBufferRetain(e->cached_pre_sr);
                 e->reused_outputs++;
-                if(split > 0.001f) {
-                    pixels = composite_original_split(e, img, pixels, split);
-                }
             } else if((is_fsr || is_mfx) && !use_pre && input==e->cached_input && e->input_left==e->cached_left && fabsf(split-e->cached_split)<1e-4f && e->cached_output) {
                 pixels=CVPixelBufferRetain(e->cached_output);e->reused_outputs++;
             } else {
-                float model_split = use_pre ? 0.0f : split;
-                pixels=is_fsr?iive_fsr_process_split(e->stream,input,e->input_left,model_split):(is_mfx?iive_apple_process_split(e->stream,input,split):iive_apple_process(e->stream,input,e->previous_pixels,img->pts,e->previous?e->previous->pts:0));
+                if(is_fsr && use_pre && split > 0.001f) {
+                    bool orig_left = false;
+                    CVPixelBufferRef orig_pb = iive_surface_acquire(img);
+                    if (!orig_pb) orig_pb = iive_surface_acquire_fsr_nv12(img, &orig_left);
+                    pixels = iive_fsr_process_split_orig(e->stream, input, orig_pb, e->input_left, orig_left, split);
+                    if (orig_pb) CVPixelBufferRelease(orig_pb);
+                } else {
+                    pixels=is_fsr?iive_fsr_process_split(e->stream,input,e->input_left,split):(is_mfx?iive_apple_process_split(e->stream,input,split):iive_apple_process(e->stream,input,e->previous_pixels,img->pts,e->previous?e->previous->pts:0));
+                }
                 if(is_mfx) {
                     if(pixels) e->timing_valid=iive_apple_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms)==1;
                     if(e->cached_input)CVPixelBufferRelease(e->cached_input);
@@ -622,9 +588,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
                         if(pixels && e->sr_w * e->sr_h <= 1920 * 1080) {
                             e->cached_pre_sr=CVPixelBufferRetain(pixels);
                             e->cached_pre_pts=img->pts;
-                        }
-                        if(pixels && split>0.001f) {
-                            pixels = composite_original_split(e, img, pixels, split);
+                            e->cached_split=split;
                         }
                     }
                     if(e->cached_input)CVPixelBufferRelease(e->cached_input);
@@ -661,7 +625,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     if(missing_output || e->bad>=8) {
         bool error=missing_output; talloc_free(out);
         if(fused_curr_sr) CVPixelBufferRelease(fused_curr_sr);
-        for(int k=0;k<3;k++) talloc_free(fi_outs[k]);
+        for(int k=0;k<7;k++) talloc_free(fi_outs[k]);
         if(input)CVPixelBufferRelease(input);tail(e,b);clear_engine(e,true);
         e->fallback=true;e->state=error?"error-bypass":"degraded";append(b,frame,false);return;
     }
@@ -765,7 +729,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
 static void *worker(void *arg)
 {
     struct mp_filter *f=arg;struct priv *p=f->priv;
-    struct engine e={.sws=mp_sws_alloc(NULL),.state="warming",.mode=p->opts->mode};e.sws->log=f->log;
+    struct engine e={.sws=mp_sws_alloc(NULL),.state="warming",.mode=p->opts->mode,.allow_dv8=p->opts->dv8};e.sws->log=f->log;
     pthread_mutex_lock(&p->mutex);
     while(!p->stop) {
         while(!p->stop && !p->job.type && !p->reset_pending)pthread_cond_wait(&p->cond,&p->mutex);
@@ -803,6 +767,7 @@ static void *worker(void *arg)
             }
             p->reused_outputs=e.reused_outputs;p->duplicate_holds=e.duplicate_holds;p->pair_span=e.pair_span;p->state=e.state;p->is_10bit=e.is_10bit;p->shared_inputs=e.shared_inputs;p->copied_inputs=e.copied_inputs;p->normalized_inputs=e.normalized_inputs;p->input_ms=e.input_ms;p->model_ms=e.model_ms;p->output_ms=e.output_ms;p->input_surface=e.input_surface;p->last_ms=ms;
             p->preroll_bypassed=e.preroll_bypassed;
+            p->decimated_frames=e.decimated_frames;
             if(strcmp(e.state,"seek-preroll") && strcmp(e.state,"backstep-preroll") && strcmp(e.state,"duplicate-hold")) {
                 p->total_ms+=ms;p->peak_ms=fmax(p->peak_ms,ms);p->jobs++;
             }
@@ -936,6 +901,7 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
     mp_tags_set_str(tags,"input_surface",p->input_surface?p->input_surface:"pending");
     mp_tags_set_str(tags,"reused_outputs",mp_tprintf(32,"%llu",(unsigned long long)p->reused_outputs));
     mp_tags_set_str(tags,"duplicate_holds",mp_tprintf(32,"%llu",(unsigned long long)p->duplicate_holds));
+    mp_tags_set_str(tags,"decimated_frames",mp_tprintf(32,"%llu",(unsigned long long)p->decimated_frames));
     mp_tags_set_str(tags,"preroll_bypassed",mp_tprintf(32,"%llu",(unsigned long long)p->preroll_bypassed));
     if(p->opts->mode==1) {
         mp_tags_set_str(tags,"pair_budget_ms",mp_tprintf(32,"%.3f",iive_pair_budget_ms(p->pair_span,p->source_fps,p->speed)));
@@ -1026,12 +992,13 @@ static const struct m_option options[]={
     {"split",OPT_FLOAT(split),M_RANGE(0.0,1.0)},
     {"prefetch",OPT_CHOICE(prefetch,{"auto",0},{"1",1},{"2",2},{"4",4})},
     {"max_fps",OPT_INT(max_fps),M_RANGE(0,240)},
-    {"pre_decimate",OPT_INT(pre_decimate),M_RANGE(0,2)},
+    {"pre_decimate",OPT_INT(pre_decimate),M_RANGE(0,3)},
     {"max_drop",OPT_INT(max_drop),M_RANGE(1,14)},
     {"sr",OPT_CHOICE(sr_mode,{"off",0},{"metalfx",1},{"fsrcnnx8",2},{"fsrcnnx16",3})},
+    {"dv8",OPT_BOOL(dv8)},
     {"fallback",OPT_BOOL(fallback)}, {0}
 };
-static const struct opts defaults={.mode=0,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true};
+static const struct opts defaults={.mode=0,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true,.dv8=false};
 const struct mp_user_filter_entry vf_iive_apple={
     .desc={.name="iive-apple",.description="Apple low-latency SDR super resolution / midpoint interpolation",
     .priv_size=sizeof(struct opts),.priv_defaults=&defaults,.options=options},.create=create,
@@ -1045,9 +1012,10 @@ static const struct m_option fsr_options[]={
     {"pre_w",OPT_INT(pre_w),M_RANGE(0,4096)},
     {"pre_h",OPT_INT(pre_h),M_RANGE(0,4096)},
     {"prefetch",OPT_CHOICE(prefetch,{"auto",0},{"1",1},{"2",2},{"4",4})},
+    {"dv8",OPT_BOOL(dv8)},
     {"fallback",OPT_BOOL(fallback)}, {0}
 };
-static const struct opts fsr_defaults={.mode=2,.pre_w=0,.pre_h=0,.scale=2,.split=0,.fallback=true};
+static const struct opts fsr_defaults={.mode=2,.pre_w=0,.pre_h=0,.scale=2,.split=0,.fallback=true,.dv8=false};
 const struct mp_user_filter_entry vf_iive_fsrcnnx={
     .desc={.name="iive-fsrcnnx",.description="Native FSRCNNX 8/16 MPSGraph 2x SDR super resolution",
     .priv_size=sizeof(struct opts),.priv_defaults=&fsr_defaults,.options=fsr_options},.create=create,

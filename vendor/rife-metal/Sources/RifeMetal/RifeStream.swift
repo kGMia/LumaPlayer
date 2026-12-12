@@ -69,7 +69,7 @@ public final class RifeStream: @unchecked Sendable {
     ///   producing any output. Useful for skipping a frame in the stream
     ///   while keeping the cache fresh.
     public func push(_ frame: CVPixelBuffer,
-                     timesteps: [Float], outputNV12: Bool = false) throws -> [CVPixelBuffer] {
+                     timesteps: [Float], outputNV12: Bool = false, splitRatio: Float = 0.0, drbaStrength: Float = 0.0) throws -> [CVPixelBuffer] {
         lastTiming = nil
         // Validate input dims and format.
         let frameW = CVPixelBufferGetWidth(frame)
@@ -135,10 +135,12 @@ public final class RifeStream: @unchecked Sendable {
 
             try runStreamAndRotate(curr: paddedFrame,
                                    timesteps: timesteps,
-                                   outputs: outBuffers)
+                                   outputs: outBuffers,
+                                   splitRatio: splitRatio,
+                                   drbaStrength: drbaStrength)
 
-            // Crop outputs back to caller-visible dims if we padded.
-            if needsPad && !outputNV12 {
+            // Crop outputs back to caller-visible dims if we padded (NV12/P010 already cropped on GPU).
+            if needsPad && !useYUVOut {
                 var cropped: [CVPixelBuffer] = []
                 for paddedOut in outBuffers {
                     cropped.append(try interpolator.cropPixelBufferForStream(
@@ -285,7 +287,9 @@ public final class RifeStream: @unchecked Sendable {
     /// freshly-encoded slot becomes prev for the next call.
     private func runStreamAndRotate(curr: CVPixelBuffer,
                                     timesteps: [Float],
-                                    outputs: [CVPixelBuffer]) throws {
+                                    outputs: [CVPixelBuffer],
+                                    splitRatio: Float = 0.0,
+                                    drbaStrength: Float = 0.0) throws {
         let writeSlot = 1 - prevSlot
         try graph.runStream(
             curr: curr,
@@ -293,7 +297,9 @@ public final class RifeStream: @unchecked Sendable {
             prevImgIntBuf:  imgIntBuf[prevSlot],  currImgIntBuf:  imgIntBuf[writeSlot],
             prevImgFullBuf: imgFullBuf[prevSlot], currImgFullBuf: imgFullBuf[writeSlot],
             timesteps: timesteps,
-            outputs:   outputs)
+            outputs:   outputs,
+            splitRatio: splitRatio,
+            drbaStrength: drbaStrength)
         lastTiming = graph.lastStreamTiming
         prevSlot = writeSlot
     }

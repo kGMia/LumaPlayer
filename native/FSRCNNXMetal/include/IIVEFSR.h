@@ -16,6 +16,9 @@ CVPixelBufferRef iive_fsr_process(void *handle, CVPixelBufferRef input);
 CVPixelBufferRef iive_fsr_process_chroma(void *handle, CVPixelBufferRef input, int32_t left);
 // Same as iive_fsr_process_chroma, with optional splitRatio in [0, 1] rendering original luma on the left.
 CVPixelBufferRef iive_fsr_process_split(void *handle, CVPixelBufferRef input, int32_t left, float split_ratio);
+// Same as iive_fsr_process_split, sampling an independent full-res original surface (e.g. Pre-Scale mode)
+// on the left of split_ratio directly in Metal with zero CPU locks (supports 8-bit NV12 and 10-bit P010).
+CVPixelBufferRef iive_fsr_process_split_orig(void *handle, CVPixelBufferRef input, CVPixelBufferRef orig_source, int32_t left, int32_t orig_left, float split_ratio);
 // Double-buffered async batch SR: overlaps GPU execution across count frames, returning count +1 outputs.
 int32_t iive_fsr_process_batch(void *handle, const CVPixelBufferRef *inputs, int32_t count, int32_t left, float split_ratio, CVPixelBufferRef *outputs);
 void iive_fsr_destroy(void *handle);

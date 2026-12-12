@@ -405,10 +405,6 @@ public final class IFNetGraph {
         //
         // Placeholders are at IFNet *internal* resolution.
 
-        let img0    = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 3],
-                                     dataType: .float16, name: "img0")
-        let img1    = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 3],
-                                     dataType: .float16, name: "img1")
         let tTensor = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 1],
                                      dataType: .float16, name: "t")
 
@@ -417,6 +413,10 @@ public final class IFNetGraph {
         var prevFlowPlaceholder: MPSGraphTensor? = nil
 
         if stageIndex == 0 {
+            let img0 = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 3],
+                                      dataType: .float16, name: "img0")
+            let img1 = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 3],
+                                      dataType: .float16, name: "img1")
             let f0 = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 4],
                                     dataType: .float16, name: "f0")
             let f1 = g.placeholder(shape: [1, NSNumber(value: height), NSNumber(value: width), 4],
@@ -447,14 +447,9 @@ public final class IFNetGraph {
             // (IFBlockBuilder concats prev_flow inside build(), after the spatial downsample.)
             blockInput = g.concatTensors([warped0, warped1, wf0, wf1, tTensor, prevMask, prevFeat],
                                           dimension: 3, name: "stage\(stageIndex).concat")
-            // orderedInputs order matches the runtime allInputPairs table in run().
-            orderedInputs = [img0, img1, tTensor, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
+            // Stage i>0 only receives the 8 tensors actually consumed by the graph (no dead img0/img1).
+            orderedInputs = [tTensor, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
         }
-
-        // Note: img0 / img1 placeholders are created for all stages but only fed for stage 0.
-        // For stage i>0 they sit in orderedInputs so the feeds dict size is correct, but
-        // they are not wired into blockInput — MPSGraph may or may not include them in the
-        // final graph. We include them in feeds to keep the compile signature consistent.
 
         let blockBuilder = IFBlockBuilder(graph: g, weights: weights,
                                            prefix: "block\(stageIndex).")
@@ -702,9 +697,9 @@ public final class IFNetGraph {
                 // Stage 0 inputs: [img0, img1, f0, f1, t]
                 orderedData = [img0IntTD, img1IntTD, f0TD, f1TD, tTD]
             } else {
-                // Stage i>0 inputs: [img0, img1, t, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
+                // Stage i>0 inputs: [t, warped0, warped1, wf0, wf1, prevMask, prevFeat, prevFlow]
                 orderedData = [
-                    img0IntTD, img1IntTD, tTD,
+                    tTD,
                     warped0IntTD!, warped1IntTD!,
                     wf0TD, wf1TD,
                     accMaskTD!, accFeatTD!, accFlowTD!,
@@ -757,7 +752,8 @@ public final class IFNetGraph {
                                               results: [newFlowAccTD],
                                               executionDescriptor: nil)
                 try encodeStageMask(to: mpsCB, previous: prevMaskTD, raw: maskRawTD,
-                                        output: newMaskAccTD, outputBuffer: newMaskAccBuf)
+                                    rawBuffer: p.maskRawBuf,
+                                    output: newMaskAccTD, outputBuffer: newMaskAccBuf)
 
                 accFlowTD    = newFlowAccTD
                 accMaskTD    = newMaskAccTD
@@ -807,39 +803,20 @@ public final class IFNetGraph {
                 throw IFNetError.commandBufferFailed("stage \(i) post-encoder failed")
             }
 
-            // Split [1,intH,intW,4] flow buffer → 2 RG textures.
-            enc.setComputePipelineState(conv.flowSplit)
-            enc.setBuffer(accFlowBuf!, offset: 0, index: 0)
-            enc.setTexture(p.stageFlowTex0, index: 0)
-            enc.setTexture(p.stageFlowTex1, index: 1)
-            dispatch2D(enc, conv.flowSplit, gridW: intW, gridH: intH)
-
-            // Backward warps for images at internal res.
-            warp.encode(into: enc, source: p.srcTex0Int, flow: p.stageFlowTex0, output: p.stageWarpedTex0)
-            warp.encode(into: enc, source: p.srcTex1Int, flow: p.stageFlowTex1, output: p.stageWarpedTex1)
-
-            // Pack RGBA texture → fp16 RGB buffer for next stage feeds (warped images).
-            enc.setComputePipelineState(conv.rgbaTexToRGBBuf)
-            enc.setTexture(p.stageWarpedTex0, index: 0)
-            enc.setBuffer(p.stageWarped0Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-            enc.setTexture(p.stageWarpedTex1, index: 0)
-            enc.setBuffer(p.stageWarped1Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-
-            // v4.26: Backward warps for 4-ch encoder features at internal res.
-            // f0Tex/f1Tex were populated once (step 3d); stageWf0Tex/stageWf1Tex receive output.
-            warp.encode(into: enc, source: p.f0Tex, flow: p.stageFlowTex0, output: p.stageWf0Tex)
-            warp.encode(into: enc, source: p.f1Tex, flow: p.stageFlowTex1, output: p.stageWf1Tex)
-
-            // Pack 4-ch warped feature textures → 4-ch buffers for next stage's MPSGraph feeds.
-            enc.setComputePipelineState(conv.rgbaTexTo4ChBuf)
-            enc.setTexture(p.stageWf0Tex, index: 0)
-            enc.setBuffer(p.stageWf0Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
-            enc.setTexture(p.stageWf1Tex, index: 0)
-            enc.setBuffer(p.stageWf1Buf, offset: 0, index: 0)
-            dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
+            // Fused intermediate-stage warp: reads accFlow directly and writes warped0/warped1 + wf0/wf1 buffers
+            // in a single compute dispatch, eliminating 8 extra dispatches and 6 intermediate texture round-trips.
+            warp.encodeStageDirect(into: enc,
+                                   src0: p.srcTex0Int,
+                                   src1: p.srcTex1Int,
+                                   f0: p.f0Tex,
+                                   f1: p.f1Tex,
+                                   accFlow: accFlowBuf!,
+                                   warped0: p.stageWarped0Buf,
+                                   warped1: p.stageWarped1Buf,
+                                   wf0: p.stageWf0Buf,
+                                   wf1: p.stageWf1Buf,
+                                   width: intW,
+                                   height: intH)
 
             enc.endEncoding()
 
@@ -867,56 +844,27 @@ public final class IFNetGraph {
 
         guard let resolvedMaskBuf = accMaskBuf else { throw IFNetError.dimensionsMismatch }
 
-        // 6. Final full-res warp + blend + BGRA writeout.
+        // 6. Single-dispatch fused final full-res flow upsample + dual warp + blend + BGRA writeout.
         guard let finalEnc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
             throw IFNetError.commandBufferFailed("final warp encoder failed")
         }
-        if useInternalScale {
-            finalEnc.setComputePipelineState(conv.flowUpsampleSplit)
-            finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-            var intDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            var valueScale: Float = Float(1.0 / internalScale)
-            finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
-            finalEnc.setBytes(&valueScale, length: MemoryLayout<Float>.size, index: 2)
-            finalEnc.setTexture(p.finalFlowTex0, index: 0)
-            finalEnc.setTexture(p.finalFlowTex1, index: 1)
-            dispatch2D(finalEnc, conv.flowUpsampleSplit, gridW: width, gridH: height)
-        } else {
-            finalEnc.setComputePipelineState(conv.flowSplit)
-            finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-            finalEnc.setTexture(p.finalFlowTex0, index: 0)
-            finalEnc.setTexture(p.finalFlowTex1, index: 1)
-            dispatch2D(finalEnc, conv.flowSplit, gridW: width, gridH: height)
-        }
-
-        warp.encodeToBuffer(into: finalEnc,
-                             source: p.srcTex0Full,
-                             flow: p.finalFlowTex0,
-                             output: p.finalWarped0Buf,
-                             width: width, height: height)
-        warp.encodeToBuffer(into: finalEnc,
-                             source: p.srcTex1Full,
-                             flow: p.finalFlowTex1,
-                             output: p.finalWarped1Buf,
-                             width: width, height: height)
-
-        if useInternalScale {
-            finalEnc.setComputePipelineState(conv.blendUpsampleMaskAndPack)
-            finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-            finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-            finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-            var intDimM: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-            finalEnc.setBytes(&intDimM, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
-            finalEnc.setTexture(outTex, index: 0)
-            dispatch2D(finalEnc, conv.blendUpsampleMaskAndPack, gridW: width, gridH: height)
-        } else {
-            finalEnc.setComputePipelineState(conv.blendAndPack)
-            finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-            finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-            finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-            finalEnc.setTexture(outTex, index: 0)
-            dispatch2D(finalEnc, conv.blendAndPack, gridW: width, gridH: height)
-        }
+        finalEnc.setComputePipelineState(conv.finalWarpBlendToBGRA)
+        finalEnc.setTexture(p.srcTex0Full, index: 0)
+        finalEnc.setTexture(p.srcTex1Full, index: 1)
+        finalEnc.setTexture(outTex, index: 2)
+        finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
+        finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 1)
+        var fullDim = SIMD2<UInt32>(UInt32(width), UInt32(height))
+        var intDim = SIMD2<UInt32>(UInt32(intW), UInt32(intH))
+        var valueScale: Float = useInternalScale ? Float(1.0 / internalScale) : 1.0
+        var splitX: UInt32 = 0
+        var drbaParams = SIMD2<Float>(timestep, 0.0)
+        finalEnc.setBytes(&fullDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
+        finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+        finalEnc.setBytes(&valueScale, length: MemoryLayout<Float>.size, index: 4)
+        finalEnc.setBytes(&splitX, length: MemoryLayout<UInt32>.size, index: 5)
+        finalEnc.setBytes(&drbaParams, length: MemoryLayout<SIMD2<Float>>.size, index: 6)
+        dispatch2D(finalEnc, conv.finalWarpBlendToBGRA, gridW: outTex.width, gridH: outTex.height)
         finalEnc.endEncoding()
 
         if gpuTimingEnabled {
@@ -1013,7 +961,9 @@ public final class IFNetGraph {
                           prevImgIntBuf:  MTLBuffer, currImgIntBuf:  MTLBuffer,
                           prevImgFullBuf: MTLBuffer, currImgFullBuf: MTLBuffer,
                           timesteps:      [Float],
-                          outputs:        [CVPixelBuffer]) throws {
+                          outputs:        [CVPixelBuffer],
+                          splitRatio:     Float = 0.0,
+                          drbaStrength:   Float = 0.0) throws {
         var completed = false
         defer { if !completed { cacheReusable = false } }
         lastStreamTiming = nil
@@ -1022,7 +972,9 @@ public final class IFNetGraph {
         // 输出可以裁剪，但不得超出完整推理网格。
         guard outputs.allSatisfy({ output in
             let w = CVPixelBufferGetWidth(output), h = CVPixelBufferGetHeight(output)
-            return (w == width && h == height) || ((supportsCroppedOutput || CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) && w <= width && h <= height)
+            let outFmt = CVPixelBufferGetPixelFormatType(output)
+            let isPlanarYUV = (outFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || outFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+            return (w == width && h == height) || ((supportsCroppedOutput || isPlanarYUV) && w <= width && h <= height)
         }) else {
             throw IFNetError.dimensionsMismatch
         }
@@ -1070,24 +1022,39 @@ public final class IFNetGraph {
         let f0TD = MPSGraphTensorData(prevFeatBuf, shape: intFeat4Shape, dataType: .float16)
         let f1TD = MPSGraphTensorData(currFeatBuf, shape: intFeat4Shape, dataType: .float16)
 
-        // Warped feature tensor-data (filled per-stage).
-        let wf0TD = MPSGraphTensorData(p.stageWf0Buf, shape: intFeat4Shape, dataType: .float16)
-        let wf1TD = MPSGraphTensorData(p.stageWf1Buf, shape: intFeat4Shape, dataType: .float16)
-
-        // Flow/mask ping-pong accumulators.
-        let flowAccTD_A = MPSGraphTensorData(p.flowAccBufA, shape: flowShape, dataType: .float16)
-        let maskAccTD_A = MPSGraphTensorData(p.maskAccBufA, shape: maskShape, dataType: .float16)
-        let flowAccTD_B = MPSGraphTensorData(p.flowAccBufB, shape: flowShape, dataType: .float16)
-        let maskAccTD_B = MPSGraphTensorData(p.maskAccBufB, shape: maskShape, dataType: .float16)
-        let flowRawTD   = MPSGraphTensorData(p.flowRawBuf,  shape: flowShape, dataType: .float16)
-        let maskRawTD   = MPSGraphTensorData(p.maskRawBuf,  shape: maskShape, dataType: .float16)
-
-        // Feat ping-pong accumulators.
-        let featAccTD_A = MPSGraphTensorData(p.stageFeatBufA, shape: intFeat8Shape, dataType: .float16)
-        let featAccTD_B = MPSGraphTensorData(p.stageFeatBufB, shape: intFeat8Shape, dataType: .float16)
-
-        let stageWarped0TD = MPSGraphTensorData(p.stageWarped0Buf, shape: intRGBShape, dataType: .float16)
-        let stageWarped1TD = MPSGraphTensorData(p.stageWarped1Buf, shape: intRGBShape, dataType: .float16)
+        // Per-slot tensor-data wrappers (2 slots when internalScale <= 0.5 for multi-timestep GPU overlap).
+        struct StageSlotTD {
+            let buffers: BufferPool.StageSlot
+            let wf0TD: MPSGraphTensorData
+            let wf1TD: MPSGraphTensorData
+            let flowAccTD_A: MPSGraphTensorData
+            let maskAccTD_A: MPSGraphTensorData
+            let flowAccTD_B: MPSGraphTensorData
+            let maskAccTD_B: MPSGraphTensorData
+            let flowRawTD: MPSGraphTensorData
+            let maskRawTD: MPSGraphTensorData
+            let featAccTD_A: MPSGraphTensorData
+            let featAccTD_B: MPSGraphTensorData
+            let stageWarped0TD: MPSGraphTensorData
+            let stageWarped1TD: MPSGraphTensorData
+        }
+        let slotTDs: [StageSlotTD] = p.stageSlots.map { s in
+            StageSlotTD(
+                buffers: s,
+                wf0TD: MPSGraphTensorData(s.stageWf0Buf, shape: intFeat4Shape, dataType: .float16),
+                wf1TD: MPSGraphTensorData(s.stageWf1Buf, shape: intFeat4Shape, dataType: .float16),
+                flowAccTD_A: MPSGraphTensorData(s.flowAccBufA, shape: flowShape, dataType: .float16),
+                maskAccTD_A: MPSGraphTensorData(s.maskAccBufA, shape: maskShape, dataType: .float16),
+                flowAccTD_B: MPSGraphTensorData(s.flowAccBufB, shape: flowShape, dataType: .float16),
+                maskAccTD_B: MPSGraphTensorData(s.maskAccBufB, shape: maskShape, dataType: .float16),
+                flowRawTD: MPSGraphTensorData(s.flowRawBuf, shape: flowShape, dataType: .float16),
+                maskRawTD: MPSGraphTensorData(s.maskRawBuf, shape: maskShape, dataType: .float16),
+                featAccTD_A: MPSGraphTensorData(s.stageFeatBufA, shape: intFeat8Shape, dataType: .float16),
+                featAccTD_B: MPSGraphTensorData(s.stageFeatBufB, shape: intFeat8Shape, dataType: .float16),
+                stageWarped0TD: MPSGraphTensorData(s.stageWarped0Buf, shape: intRGBShape, dataType: .float16),
+                stageWarped1TD: MPSGraphTensorData(s.stageWarped1Buf, shape: intRGBShape, dataType: .float16)
+            )
+        }
 
         // Resolve immutable timestep tensors before submitting GPU work.
         let timestepBuffers = try timesteps.map { try pool.timestepBuffer($0) }
@@ -1187,10 +1154,11 @@ public final class IFNetGraph {
             enc.endEncoding()
         }
 
-        // One ordered Metal queue and tracked scratch resources serialize GPU
-        // dependencies. CPU encoding of the next timestep can overlap execution
-        // of the previous one; there is no CPU wait between normal timesteps.
+        // Alternate between independent StageSlots across timesteps (2 slots for Fast/Balanced)
+        // so GPU execution of timestep N+1's stages can overlap with timestep N's final warp.
         for outIdx in timesteps.indices {
+            let slot = slotTDs[outIdx % slotTDs.count]
+            let sb = slot.buffers
             let tTD = MPSGraphTensorData(timestepBuffers[outIdx], shape: maskShape, dataType: .float16)
             if outIdx > 0 {
                 guard let cb2 = queue.makeCommandBuffer() else {
@@ -1214,9 +1182,9 @@ public final class IFNetGraph {
 
                 let outFeatTD: MPSGraphTensorData
                 if i == 0 {
-                    outFeatTD = featAccTD_A
+                    outFeatTD = slot.featAccTD_A
                 } else {
-                    outFeatTD = featIsInSlotA ? featAccTD_B : featAccTD_A
+                    outFeatTD = featIsInSlotA ? slot.featAccTD_B : slot.featAccTD_A
                 }
 
                 let orderedData: [MPSGraphTensorData]
@@ -1224,9 +1192,9 @@ public final class IFNetGraph {
                     orderedData = [img0IntTD, img1IntTD, f0TD, f1TD, tTD]
                 } else {
                     orderedData = [
-                        img0IntTD, img1IntTD, tTD,
+                        tTD,
                         warped0IntTD!, warped1IntTD!,
-                        wf0TD, wf1TD,
+                        slot.wf0TD, slot.wf1TD,
                         accMaskTD!, accFeatTD!, accFlowTD!,
                     ]
                 }
@@ -1235,19 +1203,19 @@ public final class IFNetGraph {
                 if i == 0 {
                     _ = stage.executable.encode(to: mpsCB,
                                                  inputs: inputs,
-                                                 results: [flowAccTD_A, maskAccTD_A, outFeatTD],
+                                                 results: [slot.flowAccTD_A, slot.maskAccTD_A, outFeatTD],
                                                  executionDescriptor: nil)
-                    accFlowTD    = flowAccTD_A
-                    accMaskTD    = maskAccTD_A
-                    accFlowBuf   = p.flowAccBufA
-                    accMaskBuf   = p.maskAccBufA
+                    accFlowTD    = slot.flowAccTD_A
+                    accMaskTD    = slot.maskAccTD_A
+                    accFlowBuf   = sb.flowAccBufA
+                    accMaskBuf   = sb.maskAccBufA
                     accFeatTD    = outFeatTD
                     accIsInSlotA = true
                     featIsInSlotA = true
                 } else {
                     _ = stage.executable.encode(to: mpsCB,
                                                  inputs: inputs,
-                                                 results: [flowRawTD, maskRawTD, outFeatTD],
+                                                 results: [slot.flowRawTD, slot.maskRawTD, outFeatTD],
                                                  executionDescriptor: nil)
 
                     guard let prevFlowTD = accFlowTD, let prevMaskTD = accMaskTD else {
@@ -1259,15 +1227,15 @@ public final class IFNetGraph {
                     let newFlowAccBuf: MTLBuffer
                     let newMaskAccBuf: MTLBuffer
                     if accIsInSlotA {
-                        newFlowAccTD  = flowAccTD_B
-                        newMaskAccTD  = maskAccTD_B
-                        newFlowAccBuf = p.flowAccBufB
-                        newMaskAccBuf = p.maskAccBufB
+                        newFlowAccTD  = slot.flowAccTD_B
+                        newMaskAccTD  = slot.maskAccTD_B
+                        newFlowAccBuf = sb.flowAccBufB
+                        newMaskAccBuf = sb.maskAccBufB
                     } else {
-                        newFlowAccTD  = flowAccTD_A
-                        newMaskAccTD  = maskAccTD_A
-                        newFlowAccBuf = p.flowAccBufA
-                        newMaskAccBuf = p.maskAccBufA
+                        newFlowAccTD  = slot.flowAccTD_A
+                        newMaskAccTD  = slot.maskAccTD_A
+                        newFlowAccBuf = sb.flowAccBufA
+                        newMaskAccBuf = sb.maskAccBufA
                     }
 
                     if var rounding = accumulationRounding {
@@ -1277,10 +1245,10 @@ public final class IFNetGraph {
                         }
                         encoder.setComputePipelineState(conv.accumulateFlowMask)
                         encoder.setBuffer(accFlowBuf!, offset: 0, index: 0)
-                        encoder.setBuffer(p.flowRawBuf, offset: 0, index: 1)
+                        encoder.setBuffer(sb.flowRawBuf, offset: 0, index: 1)
                         encoder.setBuffer(newFlowAccBuf, offset: 0, index: 2)
                         encoder.setBuffer(accMaskBuf!, offset: 0, index: 3)
-                        encoder.setBuffer(p.maskRawBuf, offset: 0, index: 4)
+                        encoder.setBuffer(sb.maskRawBuf, offset: 0, index: 4)
                         encoder.setBuffer(newMaskAccBuf, offset: 0, index: 5)
                         var dimensions = SIMD2<UInt32>(UInt32(intW), UInt32(intH))
                         encoder.setBytes(&dimensions, length: MemoryLayout<SIMD2<UInt32>>.size, index: 6)
@@ -1289,11 +1257,12 @@ public final class IFNetGraph {
                         encoder.endEncoding()
                     } else {
                         _ = addFlowExecutable.encode(to: mpsCB,
-                                                      inputs: [prevFlowTD, flowRawTD],
+                                                      inputs: [prevFlowTD, slot.flowRawTD],
                                                       results: [newFlowAccTD],
                                                       executionDescriptor: nil)
-                        try encodeStageMask(to: mpsCB, previous: prevMaskTD, raw: maskRawTD,
-                                        output: newMaskAccTD, outputBuffer: newMaskAccBuf)
+                        try encodeStageMask(to: mpsCB, previous: prevMaskTD, raw: slot.maskRawTD,
+                                            rawBuffer: sb.maskRawBuf,
+                                            output: newMaskAccTD, outputBuffer: newMaskAccBuf)
                     }
 
                     accFlowTD    = newFlowAccTD
@@ -1343,38 +1312,23 @@ public final class IFNetGraph {
                     throw IFNetError.commandBufferFailed("stage \(i) post-encoder failed")
                 }
 
-                enc.setComputePipelineState(conv.flowSplit)
-                enc.setBuffer(accFlowBuf!, offset: 0, index: 0)
-                enc.setTexture(p.stageFlowTex0, index: 0)
-                enc.setTexture(p.stageFlowTex1, index: 1)
-                dispatch2D(enc, conv.flowSplit, gridW: intW, gridH: intH)
-
-                warp.encode(into: enc, source: p.srcTex0Int, flow: p.stageFlowTex0, output: p.stageWarpedTex0)
-                warp.encode(into: enc, source: p.srcTex1Int, flow: p.stageFlowTex1, output: p.stageWarpedTex1)
-
-                enc.setComputePipelineState(conv.rgbaTexToRGBBuf)
-                enc.setTexture(p.stageWarpedTex0, index: 0)
-                enc.setBuffer(p.stageWarped0Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-                enc.setTexture(p.stageWarpedTex1, index: 0)
-                enc.setBuffer(p.stageWarped1Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexToRGBBuf, gridW: intW, gridH: intH)
-
-                warp.encode(into: enc, source: p.f0Tex, flow: p.stageFlowTex0, output: p.stageWf0Tex)
-                warp.encode(into: enc, source: p.f1Tex, flow: p.stageFlowTex1, output: p.stageWf1Tex)
-
-                enc.setComputePipelineState(conv.rgbaTexTo4ChBuf)
-                enc.setTexture(p.stageWf0Tex, index: 0)
-                enc.setBuffer(p.stageWf0Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
-                enc.setTexture(p.stageWf1Tex, index: 0)
-                enc.setBuffer(p.stageWf1Buf, offset: 0, index: 0)
-                dispatch2D(enc, conv.rgbaTexTo4ChBuf, gridW: intW, gridH: intH)
+                warp.encodeStageDirect(into: enc,
+                                       src0: p.srcTex0Int,
+                                       src1: p.srcTex1Int,
+                                       f0: p.f0Tex,
+                                       f1: p.f1Tex,
+                                       accFlow: accFlowBuf!,
+                                       warped0: sb.stageWarped0Buf,
+                                       warped1: sb.stageWarped1Buf,
+                                       wf0: sb.stageWf0Buf,
+                                       wf1: sb.stageWf1Buf,
+                                       width: intW,
+                                       height: intH)
 
                 enc.endEncoding()
 
-                warped0IntTD = stageWarped0TD
-                warped1IntTD = stageWarped1TD
+                warped0IntTD = slot.stageWarped0TD
+                warped1IntTD = slot.stageWarped1TD
             }
 
             // 5. Final flow/mask + full-res warp + blend + writeout for THIS timestep.
@@ -1383,8 +1337,10 @@ public final class IFNetGraph {
                   let finalFlowIntBuf = accFlowBuf else {
                 // No stages ran — fallback. Convert prev img to this output.
                 let output = outputs[outIdx]
-                guard CVPixelBufferGetPixelFormatType(output) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
-                    throw IFNetError.commandBufferFailed("NV12 output requires inference stages")
+                let fallbackFmt = CVPixelBufferGetPixelFormatType(output)
+                guard fallbackFmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                      fallbackFmt != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange else {
+                    throw IFNetError.commandBufferFailed("YUV output requires inference stages")
                 }
                 let outTex = try PixelBufferConvert.makeTexture(from: output, textureCache: textureCache)
                 guard let enc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
@@ -1410,66 +1366,42 @@ public final class IFNetGraph {
             let packedTexture = planar ? nil : try PixelBufferConvert.makeTexture(from: output, textureCache: textureCache)
             if let nv12 { outputPlanes.append(nv12) }
 
+            // Single-dispatch fused final full-res flow upsample + dual warp + blend + NV12/P010/BGRA writeout.
             guard let finalEnc = mpsCB.commandBuffer.makeComputeCommandEncoder() else {
                 throw IFNetError.commandBufferFailed("final warp encoder failed")
             }
-            if useInternalScale {
-                finalEnc.setComputePipelineState(conv.flowUpsampleSplit)
-                finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-                var intDim: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-                var valueScale: Float = Float(1.0 / internalScale)
-                finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
-                finalEnc.setBytes(&valueScale, length: MemoryLayout<Float>.size, index: 2)
-                finalEnc.setTexture(p.finalFlowTex0, index: 0)
-                finalEnc.setTexture(p.finalFlowTex1, index: 1)
-                dispatch2D(finalEnc, conv.flowUpsampleSplit, gridW: width, gridH: height)
-            } else {
-                finalEnc.setComputePipelineState(conv.flowSplit)
-                finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
-                finalEnc.setTexture(p.finalFlowTex0, index: 0)
-                finalEnc.setTexture(p.finalFlowTex1, index: 1)
-                dispatch2D(finalEnc, conv.flowSplit, gridW: width, gridH: height)
-            }
-
-            warp.encodeToBuffer(into: finalEnc,
-                                 source: p.srcTex0Full,
-                                 flow: p.finalFlowTex0,
-                                 output: p.finalWarped0Buf,
-                                 width: width, height: height)
-            warp.encodeToBuffer(into: finalEnc,
-                                 source: p.srcTex1Full,
-                                 flow: p.finalFlowTex1,
-                                 output: p.finalWarped1Buf,
-                                 width: width, height: height)
-
+            let valueScale: Float = useInternalScale ? Float(1.0 / internalScale) : 1.0
+            let outW = CVPixelBufferGetWidth(output)
+            let clampedSplit = min(1.0, max(0.0, splitRatio))
+            var splitX: UInt32 = clampedSplit > 0.001 ? (UInt32((Float(outW) * clampedSplit).rounded()) & ~1) : 0
+            var drbaParams = SIMD2<Float>(timesteps[outIdx], drbaStrength)
             if let nv12 {
-                nv12.encode(finalEnc, pipeline: nv12.is10Bit ? conv.blendToP010 : conv.blendToNV12,
-                    previous: p.finalWarped0Buf, current: p.finalWarped1Buf, mask: resolvedMaskBuf,
-                    width: width, height: height, maskWidth: intW, maskHeight: intH)
+                nv12.encodeFinalWarpBlend(finalEnc,
+                                          pipeline: nv12.is10Bit ? conv.finalWarpBlendToP010 : conv.finalWarpBlendToNV12,
+                                          src0: p.srcTex0Full, src1: p.srcTex1Full,
+                                          flow: finalFlowIntBuf, mask: resolvedMaskBuf,
+                                          fullWidth: width, fullHeight: height,
+                                          intWidth: intW, intHeight: intH,
+                                          valueScale: valueScale,
+                                          splitX: splitX,
+                                          timestep: timesteps[outIdx],
+                                          drbaStrength: drbaStrength)
             } else if let outTex = packedTexture {
-            let cropped = outTex.width != width || outTex.height != height
-            let blendMask = cropped ? conv.blendUpsampleMaskAndPackCropped : conv.blendUpsampleMaskAndPack
-            if cropped {
-                var sourceDim = SIMD2<UInt32>(UInt32(width), UInt32(height))
-                finalEnc.setBytes(&sourceDim, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 4)
-            }
-            if useInternalScale {
-                finalEnc.setComputePipelineState(blendMask)
-                finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-                finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-                finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-                var intDimM: SIMD2<UInt32> = SIMD2(UInt32(intW), UInt32(intH))
-                finalEnc.setBytes(&intDimM, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
-                finalEnc.setTexture(outTex, index: 0)
-                dispatch2D(finalEnc, blendMask, gridW: outTex.width, gridH: outTex.height)
-            } else {
-                finalEnc.setComputePipelineState(conv.blendAndPack)
-                finalEnc.setBuffer(p.finalWarped0Buf, offset: 0, index: 0)
-                finalEnc.setBuffer(p.finalWarped1Buf, offset: 0, index: 1)
-                finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 2)
-                finalEnc.setTexture(outTex, index: 0)
-                dispatch2D(finalEnc, conv.blendAndPack, gridW: width, gridH: height)
-            }
+                finalEnc.setComputePipelineState(conv.finalWarpBlendToBGRA)
+                finalEnc.setTexture(p.srcTex0Full, index: 0)
+                finalEnc.setTexture(p.srcTex1Full, index: 1)
+                finalEnc.setTexture(outTex, index: 2)
+                finalEnc.setBuffer(finalFlowIntBuf, offset: 0, index: 0)
+                finalEnc.setBuffer(resolvedMaskBuf, offset: 0, index: 1)
+                var fullDim = SIMD2<UInt32>(UInt32(width), UInt32(height))
+                var intDim = SIMD2<UInt32>(UInt32(intW), UInt32(intH))
+                var scaleVal = valueScale
+                finalEnc.setBytes(&fullDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
+                finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+                finalEnc.setBytes(&scaleVal, length: MemoryLayout<Float>.size, index: 4)
+                finalEnc.setBytes(&splitX, length: MemoryLayout<UInt32>.size, index: 5)
+                finalEnc.setBytes(&drbaParams, length: MemoryLayout<SIMD2<Float>>.size, index: 6)
+                dispatch2D(finalEnc, conv.finalWarpBlendToBGRA, gridW: outTex.width, gridH: outTex.height)
             }
             finalEnc.endEncoding()
 
@@ -1511,12 +1443,13 @@ public final class IFNetGraph {
 
     private func encodeStageMask(to command: MPSCommandBuffer,
                                  previous: MPSGraphTensorData, raw: MPSGraphTensorData,
+                                 rawBuffer: MTLBuffer,
                                  output: MPSGraphTensorData, outputBuffer: MTLBuffer) throws {
         if replacesStageMask {
             guard let blit = command.commandBuffer.makeBlitCommandEncoder() else {
                 throw IFNetError.commandBufferFailed("mask replacement encoder")
             }
-            blit.copy(from: pool.maskRawBuf, sourceOffset: 0, to: outputBuffer,
+            blit.copy(from: rawBuffer, sourceOffset: 0, to: outputBuffer,
                       destinationOffset: 0, size: internalWidth * internalHeight * 2)
             blit.endEncoding()
         } else {

@@ -32,21 +32,40 @@ func nv12Buffer(_ width:Int,_ height:Int,_ shift:Int) throws -> CVPixelBuffer {
  CVBufferSetAttachment(pixel,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
  return pixel
 }
+func p010Buffer(_ width:Int,_ height:Int,_ shift:Int) throws -> CVPixelBuffer {
+ var pixel:CVPixelBuffer?
+ let attrs:[String:Any]=[kCVPixelBufferMetalCompatibilityKey as String:true,kCVPixelBufferIOSurfacePropertiesKey as String:[:]]
+ guard width%2==0,height%2==0,CVPixelBufferCreate(nil,width,height,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,attrs as CFDictionary,&pixel)==kCVReturnSuccess,let pixel else {throw BackendError.invalid("P010 allocation failed")}
+ guard CVPixelBufferLockBaseAddress(pixel,[])==kCVReturnSuccess else {throw BackendError.invalid("Pixel lock failed")}
+ defer{CVPixelBufferUnlockBaseAddress(pixel,[])}
+ for plane in 0..<2 {
+  guard let base=CVPixelBufferGetBaseAddressOfPlane(pixel,plane) else{throw BackendError.invalid("Missing P010 plane")}
+  let strideBytes=CVPixelBufferGetBytesPerRowOfPlane(pixel,plane),rows=CVPixelBufferGetHeightOfPlane(pixel,plane)
+  let words=base.assumingMemoryBound(to:UInt16.self),strideWords=strideBytes/2
+  for y in 0..<rows {for x in 0..<strideWords {words[y*strideWords+x]=plane==0 ? UInt16((64+(x+y+shift)%876)<<6) : UInt16(512<<6)}}
+ }
+ CVBufferSetAttachment(pixel,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
+ CVBufferSetAttachment(pixel,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,.shouldPropagate)
+ CVBufferSetAttachment(pixel,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
+ CVBufferSetAttachment(pixel,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
+ return pixel
+}
 func benchmark(width:Int,height:Int,tier:RifeQualityTier,iterations:Int,
-               modelURL:URL=RifeConfiguration.bundledModelURL,sourceFPS:Int32=24,targetFPS:Int32=48,nv12:Bool=false) throws {
+               modelURL:URL=RifeConfiguration.bundledModelURL,sourceFPS:Int32=24,targetFPS:Int32=48,format:String="bgra") throws {
  guard (1...1000).contains(iterations),width>0,height>0,width<=4096,height<=4096,
        [24,30].contains(sourceFPS),[48,60].contains(targetFPS),targetFPS>sourceFPS else {throw BackendError.invalid("Invalid benchmark dimensions/count/FPS")}
+ let isNV12=(format=="nv12"),isP010=(format=="p010"),useYUV=(isNV12||isP010)
  let setupStart=ProcessInfo.processInfo.systemUptime
  let model=try RifeInterpolator(configuration:RifeConfiguration(modelURL:modelURL,qualityTier:tier))
  let stream=try model.makeStream(width:width,height:height)
- let a=try (nv12 ? nv12Buffer(width,height,0) : buffer(width,height,0))
- let b=try (nv12 ? nv12Buffer(width,height,4) : buffer(width,height,4))
+ let a=try (isP010 ? p010Buffer(width,height,0) : (isNV12 ? nv12Buffer(width,height,0) : buffer(width,height,0)))
+ let b=try (isP010 ? p010Buffer(width,height,4) : (isNV12 ? nv12Buffer(width,height,4) : buffer(width,height,4)))
  var timeline=try Timeline(fps:targetFPS)
  var pair=0
  func pushPair()throws->Int {
   let from=CMTime(value:Int64(pair),timescale:sourceFPS),to=CMTime(value:Int64(pair+1),timescale:sourceFPS)
   let fractions=try timeline.between(from,to).filter{$0.fraction>0.000001}.map(\.fraction)
-  let output=try stream.push(pair%2==0 ? b:a,timesteps:fractions,outputNV12:nv12)
+  let output=try stream.push(pair%2==0 ? b:a,timesteps:fractions,outputNV12:useYUV)
   guard output.count==fractions.count else{throw BackendError.invalid("Unexpected output count")}
   pair+=1
   return output.count
@@ -67,7 +86,7 @@ func benchmark(width:Int,height:Int,tier:RifeQualityTier,iterations:Int,
  let hash=SHA256.hash(data:try Data(contentsOf:modelURL,options:.mappedIfSafe)).map{String(format:"%02x",$0)}.joined()
  try Stats.emit(["kind":"model_stream_intervals","model":model.modelName,"model_sha256":hash,
   "device":MTLCreateSystemDefaultDevice()?.name ?? "N/A","width":width,"height":height,"tier":tier.rawValue,
-  "source_fps":sourceFPS,"target_fps":targetFPS,"pixel_format":nv12 ? "nv12" : "bgra",
+  "source_fps":sourceFPS,"target_fps":targetFPS,"pixel_format":format,
   "padding_multiple":model.modelPaddingMultiple,"warmup_pairs":3,"setup_and_warmup_ms":setupMS,
   "source_pairs":iterations,"generated_frames":generated,"wall_seconds":elapsed,
   "generated_fps":Double(generated)/elapsed,"source_pair_fps":Double(iterations)/elapsed,

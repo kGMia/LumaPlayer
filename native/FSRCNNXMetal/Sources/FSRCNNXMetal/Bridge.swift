@@ -34,10 +34,14 @@ private func model(_ handle:UnsafeMutableRawPointer)->FSRCNNXModel {Unmanaged<FS
     fsrProcessSplit(handle,input,left,0.0)
 }
 @c(iive_fsr_process_split) public func fsrProcessSplit(_ handle:UnsafeMutableRawPointer?,_ input:UnsafeRawPointer?,_ left:Int32,_ splitRatio:Float)->UnsafeMutableRawPointer? {
+    fsrProcessSplitOrig(handle,input,nil,left,0,splitRatio)
+}
+@c(iive_fsr_process_split_orig) public func fsrProcessSplitOrig(_ handle:UnsafeMutableRawPointer?,_ input:UnsafeRawPointer?,_ origSource:UnsafeRawPointer?,_ left:Int32,_ origLeft:Int32,_ splitRatio:Float)->UnsafeMutableRawPointer? {
     guard let handle,let input else{return nil}
     return autoreleasepool { do {
         let pixels=Unmanaged<CVPixelBuffer>.fromOpaque(input).takeUnretainedValue()
-        return Unmanaged.passRetained(try model(handle).process(pixels,chromaLeft:left != 0,splitRatio:splitRatio)).toOpaque()
+        let orig=origSource.map{Unmanaged<CVPixelBuffer>.fromOpaque($0).takeUnretainedValue()}
+        return Unmanaged.passRetained(try model(handle).process(pixels,chromaLeft:left != 0,splitRatio:splitRatio,originalSource:orig,originalChromaLeft:origLeft != 0)).toOpaque()
     }catch{return nil} }
 }
 @c(iive_fsr_process_batch) public func fsrProcessBatch(_ handle:UnsafeMutableRawPointer?,_ inputs:UnsafePointer<UnsafeRawPointer?>?,_ count:Int32,_ left:Int32,_ splitRatio:Float,_ outputs:UnsafeMutablePointer<UnsafeMutableRawPointer?>?)->Int32 {

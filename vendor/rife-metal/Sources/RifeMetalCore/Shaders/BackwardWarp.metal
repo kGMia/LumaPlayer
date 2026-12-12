@@ -450,3 +450,141 @@ kernel void rifeRGBATexToRGBBuf(
     output[outIdx + 1] = c.g;
     output[outIdx + 2] = c.b;
 }
+
+/// Fused intermediate-stage warp: reads [1, H, W, 4] fp16 accumulated flow buffer directly,
+/// bilinearly warps src0/src1 (RGB) and f0/f1 (4-ch features), and writes directly into
+/// packed fp16 output buffers (3-ch RGB for warped0/warped1, 4-ch for wf0/wf1).
+/// Replaces 9 compute dispatches (flowSplit + 4× backwardWarp + 2× rgbaTexToRGBBuf + 2× rgbaTexTo4ChBuf)
+/// and eliminates 6 intermediate texture round-trips per non-final IFNet stage.
+kernel void rifeBackwardWarpStageDirect(
+    texture2d<half, access::sample> src0 [[texture(0)]],
+    texture2d<half, access::sample> src1 [[texture(1)]],
+    texture2d<half, access::sample> f0   [[texture(2)]],
+    texture2d<half, access::sample> f1   [[texture(3)]],
+    device const half *accFlow           [[buffer(0)]],
+    device half *warped0                 [[buffer(1)]],
+    device half *warped1                 [[buffer(2)]],
+    device half *wf0                     [[buffer(3)]],
+    device half *wf1                     [[buffer(4)]],
+    constant uint2 &dim                  [[buffer(5)]],
+    uint2 gid                            [[thread_position_in_grid]]
+) {
+    if (gid.x >= dim.x || gid.y >= dim.y) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    uint pix = gid.y * dim.x + gid.x;
+    uint fBase = pix * 4;
+    float2 d0 = float2(float(accFlow[fBase + 0]), float(accFlow[fBase + 1]));
+    float2 d1 = float2(float(accFlow[fBase + 2]), float(accFlow[fBase + 3]));
+    float2 center = float2(gid) + float2(0.5, 0.5);
+    float2 c0 = center + d0;
+    float2 c1 = center + d1;
+
+    half4 w0 = src0.sample(s, c0);
+    half4 w1 = src1.sample(s, c1);
+    uint rgbBase = pix * 3;
+    warped0[rgbBase + 0] = w0.r;
+    warped0[rgbBase + 1] = w0.g;
+    warped0[rgbBase + 2] = w0.b;
+    warped1[rgbBase + 0] = w1.r;
+    warped1[rgbBase + 1] = w1.g;
+    warped1[rgbBase + 2] = w1.b;
+
+    half4 feat0 = f0.sample(s, c0);
+    half4 feat1 = f1.sample(s, c1);
+    wf0[fBase + 0] = feat0.r;
+    wf0[fBase + 1] = feat0.g;
+    wf0[fBase + 2] = feat0.b;
+    wf0[fBase + 3] = feat0.a;
+    wf1[fBase + 0] = feat1.r;
+    wf1[fBase + 1] = feat1.g;
+    wf1[fBase + 2] = feat1.b;
+    wf1[fBase + 3] = feat1.a;
+}
+
+/// Fused final full-res flow upsample + dual backward warp + mask upsample + BGRA8 pack.
+/// Supports both full-res (intDim == fullDim) and internal-scale tiers, as well as cropped outputs.
+kernel void rifeFinalWarpBlendToBGRA(
+    texture2d<half, access::sample> src0  [[texture(0)]],
+    texture2d<half, access::sample> src1  [[texture(1)]],
+    texture2d<half, access::write> output [[texture(2)]],
+    device const half *flow               [[buffer(0)]],
+    device const half *mask               [[buffer(1)]],
+    constant uint2 &fullDim               [[buffer(2)]],
+    constant uint2 &intDim                [[buffer(3)]],
+    constant float &valueScale            [[buffer(4)]],
+    constant uint &splitX                 [[buffer(5)]],
+    constant float2 &drbaParams           [[buffer(6)]],
+    uint2 gid                             [[thread_position_in_grid]]
+) {
+    uint outW = output.get_width(), outH = output.get_height();
+    if (gid.x >= outW || gid.y >= outH) return;
+    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::linear);
+    if (splitX > 0u && gid.x < splitX) {
+        constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
+        half3 orig = src0.sample(nearestSampler, float2(gid) + 0.5f).rgb;
+        output.write(half4(orig.r, orig.g, orig.b, 1.0h), gid);
+        return;
+    }
+    float2 d0, d1;
+    float m;
+    if (intDim.x == fullDim.x && intDim.y == fullDim.y) {
+        uint pix = gid.y * fullDim.x + gid.x;
+        uint fBase = pix * 4u;
+        d0 = float2(float(flow[fBase + 0]), float(flow[fBase + 1]));
+        d1 = float2(float(flow[fBase + 2]), float(flow[fBase + 3]));
+        m = float(mask[pix]);
+    } else {
+        float2 uv = (float2(gid) + 0.5f) * float2(intDim) / float2(fullDim) - 0.5f;
+        int2 base = int2(floor(uv));
+        float2 f = uv - float2(base);
+        int2 hi = int2(intDim) - 1;
+        int2 p00 = clamp(base, int2(0), hi);
+        int2 p11 = clamp(base + 1, int2(0), hi);
+        uint i00 = uint(p00.y * int(intDim.x) + p00.x);
+        uint i01 = uint(p00.y * int(intDim.x) + p11.x);
+        uint i10 = uint(p11.y * int(intDim.x) + p00.x);
+        uint i11 = uint(p11.y * int(intDim.x) + p11.x);
+        uint b00 = i00 * 4u, b01 = i01 * 4u, b10 = i10 * 4u, b11 = i11 * 4u;
+        float4 v00 = float4(float(flow[b00]), float(flow[b00 + 1]), float(flow[b00 + 2]), float(flow[b00 + 3]));
+        float4 v01 = float4(float(flow[b01]), float(flow[b01 + 1]), float(flow[b01 + 2]), float(flow[b01 + 3]));
+        float4 v10 = float4(float(flow[b10]), float(flow[b10 + 1]), float(flow[b10 + 2]), float(flow[b10 + 3]));
+        float4 v11 = float4(float(flow[b11]), float(flow[b11 + 1]), float(flow[b11 + 2]), float(flow[b11 + 3]));
+        float4 fl = mix(mix(v00, v01, f.x), mix(v10, v11, f.x), f.y) * valueScale;
+        d0 = fl.xy;
+        d1 = fl.zw;
+        m = mix(mix(float(mask[i00]), float(mask[i01]), f.x),
+                mix(float(mask[i10]), float(mask[i11]), f.x), f.y);
+    }
+    float2 center = float2(gid) + float2(0.5f, 0.5f);
+    half3 w0 = src0.sample(s, center + d0).rgb;
+    half3 w1 = src1.sample(s, center + d1).rgb;
+
+    float normY = float(gid.y) / max(1.0f, float(outH));
+    if (normY >= 0.78f || normY <= 0.14f) {
+        float diff = abs(float(w0.r) - float(w1.r)) + abs(float(w0.g) - float(w1.g)) + abs(float(w0.b) - float(w1.b));
+        float hiLuma = max(max(float(w0.g), float(w1.g)), 0.0f);
+        if (diff > 0.75f && hiLuma > 0.65f) {
+            m = clamp(m * 3.0f, -8.0f, 8.0f);
+        }
+    }
+    half mSig = 1.0h / (1.0h + exp(-half(m)));
+    float3 blended = clamp(float3(w0 * mSig + w1 * (1.0h - mSig)), 0.0f, 1.0f);
+    if (drbaParams.y > 0.001f) {
+        float t = drbaParams.x;
+        float strength = drbaParams.y;
+        float flowMag = length(d0) + length(d1);
+        float flowErr = length(d0 * (1.0f - t) + d1 * t) / (flowMag + 0.75f);
+        float photoErr = length(float3(w0) - float3(w1));
+        float nonLinear = clamp(smoothstep(0.18f, 0.52f, flowErr) * 0.65f +
+                                smoothstep(0.14f, 0.42f, photoErr) * 0.75f, 0.0f, 1.0f);
+        float motionGate = max(smoothstep(0.35f, 1.5f, flowMag), smoothstep(0.18f, 0.40f, photoErr));
+        float snapWeight = clamp(nonLinear * strength * motionGate, 0.0f, 1.0f);
+        if (snapWeight > 0.001f) {
+            constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
+            half3 nearest = (t < 0.5f) ? src0.sample(nearestSampler, center).rgb
+                                       : src1.sample(nearestSampler, center).rgb;
+            blended = mix(blended, clamp(float3(nearest), 0.0f, 1.0f), snapWeight);
+        }
+    }
+    output.write(half4(half(blended.r), half(blended.g), half(blended.b), 1.0h), gid);
+}

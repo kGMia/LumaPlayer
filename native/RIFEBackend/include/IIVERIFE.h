@@ -73,6 +73,8 @@ int32_t iive_stream_set_tier(void *handle,int32_t tier);
 // preparing (push emits source holds, synthesized=0), 0 applied, -1 failed.
 // Poll with the desired tier before each push. Reset/finish/destroy cancels it.
 int32_t iive_stream_request_tier(void *handle,int32_t tier);
+// Sets Anime DRBA cadence-preserving strength in [0.0, 1.0] (0.0 disables DRBA).
+void iive_stream_set_drba(void *handle,float strength);
 int32_t iive_stream_push(void *handle,const void *pixels,double pts);
 // Exact-seek pre-roll only: source holds on the unchanged output clock, no AI.
 // Caller guarantees these intervals cannot be displayed; restore normal push
@@ -81,6 +83,9 @@ int32_t iive_stream_push_preroll(void *handle,const void *pixels,double pts,int3
 // Same as iive_stream_push_preroll, accepting an optional precomputed 384-byte interior luma
 // signature (e.g. from GPU compute) so FrameProcessor skips CPU CVPixelBufferLockBaseAddress.
 int32_t iive_stream_push_preroll_sig(void *handle,const void *pixels,double pts,int32_t preroll,const uint8_t *sig,int32_t sig_len);
+// Same as iive_stream_push_preroll_sig, fusing split-screen comparison (left=prev, right=interp)
+// directly inside the final Metal kernel without CPU CVPixelBufferLockBaseAddress or split_pool.
+int32_t iive_stream_push_preroll_sig_split(void *handle,const void *pixels,double pts,int32_t preroll,const uint8_t *sig,int32_t sig_len,float split);
 int32_t iive_stream_finish(void *handle,double end_pts);
 // NULL when empty. Returned CVPixelBuffer is +1, released via release_frame.
 void *iive_stream_pop(void *handle,double *pts,int32_t *synthesized);

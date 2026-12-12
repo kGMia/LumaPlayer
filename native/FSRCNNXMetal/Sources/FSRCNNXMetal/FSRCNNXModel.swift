@@ -267,13 +267,15 @@ public final class FSRCNNXModel {
             float sampleY = clamp(float(y.read(gid).r) * lumaScale, 0.0f, 1.0f);
             out[gid.y*y.get_width()+gid.x]=half(sampleY);
         }
-        // Fused 2x2-block output kernel: 1 thread per input pixel writes 4 luma + 1 chroma
-        // (4x fewer thread dispatches, coalesced half4 subpixel load, zero UV branch divergence).
+        // Fused 2x2-block output kernel: 1 thread per input pixel writes 4 luma + 1 chroma.
+        // chromaParams: .x = input UV shift, .y = input scale (1.0 for 8-bit, 257/256 for P010),
+        // .z = splitRatio in [0, 1], .w = origUV shift.
         kernel void fsrWriteNV12(device const half4 *subpixel [[buffer(0)]],
                                  texture2d<half,access::sample> sourceUV [[texture(0)]],
                                  texture2d<half,access::write> y [[texture(1)]],
                                  texture2d<half,access::write> uv [[texture(2)]],
-                                 texture2d<half,access::sample> sourceY [[texture(3)]],
+                                 texture2d<half,access::sample> origY [[texture(3)]],
+                                 texture2d<half,access::sample> origUV [[texture(4)]],
                                  constant float4 &chromaParams [[buffer(1)]],
                                  uint2 gid [[thread_position_in_grid]]) {
             uint uvW = uv.get_width();
@@ -284,7 +286,6 @@ public final class FSRCNNXModel {
             float invW = 1.0f / float(y.get_width());
             float invH = 1.0f / float(y.get_height());
             half4 sp = subpixel[gid.y * uvW + gid.x];
-            // subpixelOrder = x*2 + y -> [0]=(0,0), [1]=(0,1), [2]=(1,0), [3]=(1,1)
             float splitRatio = chromaParams.z;
             half y00 = half(clamp(float(sp[0]), 0.0f, 1.0f));
             half y01 = half(clamp(float(sp[1]), 0.0f, 1.0f));
@@ -296,12 +297,12 @@ public final class FSRCNNXModel {
                 float v0 = (float(base.y) + 0.5f) * invH;
                 float v1 = (float(base.y + 1) + 0.5f) * invH;
                 if (u0 < splitRatio) {
-                    y00 = half(clamp(float(sourceY.sample(s, float2(u0, v0)).r) * chromaParams.y, 0.0f, 1.0f));
-                    y01 = half(clamp(float(sourceY.sample(s, float2(u0, v1)).r) * chromaParams.y, 0.0f, 1.0f));
+                    y00 = half(clamp(float(origY.sample(s, float2(u0, v0)).r) * chromaParams.y, 0.0f, 1.0f));
+                    y01 = half(clamp(float(origY.sample(s, float2(u0, v1)).r) * chromaParams.y, 0.0f, 1.0f));
                 }
                 if (u1 < splitRatio) {
-                    y10 = half(clamp(float(sourceY.sample(s, float2(u1, v0)).r) * chromaParams.y, 0.0f, 1.0f));
-                    y11 = half(clamp(float(sourceY.sample(s, float2(u1, v1)).r) * chromaParams.y, 0.0f, 1.0f));
+                    y10 = half(clamp(float(origY.sample(s, float2(u1, v0)).r) * chromaParams.y, 0.0f, 1.0f));
+                    y11 = half(clamp(float(origY.sample(s, float2(u1, v1)).r) * chromaParams.y, 0.0f, 1.0f));
                 }
             }
             y.write(half4(y00, 0, 0, 1), uint2(base.x,     base.y));
@@ -309,8 +310,16 @@ public final class FSRCNNXModel {
             y.write(half4(y10, 0, 0, 1), uint2(base.x + 1, base.y));
             y.write(half4(y11, 0, 0, 1), uint2(base.x + 1, base.y + 1));
             float2 pos = (float2(gid) + 0.5f) / float2(uvW, uvH);
-            pos.x += chromaParams.x / float(sourceUV.get_width());
-            float2 chroma = clamp(float2(sourceUV.sample(s, pos).rg) * chromaParams.y, 0.0f, 1.0f);
+            bool useOrigUV = (splitRatio > 0.0f && pos.x < splitRatio);
+            float2 chroma;
+            if (useOrigUV) {
+                float2 opos = pos;
+                opos.x += chromaParams.w / float(origUV.get_width());
+                chroma = clamp(float2(origUV.sample(s, opos).rg) * chromaParams.y, 0.0f, 1.0f);
+            } else {
+                pos.x += chromaParams.x / float(sourceUV.get_width());
+                chroma = clamp(float2(sourceUV.sample(s, pos).rg) * chromaParams.y, 0.0f, 1.0f);
+            }
             uv.write(half4(half2(chroma), 0, 1), gid);
         }
         """
@@ -502,20 +511,20 @@ public final class FSRCNNXModel {
         let x=pipeline.threadExecutionWidth,y=max(1,pipeline.maxTotalThreadsPerThreadgroup/x)
         encoder.dispatchThreads(MTLSize(width:w,height:h,depth:1),threadsPerThreadgroup:MTLSize(width:x,height:y,depth:1))
     }
-    public func process(_ pixels:CVPixelBuffer, chromaLeft:Bool=false, splitRatio:Float=0.0)throws->CVPixelBuffer {
-        guard let out = try processBatch([pixels], chromaLeft: chromaLeft, splitRatio: splitRatio).first else {
+    public func process(_ pixels:CVPixelBuffer, chromaLeft:Bool=false, splitRatio:Float=0.0, originalSource:CVPixelBuffer?=nil, originalChromaLeft:Bool=false)throws->CVPixelBuffer {
+        guard let out = try processBatch([pixels], chromaLeft: chromaLeft, splitRatio: splitRatio, originalSource: originalSource, originalChromaLeft: originalChromaLeft).first else {
             throw FSRError.unavailable("Empty FSR output")
         }
         return out
     }
     /// Double-buffered asynchronous batch submission: overlaps CPU command encoding of frame N+1
     /// with GPU execution of frame N across the 2 ring slots, waiting once at the batch tail.
-    public func processBatch(_ batch:[CVPixelBuffer], chromaLeft:Bool=false, splitRatio:Float=0.0)throws->[CVPixelBuffer] {
+    public func processBatch(_ batch:[CVPixelBuffer], chromaLeft:Bool=false, splitRatio:Float=0.0, originalSource:CVPixelBuffer?=nil, originalChromaLeft:Bool=false)throws->[CVPixelBuffer] {
         lastTiming = nil
         guard !batch.isEmpty else { return [] }
         let clampedSplit = max(0.0, min(1.0, splitRatio))
         var pending: [(cb: MTLCommandBuffer, final: MTLCommandBuffer, src: CVPixelBuffer, dst: CVPixelBuffer,
-                       textures: (CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture))] = []
+                       textures: (CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture, CVMetalTexture?, CVMetalTexture?))] = []
         pending.reserveCapacity(batch.count)
         var firstError: Error? = nil
         for pixels in batch {
@@ -535,6 +544,12 @@ public final class FSRCNNXModel {
                 let output = try allocate(try outputPool(tenBit: isTenBit))
                 let y = try plane(pixels, 0, tenBit: isTenBit), uv = try plane(pixels, 1, tenBit: isTenBit)
                 let oy = try plane(output, 0, tenBit: isTenBit, writable: true), ouv = try plane(output, 1, tenBit: isTenBit, writable: true)
+                var origYPair: (CVMetalTexture, MTLTexture)? = nil
+                var origUVPair: (CVMetalTexture, MTLTexture)? = nil
+                if clampedSplit > 0.001, let orig = originalSource, CVPixelBufferGetPixelFormatType(orig) == fmt {
+                    origYPair = try plane(orig, 0, tenBit: isTenBit)
+                    origUVPair = try plane(orig, 1, tenBit: isTenBit)
+                }
                 guard let cb = queue.makeCommandBuffer() else { throw FSRError.unavailable("Command buffer") }
                 let command = MPSCommandBuffer(commandBuffer: cb)
                 var inputScale: Float = isTenBit ? (257.0 / 256.0) : 1.0
@@ -548,19 +563,28 @@ public final class FSRCNNXModel {
                 write.setTexture(uv.1, index: 0)
                 write.setTexture(oy.1, index: 1)
                 write.setTexture(ouv.1, index: 2)
-                write.setTexture(y.1, index: 3)
+                write.setTexture(origYPair?.1 ?? y.1, index: 3)
+                write.setTexture(origUVPair?.1 ?? uv.1, index: 4)
                 let frameLeft: Bool = chromaLeft || {
                     guard let loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, nil) else { return false }
                     return CFEqual(loc, kCVImageBufferChromaLocation_Left)
                 }()
-                var chromaParams = SIMD4<Float>(frameLeft ? 0.25 : 0.0, inputScale, clampedSplit, 0.0)
+                let origFrameLeft: Bool = if let orig = originalSource, origYPair != nil {
+                    originalChromaLeft || {
+                        guard let loc = CVBufferCopyAttachment(orig, kCVImageBufferChromaLocationTopFieldKey, nil) else { return false }
+                        return CFEqual(loc, kCVImageBufferChromaLocation_Left)
+                    }()
+                } else {
+                    frameLeft
+                }
+                var chromaParams = SIMD4<Float>(frameLeft ? 0.25 : 0.0, inputScale, clampedSplit, origFrameLeft ? 0.25 : 0.0)
                 write.setBytes(&chromaParams, length: MemoryLayout<SIMD4<Float>>.size, index: 1)
                 dispatch(write, writeNV12, width, height); write.endEncoding()
                 let final = command.rootCommandBuffer
                 let sem = inflightSemaphore
                 final.addCompletedHandler { _ in sem.signal() }
                 command.commit()
-                pending.append((cb, final, pixels, output, (y.0, uv.0, oy.0, ouv.0)))
+                pending.append((cb, final, pixels, output, (y.0, uv.0, oy.0, ouv.0, origYPair?.0, origUVPair?.0)))
             } catch {
                 inflightSemaphore.signal()
                 firstError = error

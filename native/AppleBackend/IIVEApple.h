@@ -26,6 +26,10 @@ int iive_apple_process_fi(void *handle, CVPixelBufferRef current,
 int iive_apple_process_fi_ex(void *handle, CVPixelBufferRef current,
                              CVPixelBufferRef previous, double pts, double previous_pts,
                              bool random_access, CVPixelBufferRef *outputs, int max_outputs);
+int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current,
+                                CVPixelBufferRef previous, double pts, double previous_pts,
+                                bool random_access, float split,
+                                CVPixelBufferRef *outputs, int max_outputs);
 // Fused Apple FI -> MetalFX 2x SR in one MTLCommandBuffer: keeps RGBA16F directly from
 // VTFrameRateConversion into MTLFXSpatialScaler with zero intermediate 4:2:0 chroma loss.
 int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,

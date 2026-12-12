@@ -24,6 +24,8 @@ CVPixelBufferRef iive_surface_acquire_fsr_nv12(const struct mp_image *image, boo
 CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *image, bool *out_left);
 // Retains a 10-bit limited-range HDR10 (PQ/HLG) x420 VT frame for zero-copy Apple FRC 10-bit interpolation.
 CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *image);
+// Extended variant allowing Dolby Vision Profile 8 (BT.2020 PQ/HLG base layer) for SR paths.
+CVPixelBufferRef iive_surface_acquire_hdr_p010_ex(const struct mp_image *image, bool allow_dovi);
 // Returns true if the input frame is supported by swscale or is a valid 2-plane IOSurface VT frame.
 bool iive_surface_supported_input(const struct mp_image *image);
 // Scales/converts a software or VideoToolbox hardware frame into dst via mp_sws_scale.

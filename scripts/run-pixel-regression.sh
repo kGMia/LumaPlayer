@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/build/apple/pixel-regression-test"
+RIFE_LIB="$ROOT/native/RIFEBackend/.build/release"
+FSR_LIB="$ROOT/native/FSRCNNXMetal/.build/release"
+APPLE_LIB="$ROOT/build/apple"
+
+mkdir -p "$(dirname "$OUT")"
+xcrun clang -fobjc-arc -O2 -arch arm64 -mmacosx-version-min=26.0 \
+    -I"$ROOT/native/RIFEBackend/include" \
+    -I"$ROOT/native/AppleBackend" \
+    -I"$ROOT/native/FSRCNNXMetal/include" \
+    "$ROOT/scripts/test-pixel-regression.m" \
+    -L"$RIFE_LIB" -lIIVERIFE \
+    -L"$FSR_LIB" -lIIVEFSR \
+    -L"$APPLE_LIB" -lIIVEApple \
+    -Wl,-rpath,"$RIFE_LIB" -Wl,-rpath,"$FSR_LIB" -Wl,-rpath,"$APPLE_LIB" \
+    -framework Foundation -framework CoreVideo \
+    -o "$OUT"
+
+exec "$OUT"

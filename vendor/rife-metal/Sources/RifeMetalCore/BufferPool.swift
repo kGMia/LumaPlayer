@@ -73,80 +73,56 @@ final class BufferPool {
     /// Full-res RGBA16Float source texture for warp (from img1Full).
     let srcTex1Full: MTLTexture
 
-    // MARK: Per-stage flow/mask ping-pong (GPU-only)
+    // MARK: Per-timestep activation ring slots (GPU-only)
     //
-    // We run at most one stage at a time and commit all work before the next call, so we
-    // can reuse a single pair of "raw" (stage output) buffers and a single pair of
-    // "accumulator" buffers for every stage, plus a second accumulator pair for the addFlow/
-    // addMask result so we never alias inputs with outputs.
+    // For internalScale <= 0.5 (Fast / Balanced), we allocate 2 independent StageSlots so
+    // multi-timestep batches (4×, 24→60, anime decimation) can overlap GPU work across
+    // adjacent timesteps without hazard-tracking serialization on shared scratch buffers.
+    // For HQ (internalScale == 1.0), 1 slot is kept to stay conservative on VRAM.
+    struct StageSlot {
+        let flowRawBuf: MTLBuffer
+        let maskRawBuf: MTLBuffer
+        let flowAccBufA: MTLBuffer
+        let maskAccBufA: MTLBuffer
+        let flowAccBufB: MTLBuffer
+        let maskAccBufB: MTLBuffer
+        let stageWarped0Buf: MTLBuffer
+        let stageWarped1Buf: MTLBuffer
+        let stageFeatBufA: MTLBuffer
+        let stageFeatBufB: MTLBuffer
+        let stageWf0Buf: MTLBuffer
+        let stageWf1Buf: MTLBuffer
+    }
 
-    /// Raw flow output from current stage:    [1, intH, intW, 4]
-    let flowRawBuf: MTLBuffer
-    /// Raw mask output from current stage:    [1, intH, intW, 1]
-    let maskRawBuf: MTLBuffer
-    /// Accumulated flow (even stages / first):  [1, intH, intW, 4]
-    let flowAccBufA: MTLBuffer
-    /// Accumulated mask (even stages / first):  [1, intH, intW, 1]
-    let maskAccBufA: MTLBuffer
-    /// Accumulated flow (odd stages):           [1, intH, intW, 4]
-    let flowAccBufB: MTLBuffer
-    /// Accumulated mask (odd stages):           [1, intH, intW, 1]
-    let maskAccBufB: MTLBuffer
+    /// 2 slots for internalScale <= 0.5, 1 slot otherwise.
+    let stageSlots: [StageSlot]
 
-    // MARK: Per-stage warp scratch (GPU-only, reused each non-last stage)
+    var flowRawBuf: MTLBuffer { stageSlots[0].flowRawBuf }
+    var maskRawBuf: MTLBuffer { stageSlots[0].maskRawBuf }
+    var flowAccBufA: MTLBuffer { stageSlots[0].flowAccBufA }
+    var maskAccBufA: MTLBuffer { stageSlots[0].maskAccBufA }
+    var flowAccBufB: MTLBuffer { stageSlots[0].flowAccBufB }
+    var maskAccBufB: MTLBuffer { stageSlots[0].maskAccBufB }
+    var stageWarped0Buf: MTLBuffer { stageSlots[0].stageWarped0Buf }
+    var stageWarped1Buf: MTLBuffer { stageSlots[0].stageWarped1Buf }
+    var stageFeatBufA: MTLBuffer { stageSlots[0].stageFeatBufA }
+    var stageFeatBufB: MTLBuffer { stageSlots[0].stageFeatBufB }
+    var stageWf0Buf: MTLBuffer { stageSlots[0].stageWf0Buf }
+    var stageWf1Buf: MTLBuffer { stageSlots[0].stageWf1Buf }
 
-    /// Flow split RG16Float for direction 0 at internal res.
-    let stageFlowTex0: MTLTexture
-    /// Flow split RG16Float for direction 1 at internal res.
-    let stageFlowTex1: MTLTexture
-    /// Warped RGBA16Float for source 0 at internal res.
-    let stageWarpedTex0: MTLTexture
-    /// Warped RGBA16Float for source 1 at internal res.
-    let stageWarpedTex1: MTLTexture
-    /// Packed warped RGB output for source 0 at internal res:  [1, intH, intW, 3]
-    let stageWarped0Buf: MTLBuffer
-    /// Packed warped RGB output for source 1 at internal res:  [1, intH, intW, 3]
-    let stageWarped1Buf: MTLBuffer
-
-    // MARK: v4.26 encoder + feat propagation buffers (GPU-only, NHWC fp16)
+    // MARK: v4.26 encoder feature buffers (GPU-only, NHWC fp16, shared read-only across timesteps)
 
     /// Encoder feature for img0 at internal res:  [1, intH, intW, 4]
     let f0Buf: MTLBuffer
     /// Encoder feature for img1 at internal res:  [1, intH, intW, 4]
     let f1Buf: MTLBuffer
 
-    /// Per-stage feat output, ping-pong A:  [1, intH, intW, 8]
-    let stageFeatBufA: MTLBuffer
-    /// Per-stage feat output, ping-pong B:  [1, intH, intW, 8]
-    let stageFeatBufB: MTLBuffer
-
-    /// Per-stage warped f0 (4-ch) at internal res:  [1, intH, intW, 4]
-    let stageWf0Buf: MTLBuffer
-    /// Per-stage warped f1 (4-ch) at internal res:  [1, intH, intW, 4]
-    let stageWf1Buf: MTLBuffer
-
     /// RGBA16Float texture views for warp source (read-only after encoder Head fills f0Buf/f1Buf).
     let f0Tex: MTLTexture
     let f1Tex: MTLTexture
 
-    /// RGBA16Float texture views for warp output (filled per stage).
-    let stageWf0Tex: MTLTexture
-    let stageWf1Tex: MTLTexture
-
-    // MARK: Final full-res warp + blend (GPU-only)
-
-    /// Flow split RG16Float for direction 0 at full res.
-    let finalFlowTex0: MTLTexture
-    /// Flow split RG16Float for direction 1 at full res.
-    let finalFlowTex1: MTLTexture
-    /// Warped RGBA16Float for source 0 at full res.
-    let finalWarpedTex0: MTLTexture
-    /// Warped RGBA16Float for source 1 at full res.
-    let finalWarpedTex1: MTLTexture
-    /// Packed warped RGB for source 0 at full res:  [1, H, W, 3]
-    let finalWarped0Buf: MTLBuffer
-    /// Packed warped RGB for source 1 at full res:  [1, H, W, 3]
-    let finalWarped1Buf: MTLBuffer
+    // Final full-res warp + blend runs in a single fused compute kernel reading
+    // accFlow/accMask and srcTex{0,1}Full directly — no finalFlowTex or finalWarpedBuf needed.
 
     // MARK: Initialisation
 
@@ -165,16 +141,7 @@ final class BufferPool {
         let intFeatBytes  = intW   * intH   * 8 * 2  // 8-ch fp16 per-stage feat ping-pong
 
         let useInternalScale = internalScale != 1.0
-
-        // ------------------------------------------------------------------ //
-        // Attempt MTLHeap for all private-mode allocations.                   //
-        // Private buffers: flowRawBuf, maskRawBuf, flowAccBuf{A,B},          //
-        //   maskAccBuf{A,B}, stageWarped{0,1}Buf,                            //
-        //   finalWarped{0,1}Buf.                                             //
-        // Private textures: srcTex{0,1}Int, srcTex{0,1}Full,                 //
-        //   stageFlowTex{0,1}, stageWarpedTex{0,1},                         //
-        //   finalFlowTex{0,1}, finalWarpedTex{0,1}.                         //
-        // ------------------------------------------------------------------ //
+        let slotCount = internalScale <= 0.5 ? 2 : 1
 
         // Helper: size (bytes) an MTLTextureDescriptor would occupy on this device.
         func heapTexBytes(_ desc: MTLTextureDescriptor) -> Int {
@@ -192,60 +159,30 @@ final class BufferPool {
             d.storageMode = .private
             return d
         }
-        func rgDesc(w: Int, h: Int) -> MTLTextureDescriptor {
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rg16Float, width: w, height: h, mipmapped: false)
-            d.usage = [.shaderRead, .shaderWrite]
-            d.storageMode = .private
-            return d
-        }
-
         let srcTex0IntDesc   = rgbaDesc(w: intW,    h: intH)
         let srcTex1IntDesc   = rgbaDesc(w: intW,    h: intH)
         let srcTex0FullDesc  = rgbaDesc(w: paddedW, h: paddedH)
         let srcTex1FullDesc  = rgbaDesc(w: paddedW, h: paddedH)
-        let stageFlowTex0Desc  = rgDesc(w: intW, h: intH)
-        let stageFlowTex1Desc  = rgDesc(w: intW, h: intH)
-        let stageWarpedTex0Desc = rgbaDesc(w: intW, h: intH)
-        let stageWarpedTex1Desc = rgbaDesc(w: intW, h: intH)
-        let finalFlowTex0Desc  = rgDesc(w: paddedW, h: paddedH)
-        let finalFlowTex1Desc  = rgDesc(w: paddedW, h: paddedH)
-        let finalWarpedTex0Desc = rgbaDesc(w: paddedW, h: paddedH)
-        let finalWarpedTex1Desc = rgbaDesc(w: paddedW, h: paddedH)
-        // v4.26: 4-ch feature texture descriptor (shared shape for f0/f1 and stageWf0/stageWf1).
-        let feat4Desc           = rgbaDesc(w: intW,    h: intH)
+        // v4.26: 4-ch feature texture descriptor (shared shape for f0/f1).
+        let feat4Desc        = rgbaDesc(w: intW,    h: intH)
 
         // Compute total heap bytes needed (buffers + textures, all private).
-        var heapBytes = 0
-        // Buffers
-        heapBytes += heapBufBytes(intFlowBytes)   // flowRawBuf
-        heapBytes += heapBufBytes(intMaskBytes)   // maskRawBuf
-        heapBytes += heapBufBytes(intFlowBytes)   // flowAccBufA
-        heapBytes += heapBufBytes(intMaskBytes)   // maskAccBufA
-        heapBytes += heapBufBytes(intFlowBytes)   // flowAccBufB
-        heapBytes += heapBufBytes(intMaskBytes)   // maskAccBufB
-        heapBytes += heapBufBytes(intRGBBytes)    // stageWarped0Buf
-        heapBytes += heapBufBytes(intRGBBytes)    // stageWarped1Buf
-        heapBytes += heapBufBytes(fullRGBBytes)   // finalWarped0Buf
-        heapBytes += heapBufBytes(fullRGBBytes)   // finalWarped1Buf
-        // Textures
+        var perSlotBytes = 0
+        perSlotBytes += heapBufBytes(intFlowBytes) * 3   // flowRawBuf, flowAccBufA, flowAccBufB
+        perSlotBytes += heapBufBytes(intMaskBytes) * 3   // maskRawBuf, maskAccBufA, maskAccBufB
+        perSlotBytes += heapBufBytes(intRGBBytes)  * 2   // stageWarped0Buf, stageWarped1Buf
+        perSlotBytes += heapBufBytes(intFeatBytes) * 2   // stageFeatBufA, stageFeatBufB
+        perSlotBytes += heapBufBytes(intFeat4Bytes) * 2  // stageWf0Buf, stageWf1Buf
+
+        var heapBytes = perSlotBytes * slotCount
+        // Shared read-only textures
         heapBytes += heapTexBytes(srcTex0IntDesc)
         heapBytes += heapTexBytes(srcTex1IntDesc)
         heapBytes += heapTexBytes(srcTex0FullDesc)
         heapBytes += heapTexBytes(srcTex1FullDesc)
-        heapBytes += heapTexBytes(stageFlowTex0Desc)
-        heapBytes += heapTexBytes(stageFlowTex1Desc)
-        heapBytes += heapTexBytes(stageWarpedTex0Desc)
-        heapBytes += heapTexBytes(stageWarpedTex1Desc)
-        heapBytes += heapTexBytes(finalFlowTex0Desc)
-        heapBytes += heapTexBytes(finalFlowTex1Desc)
-        heapBytes += heapTexBytes(finalWarpedTex0Desc)
-        heapBytes += heapTexBytes(finalWarpedTex1Desc)
-        // v4.26 encoder + feat propagation buffers.
+        // v4.26 encoder feature buffers & textures (shared across timesteps)
         heapBytes += heapBufBytes(intFeat4Bytes) * 2     // f0Buf, f1Buf
-        heapBytes += heapBufBytes(intFeatBytes)  * 2     // stageFeatBufA, stageFeatBufB
-        heapBytes += heapBufBytes(intFeat4Bytes) * 2     // stageWf0Buf, stageWf1Buf
-        heapBytes += heapTexBytes(feat4Desc)     * 4     // f0Tex, f1Tex, stageWf0Tex, stageWf1Tex
+        heapBytes += heapTexBytes(feat4Desc)     * 2     // f0Tex, f1Tex
 
         // Add 25% slack so Metal's internal alignment bookkeeping doesn't push us over.
         let heapSize = (heapBytes * 5) / 4
@@ -259,7 +196,6 @@ final class BufferPool {
             heapDesc.hazardTrackingMode = .tracked
             attemptedHeap = device.makeHeap(descriptor: heapDesc)
         }
-        // (If makeHeap returns nil we just leave attemptedHeap = nil)
 
         // Helper: allocate a private buffer from heap, fall back to device if heap is nil or full.
         func makePrivateBuf(_ length: Int) -> MTLBuffer? {
@@ -276,7 +212,6 @@ final class BufferPool {
                let t = h.makeTexture(descriptor: desc) {
                 return t
             }
-            // Fallback: allocate directly from device (descriptor storage mode may need to be adjusted)
             let fallbackDesc = desc.copy() as! MTLTextureDescriptor
             fallbackDesc.storageMode = .private
             return device.makeTexture(descriptor: fallbackDesc)
@@ -327,76 +262,55 @@ final class BufferPool {
         self.srcTex0Full = _srcTex0Full
         self.srcTex1Full = _srcTex1Full
 
-        guard let _flowRawBuf  = makePrivateBuf(intFlowBytes),
-              let _maskRawBuf  = makePrivateBuf(intMaskBytes),
-              let _flowAccBufA = makePrivateBuf(intFlowBytes),
-              let _maskAccBufA = makePrivateBuf(intMaskBytes),
-              let _flowAccBufB = makePrivateBuf(intFlowBytes),
-              let _maskAccBufB = makePrivateBuf(intMaskBytes) else {
-            throw IFNetError.textureAllocationFailed
+        var slots: [StageSlot] = []
+        slots.reserveCapacity(slotCount)
+        for _ in 0..<slotCount {
+            guard let flowRawBuf      = makePrivateBuf(intFlowBytes),
+                  let maskRawBuf      = makePrivateBuf(intMaskBytes),
+                  let flowAccBufA     = makePrivateBuf(intFlowBytes),
+                  let maskAccBufA     = makePrivateBuf(intMaskBytes),
+                  let flowAccBufB     = makePrivateBuf(intFlowBytes),
+                  let maskAccBufB     = makePrivateBuf(intMaskBytes),
+                  let stageWarped0Buf = makePrivateBuf(intRGBBytes),
+                  let stageWarped1Buf = makePrivateBuf(intRGBBytes),
+                  let stageFeatBufA   = makePrivateBuf(intFeatBytes),
+                  let stageFeatBufB   = makePrivateBuf(intFeatBytes),
+                  let stageWf0Buf     = makePrivateBuf(intFeat4Bytes),
+                  let stageWf1Buf     = makePrivateBuf(intFeat4Bytes) else {
+                throw IFNetError.textureAllocationFailed
+            }
+            slots.append(StageSlot(
+                flowRawBuf: flowRawBuf,
+                maskRawBuf: maskRawBuf,
+                flowAccBufA: flowAccBufA,
+                maskAccBufA: maskAccBufA,
+                flowAccBufB: flowAccBufB,
+                maskAccBufB: maskAccBufB,
+                stageWarped0Buf: stageWarped0Buf,
+                stageWarped1Buf: stageWarped1Buf,
+                stageFeatBufA: stageFeatBufA,
+                stageFeatBufB: stageFeatBufB,
+                stageWf0Buf: stageWf0Buf,
+                stageWf1Buf: stageWf1Buf
+            ))
         }
-        self.flowRawBuf  = _flowRawBuf
-        self.maskRawBuf  = _maskRawBuf
-        self.flowAccBufA = _flowAccBufA
-        self.maskAccBufA = _maskAccBufA
-        self.flowAccBufB = _flowAccBufB
-        self.maskAccBufB = _maskAccBufB
+        self.stageSlots = slots
 
-        guard let _stageFlowTex0    = makePrivateTex(stageFlowTex0Desc),
-              let _stageFlowTex1    = makePrivateTex(stageFlowTex1Desc),
-              let _stageWarpedTex0  = makePrivateTex(stageWarpedTex0Desc),
-              let _stageWarpedTex1  = makePrivateTex(stageWarpedTex1Desc),
-              let _stageWarped0Buf  = makePrivateBuf(intRGBBytes),
-              let _stageWarped1Buf  = makePrivateBuf(intRGBBytes) else {
-            throw IFNetError.textureAllocationFailed
-        }
-        self.stageFlowTex0   = _stageFlowTex0
-        self.stageFlowTex1   = _stageFlowTex1
-        self.stageWarpedTex0 = _stageWarpedTex0
-        self.stageWarpedTex1 = _stageWarpedTex1
-        self.stageWarped0Buf = _stageWarped0Buf
-        self.stageWarped1Buf = _stageWarped1Buf
-
-        // v4.26 encoder + feat propagation buffers — sized at internal resolution.
-        guard let _f0Buf         = makePrivateBuf(intFeat4Bytes),
-              let _f1Buf         = makePrivateBuf(intFeat4Bytes),
-              let _stageFeatBufA = makePrivateBuf(intFeatBytes),
-              let _stageFeatBufB = makePrivateBuf(intFeatBytes),
-              let _stageWf0Buf   = makePrivateBuf(intFeat4Bytes),
-              let _stageWf1Buf   = makePrivateBuf(intFeat4Bytes)
+        // v4.26 encoder feature buffers — sized at internal resolution.
+        guard let _f0Buf = makePrivateBuf(intFeat4Bytes),
+              let _f1Buf = makePrivateBuf(intFeat4Bytes)
         else { throw IFNetError.textureAllocationFailed }
-        self.f0Buf         = _f0Buf
-        self.f1Buf         = _f1Buf
-        self.stageFeatBufA = _stageFeatBufA
-        self.stageFeatBufB = _stageFeatBufB
-        self.stageWf0Buf   = _stageWf0Buf
-        self.stageWf1Buf   = _stageWf1Buf
+        self.f0Buf = _f0Buf
+        self.f1Buf = _f1Buf
 
         // RGBA16Float texture views over the 4-ch feature buffers.
-        guard let _f0Tex       = makePrivateTex(feat4Desc),
-              let _f1Tex       = makePrivateTex(feat4Desc),
-              let _stageWf0Tex = makePrivateTex(feat4Desc),
-              let _stageWf1Tex = makePrivateTex(feat4Desc)
+        guard let _f0Tex = makePrivateTex(feat4Desc),
+              let _f1Tex = makePrivateTex(feat4Desc)
         else { throw IFNetError.textureAllocationFailed }
-        self.f0Tex       = _f0Tex
-        self.f1Tex       = _f1Tex
-        self.stageWf0Tex = _stageWf0Tex
-        self.stageWf1Tex = _stageWf1Tex
+        self.f0Tex = _f0Tex
+        self.f1Tex = _f1Tex
 
-        guard let _finalFlowTex0   = makePrivateTex(finalFlowTex0Desc),
-              let _finalFlowTex1   = makePrivateTex(finalFlowTex1Desc),
-              let _finalWarpedTex0 = makePrivateTex(finalWarpedTex0Desc),
-              let _finalWarpedTex1 = makePrivateTex(finalWarpedTex1Desc),
-              let _finalWarped0Buf = makePrivateBuf(fullRGBBytes),
-              let _finalWarped1Buf = makePrivateBuf(fullRGBBytes) else {
-            throw IFNetError.textureAllocationFailed
-        }
-        self.finalFlowTex0   = _finalFlowTex0
-        self.finalFlowTex1   = _finalFlowTex1
-        self.finalWarpedTex0 = _finalWarpedTex0
-        self.finalWarpedTex1 = _finalWarpedTex1
-        self.finalWarped0Buf = _finalWarped0Buf
-        self.finalWarped1Buf = _finalWarped1Buf
+        // Final warp + blend fuses directly into the output texture without full-res scratch buffers.
 
         // Commit the heap only if every sub-allocation succeeded.
         // (If any guard above threw, heap is deallocated by ARC.)

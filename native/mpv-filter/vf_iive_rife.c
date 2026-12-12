@@ -30,7 +30,7 @@
 #define CAPACITY 24
 // Unique within this process, including filter recreation and multiple windows.
 static _Atomic uint64_t next_error_id;
-struct opts { int fps, factor, tier, pre_decimate, max_drop, prefetch; bool fallback; };
+struct opts { int fps, factor, tier, pre_decimate, max_drop, prefetch; float split, drba; bool fallback; };
 struct batch {struct mp_frame frames[CAPACITY]; bool synthesized[CAPACITY]; double enqueued[CAPACITY]; int count;};
 struct engine {
     struct mp_sws_context *sws;
@@ -41,6 +41,7 @@ struct engine {
     bool timing_valid;
     double gpu_span_ms, cpu_wait_ms;
     void *stream;
+    float active_drba;
     CVPixelBufferPoolRef input_pool;
     struct mp_image *previous;
     uint8_t prev_sig[384];
@@ -69,6 +70,7 @@ struct priv {
     struct batch ready;
     uint64_t generation, job_generation, emitted, generated, stale;
     double speed, job_speed, last_ms, total_ms, peak_ms, source_fps, pair_span;
+    float split, job_split, drba, job_drba;
     struct iive_latency_window latency;
     struct iive_profile_stages profile;
     double submitted_at;
@@ -82,7 +84,7 @@ struct priv {
     int requested_tier, active_tier;
     uint64_t tier_switches;
     double tier_switch_ms;
-    uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, preroll_bypassed;
+    uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, preroll_bypassed, decimated_frames;
     uint64_t initializations, preparation_generation;
     double initialization_ms, preparation_ms[5];
     bool preparation_valid, compilation_cache_hit;
@@ -109,6 +111,7 @@ static void clear_engine(struct engine *e, bool destroy) {
     TA_FREEP(&e->previous);
     if(destroy){
         iive_stream_destroy(e->stream);e->stream=NULL;
+        e->active_drba=-1.0f;
         if(e->input_pool)CFRelease(e->input_pool);e->input_pool=NULL;
         iive_surface_normalizer_destroy(&e->normalizer);
     } else {
@@ -252,13 +255,22 @@ static bool drain(struct engine *e, struct batch *b, struct mp_image *attributes
 static bool rife_is_decimate_dup(const uint8_t a[384], const uint8_t b[384], int mode) {
     double total_mad = 0, max1 = 0, max2 = 0, max_bshift = 0;
     int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0;
+    // L2 Anime-specific core-region stats (top 3 rows = 18 blocks, excluding bottom subtitle row gy==3).
+    double core_mad = 0, core_max1 = 0, core_max_bshift = 0;
+    int core_max_px = 0, core_mouth_blocks = 0, core_pan_blocks = 0, core_strong_blocks = 0;
+    int core_pos_shift_blocks = 0, core_neg_shift_blocks = 0;
     for (int blk = 0; blk < 24; blk++) {
-        int base = blk * 16, sum_abs = 0, sum_signed = 0, sig_px = 0;
+        bool is_core = (blk < 18);
+        int base = blk * 16, sum_abs = 0, sum_signed = 0, sig_px = 0, mouth_px = 0, blk_max_px = 0;
         for (int i = 0; i < 16; i++) {
             int d = (int)a[base + i] - (int)b[base + i];
-            int ad = abs(d); sum_abs += ad; sum_signed += d; if (ad >= 4) sig_px++;
+            int ad = abs(d); sum_abs += ad; sum_signed += d;
+            if (ad >= 4) sig_px++;
+            if (ad >= 7) mouth_px++;
+            if (ad > blk_max_px) blk_max_px = ad;
         }
-        double bmad = (double)sum_abs / 16.0, bshift = fabs((double)sum_signed) / 16.0;
+        double signed_mean = (double)sum_signed / 16.0;
+        double bmad = (double)sum_abs / 16.0, bshift = fabs(signed_mean);
         total_mad += bmad;
         if (bmad >= max1) { max2 = max1; max1 = bmad; } else if (bmad > max2) { max2 = bmad; }
         if (bshift > max_bshift) max_bshift = bshift;
@@ -266,6 +278,24 @@ static bool rife_is_decimate_dup(const uint8_t a[384], const uint8_t b[384], int
         if (bmad >= 3.2 || sig_px >= 5) strong_blocks++;
         if (bshift >= 0.45) subtle_pan_blocks++;
         if (bmad < 1.2) quiet_blocks++;
+        if (is_core) {
+            core_mad += bmad;
+            if (bmad > core_max1) core_max1 = bmad;
+            if (bshift > core_max_bshift) core_max_bshift = bshift;
+            if (blk_max_px > core_max_px) core_max_px = blk_max_px;
+            if (mouth_px >= 2) core_mouth_blocks++;
+            if (bshift >= 0.40) core_pan_blocks++;
+            if (signed_mean >= 0.25) core_pos_shift_blocks++;
+            else if (signed_mean <= -0.25) core_neg_shift_blocks++;
+            if (bmad >= 2.2 || sig_px >= 4) core_strong_blocks++;
+        }
+    }
+    if (mode == 3) {
+        double core_trimmed = (core_mad - core_max1) / 17.0;
+        bool coherent_pan = (core_pos_shift_blocks >= 6) || (core_neg_shift_blocks >= 6);
+        return !coherent_pan && (core_trimmed < 0.85) && (core_max1 < 1.8) && (core_max_px < 10) &&
+               (core_mouth_blocks == 0) && (core_strong_blocks == 0) &&
+               (core_pan_blocks <= 2) && (core_max_bshift < 0.70);
     }
     double trimmed_mean = (total_mad - max1 - max2) / 22.0;
     bool strict_dup = (trimmed_mean < 0.45) && (max1 < 2.2) && (strong_blocks == 0) && (subtle_pan_blocks < 5);
@@ -302,7 +332,7 @@ static int32_t preparation_canceled(void *context) {
     return job_canceled(probe->p,probe->generation)?1:0;
 }
 static void run_job(struct engine *e, const struct opts *o, struct mp_frame frame,
-                    double speed, struct batch *b, struct priv *p, uint64_t generation)
+                    double speed, float split, float drba, struct batch *b, struct priv *p, uint64_t generation)
 {
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
     if(mp_frame_is_signaling(frame)) {
@@ -382,6 +412,10 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         }
         if(!e->stream)error_stage="initialization";
     }
+    if(e->stream && fabsf(e->active_drba - drba) > 1e-4f){
+        iive_stream_set_drba(e->stream, drba);
+        e->active_drba = drba;
+    }
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
     double phase=seconds();
     CVPixelBufferRef pixels=e->stream?convert_input(e,img):NULL;
@@ -398,7 +432,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         has_sig = iive_surface_luma_sig(&e->normalizer, pixels, curr_sig);
         if (has_sig && o->pre_decimate > 0) {
             double pair_dt = e->previous ? (img->pts - e->previous->pts) : 0.0;
-            int max_drop = o->max_drop > 0 ? o->max_drop : 4;
+            int max_drop = o->max_drop > 0 ? o->max_drop : (o->pre_decimate == 3 ? 3 : 4);
             if (e->previous && e->has_prev_sig && pair_dt > 0.0 && pair_dt < 0.25 && e->dropped_streak < max_drop && rife_is_decimate_dup(curr_sig, e->prev_sig, o->pre_decimate)) {
                 e->dropped_streak++;
                 e->decimated_frames++;
@@ -411,13 +445,12 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
             e->dropped_streak = 0;
         }
     }
-    int n=pixels?iive_stream_push_preroll_sig(e->stream,pixels,img->pts,backstep_preroll,has_sig?curr_sig:NULL,has_sig?384:0):-1;
+    int n=pixels?iive_stream_push_preroll_sig_split(e->stream,pixels,img->pts,backstep_preroll,has_sig?curr_sig:NULL,has_sig?384:0,split):-1;
     if(backstep_preroll)e->preroll_bypassed++;
     if(pixels && n<0){error=iive_stream_last_error(e->stream);error_stage="push";}
     if(n>=0)e->timing_valid=iive_stream_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms)==1;
     e->model_ms=(seconds()-phase)*1000;phase=seconds();
-    if(pixels)CVPixelBufferRelease(pixels);
-    if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
+    if(job_canceled(p,generation)){if(pixels)CVPixelBufferRelease(pixels);mp_frame_unref(&frame);return;}
     bool failed=n<0;
     if(n>0) {
         if(!e->previous){failed=true;error=200;}
@@ -426,6 +459,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
     }
     e->output_ms=(seconds()-phase)*1000;
     if(failed) {
+        if(pixels)CVPixelBufferRelease(pixels);
         record_error(e,error_stage?error_stage:"push",error,img->pts);
         discard(b);tail(e,b);append(b,frame,false);clear_engine(e,true);
         e->fallback=true;e->state="error-bypass";return;
@@ -449,6 +483,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
                     pthread_mutex_unlock(&p->mutex);
                     e->bad=0;e->pairs=0;
                 } else {
+                    if(pixels)CVPixelBufferRelease(pixels);
                     discard(b);tail(e,b);append(b,frame,false);clear_engine(e,true);
                     e->fallback=true;e->state="degraded";return;
                 }
@@ -457,6 +492,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
     }
     bool is_frame0 = (!e->previous && n == 0 && !backstep_preroll);
     TA_FREEP(&e->previous);e->previous=img;
+    if(pixels)CVPixelBufferRelease(pixels);
     if (is_frame0) {
         // Zero-wait Frame-0 passthrough: display immediately while RIFE waits for Frame 1.
         struct mp_image *first_out = mp_image_new_ref(img);
@@ -471,7 +507,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
 static void *worker(void *arg)
 {
     struct mp_filter *f=arg;struct priv *p=f->priv;
-    struct engine e={.sws=mp_sws_alloc(NULL),.state="warming",.tier=p->opts->tier};e.sws->log=f->log;
+    struct engine e={.sws=mp_sws_alloc(NULL),.state="warming",.tier=p->opts->tier,.active_drba=-1.0f};e.sws->log=f->log;
     pthread_mutex_lock(&p->mutex);
     while(!p->stop) {
         while(!p->stop && !p->job.type && !p->reset_pending)pthread_cond_wait(&p->cond,&p->mutex);
@@ -481,7 +517,7 @@ static void *worker(void *arg)
             clear_engine(&e,false);e.error_stage=NULL;e.error_code=0;pthread_mutex_lock(&p->mutex);continue;
         }
         struct mp_frame frame=p->job;p->job=MP_NO_FRAME;
-        uint64_t generation=p->job_generation;double speed=p->job_speed;
+        uint64_t generation=p->job_generation;double speed=p->job_speed;float split=p->job_split;float drba=p->job_drba;
         struct opts job_opts=*p->opts;job_opts.tier=p->requested_tier;
         double dispatch_ms=(seconds()-p->submitted_at)*1000;
         double input_pts=frame.type==MP_FRAME_VIDEO?((struct mp_image *)frame.data)->pts:MP_NOPTS_VALUE;
@@ -507,7 +543,7 @@ static void *worker(void *arg)
         }
         double start=seconds();
         if(e.fallback && e.state && !strcmp(e.state,"error-bypass") && switch_ms>0)append(&b,frame,false);
-        else run_job(&e,&job_opts,frame,speed,&b,p,generation);
+        else run_job(&e,&job_opts,frame,speed,split,drba,&b,p,generation);
         double finished=seconds(),ms=(finished-start)*1000;
         pthread_mutex_lock(&p->mutex);
         // One completed worker batch may wait behind the bounded ready queue.
@@ -559,6 +595,7 @@ static void *worker(void *arg)
             p->state=e.state;p->output_path=e.fallback?"source-bypass":e.native_output?"nv12-metal":"bgra-convert";p->input_path=e.nv12?"nv12-metal":"bgra-cpu";
             p->shared_inputs=e.shared_inputs;p->copied_inputs=e.copied_inputs;p->normalized_inputs=e.normalized_inputs;
             p->preroll_bypassed=e.preroll_bypassed;
+            p->decimated_frames=e.decimated_frames;
             if(e.input_surface)p->input_surface=e.input_surface;
             if(!e.fallback && !e.switching && strcmp(e.state,"backstep-preroll") && (e.input_ms>0 || e.model_ms>0 || e.output_ms>0)) {
                 p->input_ms=e.input_ms;p->model_ms=e.model_ms;p->output_ms=e.output_ms;
@@ -673,7 +710,7 @@ static void process(struct mp_filter *f)
             if(frame.type==MP_FRAME_VIDEO)
                 p->source_fps=((struct mp_image *)frame.data)->nominal_fps;
             p->submitted_at=seconds();
-            p->job=frame;p->busy=true;p->job_generation=p->generation;p->job_speed=p->speed;
+            p->job=frame;p->busy=true;p->job_generation=p->generation;p->job_speed=p->speed;p->job_split=p->split;p->job_drba=p->drba;
             if(frame.type==MP_FRAME_EOF)p->input_ended=true;
             pthread_cond_signal(&p->cond);
         }
@@ -696,12 +733,24 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
         if(!cmd->arg || end==cmd->arg || *end || !isfinite(speed) || speed<=0)return false;
         pthread_mutex_lock(&p->mutex);p->speed=speed;pthread_mutex_unlock(&p->mutex);return true;
     }
+    if(cmd->type==MP_FILTER_COMMAND_TEXT && !strcmp(cmd->cmd,"split")){
+        char *end;double split=strtod(cmd->arg?cmd->arg:"",&end);
+        if(!cmd->arg || end==cmd->arg || *end || !isfinite(split) || split<0 || split>1)return false;
+        pthread_mutex_lock(&p->mutex);p->split=(float)split;pthread_mutex_unlock(&p->mutex);return true;
+    }
+    if(cmd->type==MP_FILTER_COMMAND_TEXT && !strcmp(cmd->cmd,"drba")){
+        char *end;double drba=strtod(cmd->arg?cmd->arg:"",&end);
+        if(!cmd->arg || end==cmd->arg || *end || !isfinite(drba) || drba<0 || drba>1)return false;
+        pthread_mutex_lock(&p->mutex);p->drba=(float)drba;pthread_mutex_unlock(&p->mutex);return true;
+    }
     if(cmd->type!=MP_FILTER_COMMAND_GET_META)return false;
     struct mp_tags *tags=talloc_zero(NULL,struct mp_tags);pthread_mutex_lock(&p->mutex);
     mp_tags_set_str(tags,"state",p->state);
     mp_tags_set_str(tags,"error_events",mp_tprintf(32,"%llu",(unsigned long long)p->error_events));
     mp_tags_set_str(tags,"canceled_preparations",mp_tprintf(32,"%llu",(unsigned long long)p->canceled_preparations));
     mp_tags_set_str(tags,"preroll_bypassed",mp_tprintf(32,"%llu",(unsigned long long)p->preroll_bypassed));
+    mp_tags_set_str(tags,"decimated_frames",mp_tprintf(32,"%llu",(unsigned long long)p->decimated_frames));
+    mp_tags_set_str(tags,"drba",mp_tprintf(32,"%.2f",p->drba));
     mp_tags_set_str(tags,"initializations",mp_tprintf(32,"%llu",(unsigned long long)p->initializations));
     if(p->initializations) {
         mp_tags_set_str(tags,"preparation_generation",mp_tprintf(32,"%llu",(unsigned long long)p->preparation_generation));
@@ -770,6 +819,7 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
         mp_tags_set_str(tags,"p50_processing_ms",mp_tprintf(32,"%.3f",p50));
         mp_tags_set_str(tags,"p95_processing_ms",mp_tprintf(32,"%.3f",p95));
     }
+    mp_tags_set_str(tags,"split_ratio",mp_tprintf(32,"%.3f",p->split));
     mp_tags_set_str(tags,"fallback",(!strncmp(p->state,"degraded",8)||!strcmp(p->state,"error-bypass"))?"yes":"no");
     pthread_mutex_unlock(&p->mutex);*(struct mp_tags**)cmd->res=tags;return true;
 }
@@ -786,7 +836,7 @@ static struct mp_filter *create(struct mp_filter *parent, void *options)
 {
     struct mp_filter *f=mp_filter_create(parent,&info);
     if(!f){talloc_free(options);return NULL;}
-    struct priv *p=f->priv;p->opts=talloc_steal(p,options);p->speed=1;p->prefetch_limit=4;p->state="warming";
+    struct priv *p=f->priv;p->opts=talloc_steal(p,options);p->speed=1;p->split=p->opts->split;p->drba=p->opts->drba;p->prefetch_limit=4;p->state="warming";
     p->requested_tier=p->active_tier=p->opts->tier;
     p->opts->prefetch=iive_profile_prefetch(p->opts->prefetch);
     p->queue_ahead_ms=p->queue_budget_ms=-1;
@@ -800,12 +850,14 @@ static const struct m_option options[]={
     {"fps",OPT_INT(fps),M_RANGE(16,120)},
     {"factor",OPT_CHOICE(factor,{"auto",0},{"2x",2},{"4x",4})},
     {"tier",OPT_CHOICE(tier,{"fast",0},{"balanced",1},{"hq",2})},
-    {"pre_decimate",OPT_INT(pre_decimate),M_RANGE(0,2)},
+    {"pre_decimate",OPT_INT(pre_decimate),M_RANGE(0,3)},
     {"max_drop",OPT_INT(max_drop),M_RANGE(1,14)},
     {"prefetch",OPT_CHOICE(prefetch,{"auto",0},{"1",1},{"2",2},{"4",4})},
+    {"split",OPT_FLOAT(split),M_RANGE(0.0,1.0)},
+    {"drba",OPT_FLOAT(drba),M_RANGE(0.0,1.0)},
     {"fallback",OPT_BOOL(fallback)}, {0}
 };
-static const struct opts defaults={.fps=48,.factor=0,.tier=0,.pre_decimate=0,.max_drop=4,.fallback=true};
+static const struct opts defaults={.fps=48,.factor=0,.tier=0,.pre_decimate=0,.max_drop=4,.split=0.0f,.drba=0.0f,.fallback=true};
 const struct mp_user_filter_entry vf_iive_rife={
     .desc={.name="iive-rife",.description="Experimental asynchronous RIFE Metal SDR interpolation",
     .priv_size=sizeof(struct opts),.priv_defaults=&defaults,.options=options},.create=create,

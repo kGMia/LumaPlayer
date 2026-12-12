@@ -22,10 +22,14 @@ let package = Package(
         ),
         .target(
             name: "RifeMetalCore",
-            // Copy NV12 sources verbatim for runtime compilation when the optional
+            // Copy Metal sources verbatim for runtime compilation when the optional
             // Metal toolchain is absent and the baseline prebuilt library is used.
-            exclude: ["Shaders/BackwardWarp.metal", "Shaders/default.metallib.prebuilt"],
-            resources: [.copy("Shaders/NV12Input.metal"), .copy("Shaders/NV12Output.metal")],
+            exclude: ["Shaders/default.metallib.prebuilt"],
+            resources: [
+                .copy("Shaders/BackwardWarp.metal"),
+                .copy("Shaders/NV12Input.metal"),
+                .copy("Shaders/NV12Output.metal"),
+            ],
             plugins: [.plugin(name: "CompileMetalShaders")]
         ),
         .plugin(

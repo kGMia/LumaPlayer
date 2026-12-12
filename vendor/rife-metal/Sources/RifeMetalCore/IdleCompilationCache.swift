@@ -127,7 +127,7 @@ enum IFNetDiskCache {
         let hasMask: Bool
     }
 
-    private static let manifestVersion = 1
+    private static let manifestVersion = 2
     private static let maxDiskPrograms = 8
     private static let diskQueue = DispatchQueue(label: "org.iive.rife.diskcache", qos: .utility)
 
@@ -147,7 +147,7 @@ enum IFNetDiskCache {
         let scaleTag = Int((key.scale * 100.0).rounded())
         let scalesJoined = key.scaleList.map(String.init).joined(separator: "-")
         let flags = "rm\(key.replacesStageMask ? 1 : 0)_al\(key.disableAutoLayout ? 0 : 1)"
-        let name = "rife_\(key.width)x\(key.height)_s\(scaleTag)_sl\(scalesJoined)_\(flags)_dev\(key.deviceID)_os\(osTag)_\(digestPrefix)"
+        let name = "rife_\(key.width)x\(key.height)_s\(scaleTag)_sl\(scalesJoined)_\(flags)_dev\(key.deviceID)_os\(osTag)_\(digestPrefix)_v\(manifestVersion)"
         return dir.appendingPathComponent(name, isDirectory: true)
     }
 

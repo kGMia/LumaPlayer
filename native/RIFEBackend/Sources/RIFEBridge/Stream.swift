@@ -46,6 +46,10 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
   catch {s.lastError=StreamFailure.code(for:error);return -1}
  }
 }
+@c(iive_stream_set_drba) public func streamSetDRBA(_ p:UnsafeMutableRawPointer?,_ strength:Float) {
+ guard let p else{return}
+ session(p).processor.drbaStrength = min(1.0, max(0.0, strength.isFinite ? strength : 0.0))
+}
 @c(iive_stream_push) public func streamPush(_ p:UnsafeMutableRawPointer?,_ pixels:UnsafeRawPointer?,_ pts:Double)->Int32 {
  return streamPushPreroll(p,pixels,pts,0)
 }
@@ -53,6 +57,9 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
  return streamPushPrerollSig(p,pixels,pts,preroll,nil,0)
 }
 @c(iive_stream_push_preroll_sig) public func streamPushPrerollSig(_ p:UnsafeMutableRawPointer?,_ pixels:UnsafeRawPointer?,_ pts:Double,_ preroll:Int32,_ sig:UnsafePointer<UInt8>?,_ sigLen:Int32)->Int32 {
+ return streamPushPrerollSigSplit(p,pixels,pts,preroll,sig,sigLen,0.0)
+}
+@c(iive_stream_push_preroll_sig_split) public func streamPushPrerollSigSplit(_ p:UnsafeMutableRawPointer?,_ pixels:UnsafeRawPointer?,_ pts:Double,_ preroll:Int32,_ sig:UnsafePointer<UInt8>?,_ sigLen:Int32,_ split:Float)->Int32 {
  guard let p else{return -1}
  let s=session(p);s.lastError=0
  guard let pixels,pts.isFinite else{s.lastError=100;return -1}
@@ -60,7 +67,7 @@ private func session(_ p:UnsafeMutableRawPointer)->StreamSession {Unmanaged<Stre
  let buffer=Unmanaged<CVPixelBuffer>.fromOpaque(pixels).takeUnretainedValue()
  let preSig:[UInt8]? = (sig != nil && sigLen == 384) ? Array(UnsafeBufferPointer(start:sig,count:384)) : nil
  return autoreleasepool {
-  do{s.pending=try s.processor.push(buffer,pts:CMTime(seconds:pts,preferredTimescale:1_000_000_000),preroll:preroll != 0,precomputedSignature:preSig);return Int32(s.pending.count)}catch{s.lastError=StreamFailure.code(for:error);return -1}
+  do{s.pending=try s.processor.push(buffer,pts:CMTime(seconds:pts,preferredTimescale:1_000_000_000),preroll:preroll != 0,precomputedSignature:preSig,splitRatio:split);return Int32(s.pending.count)}catch{s.lastError=StreamFailure.code(for:error);return -1}
  }
 }
 @c(iive_stream_request_tier) public func streamRequestTier(_ p:UnsafeMutableRawPointer?,_ tier:Int32)->Int32 {
