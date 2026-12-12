@@ -7,6 +7,7 @@ import Combine
 struct MediaLoadingOverlay: View {
     let message: String
     var compact = false
+    var onCancel: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showProgress = false
 
@@ -18,6 +19,11 @@ struct MediaLoadingOverlay: View {
                     Text(message).font(compact ? .caption : .callout).lineLimit(2)
                         .contentTransition(.opacity)
                         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: message)
+                    if let onCancel {
+                        Button("Cancel", action: onCancel)
+                            .buttonStyle(.bordered)
+                            .controlSize(compact ? .mini : .small)
+                    }
                 }
                 .foregroundStyle(.primary)
                 .padding(compact ? 12 : 18)
@@ -26,7 +32,7 @@ struct MediaLoadingOverlay: View {
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97)))
             }
         }
-        .allowsHitTesting(false)
+        .allowsHitTesting(onCancel != nil)
         .accessibilityLabel(message)
         .task {
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
@@ -221,7 +227,7 @@ struct PlayerView: View {
                             Text(model.playbackActivity == .reconnecting ? String(localized: "Your queue and playback position are kept while reconnecting.") : String(localized: "Preparing the selected media…"))
                         } else if model.networkRetryAvailable {
                             Text("Your queue is kept. Retry when the connection is ready, or reopen the server to update access.")
-                        } else { Text("Drop a video or audio file here to begin.") }
+                        } else { Text("Drop a video, audio file, or link here—or press ⌘V to paste & play.") }
                     } actions: {
                         Button("Open Media…") { model.openPanel() }.buttonStyle(.borderedProminent)
                         Button("Browse Files", systemImage: "folder") {
@@ -231,17 +237,21 @@ struct PlayerView: View {
                     }.foregroundStyle(.white)
                 }
                 Group {
-                    if model.mediaSwitch.active && !model.miniPlayer {
-                        MediaLoadingOverlay(message: model.playbackActivity.progressMessage(paused: model.paused,
-                            retryAttempt: model.networkRetryAttempt) ?? "Opening media…")
-                            .transition(.opacity)
+                    if (model.mediaSwitch.active || model.streamResolving) && !model.miniPlayer {
+                        MediaLoadingOverlay(
+                            message: model.streamResolving
+                                ? (model.streamResolveMessage.isEmpty ? String(localized: "Resolving stream…") : model.streamResolveMessage)
+                                : (model.playbackActivity.progressMessage(paused: model.paused, retryAttempt: model.networkRetryAttempt) ?? "Opening media…"),
+                            onCancel: model.streamResolving ? { model.cancelStreamResolution() } : nil
+                        )
+                        .transition(.opacity)
                     }
                 }
-                .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: model.mediaSwitch.active)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.22), value: model.mediaSwitch.active || model.streamResolving)
                 if !model.miniPlayer, !model.systemHDRActive, model.liveCaptionPlacement != "off" {
                     LiveCaptionOverlay(model: model, captions: model.liveCaptions)
                 }
-                if model.isSRSplitActive {
+                if model.isSplitCompareActive {
                     SRSplitComparisonOverlay(model: model)
                 }
                 if model.abCompareActive && model.hasActiveMediaSession && !model.miniPlayer {
@@ -441,6 +451,13 @@ struct PlayerView: View {
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty else { return false }; model.openFiles(urls); return true
         }
+        .dropDestination(for: String.self) { items, _ in
+            guard let raw = items.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let url = try? NetworkMediaRequest.parse(raw) else { return false }
+            model.openStreamURL(url)
+            return true
+        }
     }
     private func revealControls() {
         activity.last = Date()
@@ -579,13 +596,34 @@ struct SRSplitComparisonOverlay: View {
                     .allowsHitTesting(false)
 
                 // Left / Right comparison labels near top of divider
+                let leftLabel: String = {
+                    if model.isFISplitActive {
+                        return "Source · \(model.liveSourceFPSLabel)"
+                    }
+                    return model.preScaleActiveLabel.isEmpty ? "Source · Bilinear" : "Original"
+                }()
+                let rightLabel: String = {
+                    if model.isFISplitActive {
+                        let engineTag = model.activeFIDisplayTag.isEmpty ? (model.fi == "rife" ? "RIFE" : "Apple FI") : model.activeFIDisplayTag
+                        return "\(engineTag) · \(model.liveComparisonFPSLabel)"
+                    }
+                    let srName: String = {
+                        switch model.sr {
+                        case "metalfx": return model.activeMetalFXDisplayLabel
+                        case "anime_fidelity": return "Anime Fidelity 2×"
+                        case "anime_restoration", "anime_lineart": return "Anime Restoration 2×"
+                        default: return "FSRCNNX 2×"
+                        }
+                    }()
+                    return model.preScaleActiveLabel.isEmpty ? srName : "↓\(model.preScaleActiveLabel) · \(srName)"
+                }()
                 HStack(spacing: 12) {
-                    Text(model.preScaleActiveLabel.isEmpty ? "Source · Bilinear" : "Original")
+                    Text(leftLabel)
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .glassEffect(.regular, in: Capsule())
-                    Text(model.preScaleActiveLabel.isEmpty ? "FSRCNNX 2×" : "↓\(model.preScaleActiveLabel) · FSRCNNX 2×")
+                    Text(rightLabel)
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
@@ -697,7 +735,7 @@ private struct LiveComparisonHUD: View {
 
                 Divider().frame(height: 16)
 
-                if model.supportsSRComparison {
+                if model.supportsSplitComparison {
                     HStack(spacing: 4) {
                         Button {
                             model.srCompare.toggle()
@@ -709,7 +747,7 @@ private struct LiveComparisonHUD: View {
                                 .background(model.srCompare ? Color.accentColor.opacity(0.25) : Color.clear, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("Toggle SR Split Comparison (⌥S)")
+                        .help("Toggle Split Comparison (⌥S)")
                         if model.srCompare {
                             ForEach([0.25, 0.5, 0.75], id: \.self) { ratio in
                                 Button("\(Int(ratio * 100))%") {

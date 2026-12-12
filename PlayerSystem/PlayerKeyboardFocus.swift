@@ -34,6 +34,14 @@ import AppKit
             window.makeFirstResponder(model.videoView)
             return true
         }
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "v" {
+            let context = model.playbackInputContext
+            if context.ownsKeyWindow && !context.modal && !context.focusedControl,
+               model.pasteAndPlayClipboardURL() {
+                return true
+            }
+        }
         guard let action = PlaybackShortcut.match(keyCode: event.keyCode,
             characters: event.charactersIgnoringModifiers, modifiers: event.modifierFlags) else { return false }
         let context = model.playbackInputContext

@@ -148,10 +148,16 @@ enum NetworkRequestPolicy {
         return max(1, seconds)
     }
 }
+struct NetworkStreamChapter: Sendable, Equatable {
+    let title: String
+    let time: Double
+}
+
 struct NetworkMediaRequest: Sendable {
     let url: URL
     let options: [String: String]
     var contentVersion: RemoteContentVersion? = nil
+    var initialChapters: [NetworkStreamChapter] = []
     static let directFormats = ["mp4":"mov", "m4v":"mov", "mov":"mov", "m4a":"mov", "m4b":"mov", "m4r":"mov",
         "mkv":"matroska", "webm":"matroska", "mka":"matroska", "avi":"avi", "ts":"mpegts", "m2ts":"mpegts",
         "mpg":"mpeg", "mpeg":"mpeg", "vob":"mpeg", "m2v":"mpegvideo", "mts":"mpegts", "wmv":"asf", "wma":"asf", "asf":"asf",
@@ -202,10 +208,15 @@ struct NetworkMediaRequest: Sendable {
         referer: String = "",
         userAgent: String = "",
         extraAudioURL: URL? = nil,
-        titleOverride: String? = nil
+        extraSubtitleURL: URL? = nil,
+        extraHTTPHeaders: [String: String] = [:],
+        titleOverride: String? = nil,
+        startSeconds: Double? = nil,
+        initialChapters: [NetworkStreamChapter] = []
     ) throws {
         let url = try Self.parse(url.absoluteString)
         self.url = url
+        self.initialChapters = initialChapters
         let scheme = url.scheme?.lowercased() ?? ""
         let isHTTP = scheme == "http" || scheme == "https"
         let resolvedTitle: String = {
@@ -218,6 +229,9 @@ struct NetworkMediaRequest: Sendable {
         var options = ["tls-verify":"yes", "cache":"yes", "pause":"no", "demuxer-max-bytes":"64MiB",
                        "demuxer-max-back-bytes":"16MiB", "force-media-title":resolvedTitle,
                        "sub-auto":"no", "audio-file-auto":"no"]
+        if let startSeconds, startSeconds.isFinite, startSeconds > 0 {
+            options["start"] = String(format: "%.2f", startSeconds)
+        }
         if isHTTP {
             options["network-timeout"] = String(Int(NetworkRequestPolicy.idleTimeout))
             let cleanReferer = Self.sanitizeHeaderValue(referer)
@@ -227,6 +241,9 @@ struct NetworkMediaRequest: Sendable {
         }
         if let extraAudioURL, let checkedAudio = try? Self.parse(extraAudioURL.absoluteString) {
             options["audio-file"] = checkedAudio.absoluteString
+        }
+        if let extraSubtitleURL, let checkedSub = try? Self.parse(extraSubtitleURL.absoluteString) {
+            options["sub-file"] = checkedSub.absoluteString
         }
         let authorization = try Self.authorization(username: username, password: password)
         if authorization != nil || directFileName != nil {
@@ -242,6 +259,21 @@ struct NetworkMediaRequest: Sendable {
             options["demuxer"] = "lavf"
             options["access-references"] = "no"
             options["demuxer-lavf-format"] = format
+        } else if isHTTP {
+            options["stream-lavf-o"] = "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5"
+            let headerFields = extraHTTPHeaders.compactMap { key, value -> String? in
+                let cleanKey = Self.sanitizeHeaderValue(key).replacingOccurrences(of: ",", with: "")
+                let lower = cleanKey.lowercased()
+                guard !cleanKey.isEmpty,
+                      lower != "referer", lower != "user-agent", lower != "authorization",
+                      lower != "host", lower != "content-length" else { return nil }
+                let cleanVal = Self.sanitizeHeaderValue(value)
+                guard !cleanVal.isEmpty else { return nil }
+                return "\(cleanKey): \(cleanVal)"
+            }.sorted()
+            if !headerFields.isEmpty {
+                options["http-header-fields"] = headerFields.joined(separator: ",")
+            }
         }
         self.options = options
     }
@@ -393,10 +425,21 @@ private final class DAVParser: NSObject, XMLParserDelegate {
 /// while HTML video web pages (YouTube, Bilibili, Vimeo, Twitch, etc.) are extracted via local yt-dlp if installed.
 enum WebStreamResolver {
     static let playlistExtensions: Set<String> = ["m3u8", "m3u", "mpd", "pls", "xspf", "asx", "smil"]
+    static let knownVideoPageHosts: [String] = [
+        "youtube.com", "youtu.be", "bilibili.com", "b23.tv", "vimeo.com", "twitch.tv",
+        "dailymotion.com", "nicovideo.jp", "twitter.com", "x.com", "tiktok.com", "douyin.com",
+        "instagram.com", "reddit.com", "kick.com", "rumble.com", "ted.com",
+        "youku.com", "iqiyi.com", "qq.com", "acfun.cn"
+    ]
 
     static func isLikelyDirectStream(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return !ext.isEmpty && (NetworkMediaRequest.directFormats[ext] != nil || playlistExtensions.contains(ext))
+    }
+
+    static func isKnownVideoPageHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return knownVideoPageHosts.contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
     static func findYTDLP() -> URL? {
@@ -422,21 +465,48 @@ enum WebStreamResolver {
     }
 
     static func probeIsWebPage(_ url: URL, referer: String = "", userAgent: String = "") async -> Bool {
+        if isKnownVideoPageHost(url) { return true }
         let config = NetworkRequestPolicy.configuration(remaining: 4)
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 4
         let cleanReferer = NetworkMediaRequest.sanitizeHeaderValue(referer)
-        if !cleanReferer.isEmpty { request.setValue(cleanReferer, forHTTPHeaderField: "Referer") }
         let cleanUA = NetworkMediaRequest.sanitizeHeaderValue(userAgent)
-        if !cleanUA.isEmpty { request.setValue(cleanUA, forHTTPHeaderField: "User-Agent") }
+
+        func applyHeaders(_ req: inout URLRequest) {
+            if !cleanReferer.isEmpty { req.setValue(cleanReferer, forHTTPHeaderField: "Referer") }
+            if !cleanUA.isEmpty { req.setValue(cleanUA, forHTTPHeaderField: "User-Agent") }
+        }
+
+        var headRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        headRequest.httpMethod = "HEAD"
+        headRequest.timeoutInterval = 4
+        applyHeaders(&headRequest)
+        if let (_, response) = try? await session.data(for: headRequest),
+           let http = response as? HTTPURLResponse,
+           (200..<400).contains(http.statusCode) {
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            if contentType.contains("text/html") || contentType.contains("application/xhtml+xml") {
+                return true
+            }
+            if !contentType.isEmpty {
+                return false
+            }
+        }
+
+        var getRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        getRequest.httpMethod = "GET"
+        getRequest.timeoutInterval = 4
+        getRequest.setValue("bytes=0-2047", forHTTPHeaderField: "Range")
+        applyHeaders(&getRequest)
         do {
-            let (_, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: getRequest)
             guard let http = response as? HTTPURLResponse else { return false }
             let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            return contentType.contains("text/html") || contentType.contains("application/xhtml+xml")
+            if contentType.contains("text/html") || contentType.contains("application/xhtml+xml") {
+                return true
+            }
+            let prefix = String(decoding: data.prefix(512), as: UTF8.self).lowercased()
+            return prefix.contains("<!doctype html") || prefix.contains("<html")
         } catch {
             return false
         }
@@ -449,12 +519,75 @@ enum WebStreamResolver {
         let http_headers: [String: String]?
     }
 
+    private struct YTDLPChapter: Decodable {
+        let start_time: Double?
+        let title: String?
+    }
+
+    private struct YTDLPSubtitle: Decodable {
+        let ext: String?
+        let url: String?
+    }
+
     private struct YTDLPInfo: Decodable {
         let title: String?
         let url: String?
         let http_headers: [String: String]?
         let requested_formats: [YTDLPFormat]?
         let entries: [YTDLPInfo]?
+        let chapters: [YTDLPChapter]?
+        let subtitles: [String: [YTDLPSubtitle]]?
+        let automatic_captions: [String: [YTDLPSubtitle]]?
+    }
+
+    private static func pickSubtitleURL(from info: YTDLPInfo) -> URL? {
+        let sources = [info.subtitles, info.automatic_captions].compactMap { $0 }
+        let preferredLangs = ["zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh", "en", "en-US", "en-GB"]
+        let preferredExts = ["vtt", "srt", "ass", "ssa"]
+        for tracks in sources {
+            let candidateKeys = preferredLangs.filter { tracks[$0] != nil } + tracks.keys.sorted()
+            for lang in candidateKeys {
+                guard let items = tracks[lang], !items.isEmpty else { continue }
+                for ext in preferredExts {
+                    if let match = items.first(where: { ($0.ext ?? "").lowercased() == ext && $0.url != nil }),
+                       let raw = match.url, let url = URL(string: raw) {
+                        return url
+                    }
+                }
+                if let fallback = items.first(where: { $0.url != nil }),
+                   let raw = fallback.url, let url = URL(string: raw) {
+                    return url
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func forwardableHeaders(from headers: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for (key, value) in headers {
+            let lower = key.lowercased()
+            if lower == "cookie" { result["Cookie"] = value }
+            else if lower == "origin" { result["Origin"] = value }
+        }
+        return result
+    }
+
+    private static func diagnosticError(for stderrText: String) -> NetworkMediaError {
+        let lower = stderrText.lowercased()
+        if lower.contains("sign in to confirm") || lower.contains("cookies") || lower.contains("not a bot") {
+            return .invalid("This site requires browser cookies or sign-in. Choose a browser under Online Streaming & yt-dlp in Network settings.")
+        }
+        if (lower.contains("geo") && lower.contains("restrict")) || lower.contains("not available in your country") {
+            return .invalid("This video is geo-restricted in your current region.")
+        }
+        if lower.contains("private video") || lower.contains("members-only") || lower.contains("vip") {
+            return .invalid("This video is private or requires an active membership.")
+        }
+        if lower.contains("unsupported url") {
+            return .invalid("This link is not a supported video page or direct media stream.")
+        }
+        return .invalid("Could not extract a playable stream from this web page.")
     }
 
     static func extractWithYTDLP(_ url: URL, referer: String = "", userAgent: String = "") async throws -> NetworkMediaRequest {
@@ -463,12 +596,22 @@ enum WebStreamResolver {
         }
         let cleanReferer = NetworkMediaRequest.sanitizeHeaderValue(referer)
         let cleanUA = NetworkMediaRequest.sanitizeHeaderValue(userAgent)
+        let maxHeight = UserDefaults.standard.integer(forKey: "ytdlpMaxHeight")
+        let formatSelector = maxHeight > 0
+            ? "bv*[height<=\(maxHeight)][ext=mp4]+ba[ext=m4a]/bv*[height<=\(maxHeight)]+ba/b[height<=\(maxHeight)]/bv*+ba/b"
+            : "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+        let cookiesBrowser = (UserDefaults.standard.string(forKey: "ytdlpBrowserCookies") ?? "none")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         var arguments = [
             "--no-playlist",
             "--no-warnings",
             "--dump-single-json",
-            "-f", "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+            "-f", formatSelector
         ]
+        if !cookiesBrowser.isEmpty && cookiesBrowser != "none" {
+            arguments += ["--cookies-from-browser", cookiesBrowser]
+        }
         if !cleanReferer.isEmpty { arguments += ["--referer", cleanReferer] }
         if !cleanUA.isEmpty { arguments += ["--user-agent", cleanUA] }
         arguments += ["--", url.absoluteString]
@@ -496,8 +639,10 @@ enum WebStreamResolver {
                 }
             }
             let outData = stdout.fileHandleForReading.readDataToEndOfFile()
+            let errData = stderr.fileHandleForReading.readDataToEndOfFile()
             guard process.terminationStatus == 0, !outData.isEmpty else {
-                throw NetworkMediaError.invalid("Could not extract a playable stream from this web page.")
+                let errText = String(decoding: errData, as: UTF8.self)
+                throw diagnosticError(for: errText)
             }
             return outData
         }
@@ -510,6 +655,12 @@ enum WebStreamResolver {
         let baseHeaders = info.http_headers ?? root.http_headers ?? [:]
         let resolvedReferer = cleanReferer.isEmpty ? (baseHeaders["Referer"] ?? baseHeaders["referer"] ?? "") : cleanReferer
         let resolvedUA = cleanUA.isEmpty ? (baseHeaders["User-Agent"] ?? baseHeaders["user-agent"] ?? "") : cleanUA
+        let chapters: [NetworkStreamChapter] = (info.chapters ?? root.chapters ?? []).compactMap { ch in
+            guard let time = ch.start_time, time.isFinite, time >= 0 else { return nil }
+            let chTitle = (ch.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return NetworkStreamChapter(title: chTitle.isEmpty ? "Chapter" : chTitle, time: time)
+        }
+        let subtitleURL = pickSubtitleURL(from: info) ?? pickSubtitleURL(from: root)
 
         if let formats = info.requested_formats, !formats.isEmpty {
             let videoFormat = formats.first(where: { ($0.vcodec ?? "none") != "none" && $0.url != nil }) ?? formats.first
@@ -518,13 +669,17 @@ enum WebStreamResolver {
                 let fmtHeaders = videoFormat?.http_headers ?? [:]
                 let finalReferer = resolvedReferer.isEmpty ? (fmtHeaders["Referer"] ?? fmtHeaders["referer"] ?? "") : resolvedReferer
                 let finalUA = resolvedUA.isEmpty ? (fmtHeaders["User-Agent"] ?? fmtHeaders["user-agent"] ?? "") : resolvedUA
+                let mergedHeaders = forwardableHeaders(from: baseHeaders.merging(fmtHeaders) { _, new in new })
                 let audioURL = audioFormat?.url.flatMap(URL.init(string:))
                 return try NetworkMediaRequest(
                     url: videoURL,
                     referer: finalReferer,
                     userAgent: finalUA,
                     extraAudioURL: audioURL,
-                    titleOverride: title
+                    extraSubtitleURL: subtitleURL,
+                    extraHTTPHeaders: mergedHeaders,
+                    titleOverride: title,
+                    initialChapters: chapters
                 )
             }
         }
@@ -533,7 +688,10 @@ enum WebStreamResolver {
                 url: streamURL,
                 referer: resolvedReferer,
                 userAgent: resolvedUA,
-                titleOverride: title
+                extraSubtitleURL: subtitleURL,
+                extraHTTPHeaders: forwardableHeaders(from: baseHeaders),
+                titleOverride: title,
+                initialChapters: chapters
             )
         }
         throw NetworkMediaError.invalid("No playable media stream was found at this link.")

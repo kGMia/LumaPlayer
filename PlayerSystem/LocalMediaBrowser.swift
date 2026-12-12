@@ -9,6 +9,8 @@ struct LocalMediaBrowser: View {
     @StateObject private var observation = SidebarModelObservation()
     var active: Bool
     private let servers = NetworkServerStore.shared
+    private let savedMediaServers = MediaServerStore.shared
+    @State private var mediaServerStore = MediaServerSidebarStore()
     @AppStorage("fileBrowserDetailed") private var detailedView = true
     @AppStorage("browserViewMode") private var viewMode = "list"
     @State private var selectedServerID: UUID? = nil // nil == Local Files
@@ -31,6 +33,8 @@ struct LocalMediaBrowser: View {
     @State private var expandedEntryID: String? = nil
     @State private var query = ""
     @State private var settledQuery = ""
+    @State private var globalSearchScope = false
+    @State private var globalSearchHits: [MediaLibraryFTSIndex.GlobalSearchHit] = []
     @State private var pendingSearchQuery: String? = nil
     @State private var pendingRevealEntryID: String? = nil
     @State private var highlightedEntryID: String? = nil
@@ -245,6 +249,9 @@ struct LocalMediaBrowser: View {
             }
         }
         let resolvedOnlineYears = onlineYears
+        let ftsMatches: Set<String> = (!isWebDAV && !query.isEmpty && directory != nil)
+            ? await MediaLibraryFTSIndex.shared.search(dirPath: directory!.path, query: query)
+            : []
 
         let work = Task.detached(priority: .userInitiated) { () -> ([BrowserEntry], [BrowserStack], [BrowserMediaSection])? in
             let metadataSortMap: [String: MetadataSortKey]
@@ -260,6 +267,7 @@ struct LocalMediaBrowser: View {
                     subtree: subtree,
                     tags: tags,
                     searchIndex: combinedSearchIndex,
+                    ftsMatches: ftsMatches,
                     activeMetadata: activeMeta,
                     metadataSortMap: metadataSortMap,
                     selection: selection,
@@ -275,6 +283,7 @@ struct LocalMediaBrowser: View {
                     subtree: subtree,
                     tags: tags,
                     searchIndex: combinedSearchIndex,
+                    ftsMatches: ftsMatches,
                     activeMetadata: activeMeta,
                     metadataSortMap: metadataSortMap,
                     selection: selection,
@@ -348,8 +357,12 @@ struct LocalMediaBrowser: View {
     }
 
     private var isWebDAV: Bool { selectedServerID != nil }
+    private var isMediaServer: Bool { mediaServerStore.isActive }
 
     private var currentTitle: String {
+        if isMediaServer {
+            return mediaServerStore.currentTitle
+        }
         if isWebDAV {
             if let davFolder, !davFolder.lastPathComponent.isEmpty, davFolder.path != "/" {
                 return davFolder.lastPathComponent
@@ -363,6 +376,7 @@ struct LocalMediaBrowser: View {
     }
 
     private var currentPathHelp: String {
+        if isMediaServer { return mediaServerStore.activeServerName }
         if isWebDAV { return davFolder?.absoluteString ?? "" }
         return directory?.path ?? ""
     }
@@ -535,6 +549,7 @@ struct LocalMediaBrowser: View {
         subtree: [BrowserEntry],
         tags: [String: Set<String>],
         searchIndex: [String: String],
+        ftsMatches: Set<String> = [],
         activeMetadata: (path: String, text: String)?,
         metadataSortMap: [String: MetadataSortKey],
         selection: Set<String>,
@@ -568,6 +583,7 @@ struct LocalMediaBrowser: View {
             subtree: [],
             tags: tags,
             searchIndex: searchIndex,
+            ftsMatches: ftsMatches,
             activeMetadata: activeMetadata,
             metadataSortMap: metadataSortMap,
             selection: selection,
@@ -688,7 +704,8 @@ struct LocalMediaBrowser: View {
 
     nonisolated private static func filterEntries(
         _ entries: [BrowserEntry], subtree: [BrowserEntry], tags: [String: Set<String>],
-        searchIndex: [String: String], activeMetadata: (path: String, text: String)?,
+        searchIndex: [String: String], ftsMatches: Set<String> = [],
+        activeMetadata: (path: String, text: String)?,
         metadataSortMap: [String: MetadataSortKey] = [:],
         selection: Set<String>, query: String, order: String, mediaType: String = "all"
     ) -> [BrowserEntry]? {
@@ -732,6 +749,8 @@ struct LocalMediaBrowser: View {
             }
             if words.isEmpty {
                 matches.append(item)
+            } else if ftsMatches.contains(item.id) {
+                matches.append(item)
             } else {
                 let indexedText = searchIndex[item.id] ?? MediaNFOCache.shared.lookup(item.id).value?.searchableText ?? ""
                 let liveText = (activeMetadata?.path == item.id) ? (activeMetadata?.text ?? "") : ""
@@ -754,17 +773,19 @@ struct LocalMediaBrowser: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 HStack(spacing: 1) {
-                    Button("Back", systemImage: "chevron.left", action: goBack)
+                    Button("Back", systemImage: "chevron.left") {
+                        if isMediaServer { mediaServerStore.goBack() } else { goBack() }
+                    }
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                         .frame(width: 22, height: 22)
-                        .disabled(historyBack.isEmpty || loading)
+                        .disabled(isMediaServer ? (!mediaServerStore.canGoBack || mediaServerStore.loading) : (historyBack.isEmpty || loading))
                         .help("Back")
                     Button("Forward", systemImage: "chevron.right", action: goForward)
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                         .frame(width: 22, height: 22)
-                        .disabled(historyForward.isEmpty || loading)
+                        .disabled(isMediaServer || historyForward.isEmpty || loading)
                         .help("Forward")
                 }
                 .font(.caption.weight(.semibold))
@@ -775,11 +796,12 @@ struct LocalMediaBrowser: View {
                 Menu {
                     Section("Local") {
                         Button {
+                            mediaServerStore.clear()
                             selectedServerID = nil
                         } label: {
                             Label(
                                 directory?.lastPathComponent ?? String(localized: "Local Folder"),
-                                systemImage: selectedServerID == nil ? "checkmark" : "folder"
+                                systemImage: (!isMediaServer && selectedServerID == nil) ? "checkmark" : "folder"
                             )
                         }
                         Button("Choose Local Folder…", systemImage: "folder.badge.plus") {
@@ -857,14 +879,26 @@ struct LocalMediaBrowser: View {
                         }
                     }
                     Section("Media Servers & WebDAV") {
-                        Button("Jellyfin / Emby / Plex…", systemImage: "play.tv") {
+                        ForEach(savedMediaServers.servers) { server in
+                            Button {
+                                selectedServerID = nil
+                                mediaServerStore.selectServer(server.id)
+                            } label: {
+                                Label(
+                                    "\(server.name) · \(server.kind.title)",
+                                    systemImage: mediaServerStore.selectedServerID == server.id ? "checkmark" : "play.tv"
+                                )
+                            }
+                        }
+                        Button("Manage Jellyfin / Emby / Plex…", systemImage: "play.tv") {
                             showMediaServerSheet = true
                         }
                         ForEach(servers.servers) { server in
                             Button {
+                                mediaServerStore.clear()
                                 selectWebDAVServer(server.id)
                             } label: {
-                                Label(server.name, systemImage: selectedServerID == server.id ? "checkmark" : "network")
+                                Label(server.name, systemImage: (!isMediaServer && selectedServerID == server.id) ? "checkmark" : "network")
                             }
                         }
                         Button("Open / Manage WebDAV…", systemImage: "network") {
@@ -873,7 +907,7 @@ struct LocalMediaBrowser: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: isWebDAV ? "network" : "folder")
+                        Image(systemName: isMediaServer ? "play.tv" : (isWebDAV ? "network" : "folder"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(currentTitle)
@@ -906,7 +940,7 @@ struct LocalMediaBrowser: View {
                     Image(systemName: showSearch || !query.isEmpty ? "magnifyingglass.circle.fill" : "magnifyingglass")
                 }
                 .buttonStyle(.borderless)
-                .disabled(entries.isEmpty && secondLevelMediaEntries.isEmpty && query.isEmpty)
+                .disabled(isWebDAV && entries.isEmpty && secondLevelMediaEntries.isEmpty && query.isEmpty)
                 .help("Search Folder")
 
                 Menu {
@@ -948,11 +982,15 @@ struct LocalMediaBrowser: View {
                     }
                     .disabled(!model.canRevealInFileBrowser(path: model.path))
                     Button("Refresh", systemImage: "arrow.clockwise") {
-                        BrowserDirectoryIndex.clear()
-                        MediaNFOCache.clearFileIndex()
-                        reloadToken = UUID()
+                        if isMediaServer {
+                            mediaServerStore.reload()
+                        } else {
+                            BrowserDirectoryIndex.clear()
+                            MediaNFOCache.clearFileIndex()
+                            reloadToken = UUID()
+                        }
                     }
-                    .disabled(loading)
+                    .disabled(isMediaServer ? mediaServerStore.loading : loading)
                     if !isWebDAV {
                         Button("Choose Local Folder…", systemImage: "folder.badge.plus") {
                             chooseLocalFolder()
@@ -1031,7 +1069,10 @@ struct LocalMediaBrowser: View {
             if showSearch || !query.isEmpty {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.caption)
-                    TextField("Search Folder", text: $query)
+                    TextField(
+                        (globalSearchScope && !isWebDAV) ? "Search All Indexed" : "Search Folder",
+                        text: $query
+                    )
                         .compatibleTextInputBorder(capsule: true)
                         .controlSize(.small)
                         .focused($searchFocused)
@@ -1039,6 +1080,30 @@ struct LocalMediaBrowser: View {
                             if !query.isEmpty { query = ""; return .handled }
                             showSearch = false; return .handled
                         }
+                    if !isWebDAV {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                                globalSearchScope.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: globalSearchScope ? "globe" : "folder")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(globalSearchScope ? "All" : "Folder")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(globalSearchScope ? Color.white : Color.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule().fill(globalSearchScope ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.08))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help(globalSearchScope
+                            ? String(localized: "Searching all indexed local folders and media servers")
+                            : String(localized: "Switch to unified local & media server search"))
+                    }
                     if !query.isEmpty {
                         Button("Clear Search", systemImage: "xmark.circle.fill") {
                             query = ""; searchFocused = true
@@ -1139,6 +1204,11 @@ struct LocalMediaBrowser: View {
             }
             Divider().opacity(0.45)
 
+            if globalSearchScope && !isWebDAV && !settledQuery.isEmpty {
+                globalSearchContentView
+            } else if isMediaServer {
+                mediaServerContentView
+            } else {
             if loading || refreshing {
                 ProgressView()
                     .controlSize(.small)
@@ -1404,6 +1474,7 @@ struct LocalMediaBrowser: View {
                 }
                 browserFooterBar(visible: visible)
             }
+            }
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard let first = urls.first, first.isFileURL else { return false }
@@ -1484,6 +1555,15 @@ struct LocalMediaBrowser: View {
             guard !Task.isCancelled else { return }
             settledQuery = query
             refreshDisplayedEntries()
+        }
+        .task(id: "global-fts|\(active)|\(globalSearchScope)|\(isWebDAV)|\(settledQuery)") {
+            guard active, globalSearchScope, !isWebDAV, !settledQuery.isEmpty else {
+                if !globalSearchHits.isEmpty { globalSearchHits = [] }
+                return
+            }
+            let hits = await MediaLibraryFTSIndex.shared.searchGlobal(query: settledQuery, limit: 150)
+            guard !Task.isCancelled else { return }
+            if globalSearchHits != hits { globalSearchHits = hits }
         }
         .onChange(of: sortOrder) { _, _ in refreshDisplayedEntries() }
         .onChange(of: stackEpisodes) { _, _ in refreshDisplayedEntries() }
@@ -2051,10 +2131,13 @@ struct LocalMediaBrowser: View {
         let shouldExpandSubfolders = expandSubfolders
         let shouldHideEmptyFolders = hideEmptyFolders
         failure = ""
-        loading = entries.isEmpty && secondLevelMediaEntries.isEmpty
+        let wasEmpty = entries.isEmpty && secondLevelMediaEntries.isEmpty
+        loading = wasEmpty
         refreshing = true
         // Subscribe before scanning so a write during the read triggers another snapshot.
         directoryWatcher.watch([directory] + (shouldExpandSubfolders ? entries.filter(\.folder).map(\.url) : []))
+
+        // Kick off live filesystem scan concurrently while we perform 0-I/O SQLite cold-start hydration.
         let read = Task.detached(priority: .utility) { () throws -> (root: [BrowserEntry], secondLevel: [BrowserEntry]) in
             let keys: [URLResourceKey] = [
                 .isDirectoryKey, .isRegularFileKey, .fileSizeKey,
@@ -2165,20 +2248,115 @@ struct LocalMediaBrowser: View {
             }
             return (rootEntries, extractedSecondLevel)
         }
+
+        // 0-I/O cold-start hydration: render poster wall, durations, HDR badges, tags & search index
+        // directly from SQLite before `contentsOfDirectory` finishes.
+        let cachedFTS = await MediaLibraryFTSIndex.shared.loadCachedDirectoryIndex(dirPath: directory.path)
+        let cachedDisplayByID = Dictionary(cachedFTS.displayRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var hydratedFromSQLite = false
+        if !Task.isCancelled, self.directory == directory, !isWebDAV {
+            if entrySearchIndexByID.isEmpty, !cachedFTS.searchIndexByID.isEmpty {
+                entrySearchIndexByID = cachedFTS.searchIndexByID
+            }
+            if entryTagsByID.isEmpty, !cachedFTS.tagsByID.isEmpty {
+                entryTagsByID = cachedFTS.tagsByID
+                if availableTags.isEmpty {
+                    var counts: [String: Int] = [:]
+                    for tagSet in cachedFTS.tagsByID.values {
+                        for key in tagSet { counts[key, default: 0] += 1 }
+                    }
+                    availableTags = counts.map { key, count in
+                        BrowserTagSummary(key: key, display: key.localizedCapitalized, count: count)
+                    }.sorted { a, b in
+                        if a.count != b.count { return a.count > b.count }
+                        return a.display.localizedStandardCompare(b.display) == .orderedAscending
+                    }
+                }
+            }
+            if wasEmpty, !cachedFTS.displayRows.isEmpty {
+                let stdRootPath = directory.standardizedFileURL.path
+                var hydratedRoot: [BrowserEntry] = []
+                var hydratedSecond: [BrowserEntry] = []
+                for row in cachedFTS.displayRows {
+                    let itemURL = URL(fileURLWithPath: row.id, isDirectory: row.isFolder)
+                    let parentURL = itemURL.deletingLastPathComponent().standardizedFileURL
+                    let modDate = row.mtime > 0 ? Date(timeIntervalSince1970: row.mtime) : nil
+                    if parentURL.path == stdRootPath {
+                        hydratedRoot.append(BrowserEntry(
+                            id: row.id,
+                            url: itemURL,
+                            name: row.name,
+                            folder: row.isFolder,
+                            size: row.size,
+                            webDAVItem: nil,
+                            modified: modDate,
+                            cachedDuration: row.duration,
+                            cachedHDRBadge: row.hdrBadge,
+                            cachedResumePos: row.resumePos
+                        ))
+                    } else if shouldExpandSubfolders, !row.isFolder,
+                              parentURL.deletingLastPathComponent().standardizedFileURL.path == stdRootPath {
+                        hydratedSecond.append(BrowserEntry(
+                            id: row.id,
+                            url: itemURL,
+                            name: row.name,
+                            folder: false,
+                            size: row.size,
+                            webDAVItem: nil,
+                            relativeFolder: parentURL.lastPathComponent,
+                            modified: modDate,
+                            cachedDuration: row.duration,
+                            cachedHDRBadge: row.hdrBadge,
+                            cachedResumePos: row.resumePos
+                        ))
+                    }
+                }
+                hydratedRoot.sort { a, b in
+                    if a.folder != b.folder { return a.folder }
+                    return a.name.localizedStandardCompare(b.name) == .orderedAscending
+                }
+                if !hydratedRoot.isEmpty {
+                    entries = hydratedRoot
+                    if !hydratedSecond.isEmpty { secondLevelMediaEntries = hydratedSecond }
+                    loading = false
+                    hydratedFromSQLite = true
+                }
+            }
+        }
+
         do {
             let result = try await withTaskCancellationHandler { try await read.value } onCancel: { read.cancel() }
             guard !Task.isCancelled else { return }
             guard self.directory == directory, !isWebDAV else { return }
-            let old = Dictionary((entries + secondLevelMediaEntries).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            let fresh = Dictionary((result.root + result.secondLevel).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            for (id, previous) in old where fresh[id] != previous {
-                ThumbnailImageCache.shared.remove(id)
-                MediaNFOCache.shared.invalidateLocalPath(id)
+            let attachCached: (BrowserEntry) -> BrowserEntry = { entry in
+                guard let cached = cachedDisplayByID[entry.id] else { return entry }
+                var copy = entry
+                copy.cachedDuration = cached.duration
+                copy.cachedHDRBadge = cached.hdrBadge
+                copy.cachedResumePos = cached.resumePos
+                return copy
             }
-            if entries != result.root { entries = result.root }
-            if secondLevelMediaEntries != result.secondLevel { secondLevelMediaEntries = result.secondLevel }
+            let enrichedRoot = result.root.map(attachCached)
+            let enrichedSecond = result.secondLevel.map(attachCached)
+            let old = Dictionary((entries + secondLevelMediaEntries).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let fresh = Dictionary((enrichedRoot + enrichedSecond).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            if !hydratedFromSQLite {
+                for (id, previous) in old {
+                    guard let current = fresh[id] else {
+                        ThumbnailImageCache.shared.remove(id)
+                        MediaNFOCache.shared.invalidateLocalPath(id)
+                        continue
+                    }
+                    if previous.size != current.size || previous.modified != current.modified || previous.nfoURL != current.nfoURL {
+                        ThumbnailImageCache.shared.remove(id)
+                        MediaNFOCache.shared.invalidateLocalPath(id)
+                    }
+                }
+            }
+            if entries != enrichedRoot { entries = enrichedRoot }
+            if secondLevelMediaEntries != enrichedSecond { secondLevelMediaEntries = enrichedSecond }
             if let id = expandedEntryID, old[id] != nil, fresh[id] == nil { expandedEntryID = nil }
-            directoryWatcher.watch([directory] + (shouldExpandSubfolders ? result.root.filter(\.folder).map(\.url) : []))
+            directoryWatcher.watch([directory] + (shouldExpandSubfolders ? enrichedRoot.filter(\.folder).map(\.url) : []))
             loading = false
             await scanLocalFolderTreeForTags(root: directory)
             if !Task.isCancelled { refreshing = false }
@@ -2360,6 +2538,425 @@ struct LocalMediaBrowser: View {
             if entryTagsByID != result.tagsByID { entryTagsByID = result.tagsByID }
             if entrySearchIndexByID != result.searchIndexByID { entrySearchIndexByID = result.searchIndexByID }
             if availableTags != result.summaries { availableTags = result.summaries }
+        }
+        let dirPath = root.path
+        let rootFolderRows = entries.filter(\.folder).map { folder in
+            MediaLibraryFTSIndex.IndexRow(
+                id: folder.id,
+                name: folder.name,
+                searchText: "",
+                tags: [],
+                mtime: folder.modified?.timeIntervalSince1970 ?? 0,
+                fileSize: -1,
+                isFolder: true
+            )
+        }
+        let mediaRows = result.media.map { entry -> MediaLibraryFTSIndex.IndexRow in
+            let cachedThumb = ThumbnailImageCache.shared.lookup(entry.id)
+            let hay = entry.name.lowercased()
+            let hdrBadge: String
+            if hay.contains("dovi") || hay.contains("dolby") || hay.contains(".dv.") { hdrBadge = "DV" }
+            else if hay.contains("hdr") || hay.contains("hlg") || hay.contains("pq10") { hdrBadge = "HDR" }
+            else if hay.contains("2160p") || hay.contains("4k") || hay.contains("uhd") { hdrBadge = "4K" }
+            else { hdrBadge = "" }
+            let savedPos = model.playbackMemory.savedPosition(for: entry.id) ?? 0
+            return MediaLibraryFTSIndex.IndexRow(
+                id: entry.id,
+                name: entry.name,
+                searchText: result.searchIndexByID[entry.id] ?? "",
+                tags: Array(result.tagsByID[entry.id] ?? []),
+                mtime: entry.modified?.timeIntervalSince1970 ?? 0,
+                duration: cachedThumb?.duration ?? entry.cachedDuration ?? 0,
+                hdrBadge: hdrBadge,
+                resumePos: savedPos,
+                fileSize: entry.size ?? cachedThumb?.size ?? -1,
+                isFolder: false
+            )
+        }
+        let rows = rootFolderRows + mediaRows
+        Task.detached(priority: .utility) {
+            await MediaLibraryFTSIndex.shared.upsertDirectory(dirPath: dirPath, rows: rows)
+        }
+    }
+
+    @ViewBuilder
+    private var globalSearchContentView: some View {
+        if globalSearchHits.isEmpty {
+            ContentUnavailableView.search(text: settledQuery)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(globalSearchHits) { hit in
+                        switch hit.source {
+                        case .local:
+                            let fileURL = URL(fileURLWithPath: hit.id)
+                            let folderURL = fileURL.deletingLastPathComponent()
+                            let isAudio = FolderMedia.audioExtensions.contains(fileURL.pathExtension.lowercased())
+                            let isCurrent = model.path == hit.id
+                            HStack(spacing: 8) {
+                                Button {
+                                    model.open(fileURL)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isCurrent ? "play.fill" : (isAudio ? "music.note" : "film"))
+                                            .font(.caption)
+                                            .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                                            .frame(width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(hit.name)
+                                                .font(.callout.weight(isCurrent ? .semibold : .regular))
+                                                .lineLimit(1)
+                                            Text(folderURL.lastPathComponent)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    globalSearchScope = false
+                                    query = ""
+                                    settledQuery = ""
+                                    mediaServerStore.clear()
+                                    navigate(to: .local(folderURL))
+                                } label: {
+                                    Image(systemName: "folder")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .help(folderURL.path)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isCurrent ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.03))
+                            )
+                            .contextMenu {
+                                Button("Play", systemImage: "play.fill") {
+                                    model.open(fileURL)
+                                }
+                                Button("Play Next", systemImage: "text.insert") {
+                                    model.playNextLocalFiles([fileURL])
+                                }
+                                Button("Add to Queue", systemImage: "text.badge.plus") {
+                                    model.openFiles([fileURL], append: true)
+                                }
+                                Divider()
+                                Button("Open Folder", systemImage: "folder") {
+                                    globalSearchScope = false
+                                    query = ""
+                                    settledQuery = ""
+                                    mediaServerStore.clear()
+                                    navigate(to: .local(folderURL))
+                                }
+                                Button("Show in Finder", systemImage: "finder") {
+                                    model.showInFinder(path: hit.id)
+                                }
+                            }
+
+                        case .remote(let serverID, let serverName, let serverKind, let itemID, let subtitle, let isContainer, let containerKey, let duration, let resumePos):
+                            let metaLine = subtitle.isEmpty ? "\(serverKind) · \(serverName)" : "\(serverKind) · \(serverName) · \(subtitle)"
+                            HStack(spacing: 8) {
+                                Button {
+                                    globalSearchScope = false
+                                    query = ""
+                                    settledQuery = ""
+                                    if isContainer { selectedServerID = nil }
+                                    mediaServerStore.openRemoteSearchHit(
+                                        serverID: serverID,
+                                        itemID: itemID,
+                                        title: hit.name,
+                                        isContainer: isContainer,
+                                        containerKey: containerKey,
+                                        duration: duration,
+                                        resumePos: resumePos,
+                                        model: model
+                                    )
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isContainer ? "folder.fill" : "play.tv")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.accentColor)
+                                            .frame(width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(hit.name)
+                                                .font(.callout)
+                                                .lineLimit(1)
+                                            Text(metaLine)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.primary.opacity(0.03))
+                            )
+                            .contextMenu {
+                                Button(isContainer ? "Open" : "Play", systemImage: isContainer ? "folder" : "play.fill") {
+                                    globalSearchScope = false
+                                    query = ""
+                                    settledQuery = ""
+                                    if isContainer { selectedServerID = nil }
+                                    mediaServerStore.openRemoteSearchHit(
+                                        serverID: serverID,
+                                        itemID: itemID,
+                                        title: hit.name,
+                                        isContainer: isContainer,
+                                        containerKey: containerKey,
+                                        duration: duration,
+                                        resumePos: resumePos,
+                                        model: model
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+            VStack(spacing: 0) {
+                Divider().opacity(0.45)
+                HStack(spacing: 8) {
+                    Text("\(globalSearchHits.count) indexed matches")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var mediaServerContentView: some View {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredItems: [MediaServerItem] = trimmedQuery.isEmpty
+            ? mediaServerStore.items
+            : mediaServerStore.items.filter {
+                $0.title.lowercased().contains(trimmedQuery) ||
+                $0.subtitle.lowercased().contains(trimmedQuery) ||
+                ($0.overview?.lowercased().contains(trimmedQuery) ?? false)
+            }
+        if mediaServerStore.loading {
+            VStack(spacing: 8) {
+                Spacer()
+                ProgressView().controlSize(.small)
+                Text("Loading library…").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+        } else if !mediaServerStore.error.isEmpty {
+            VStack(spacing: 8) {
+                Spacer()
+                Text(mediaServerStore.error).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Retry", systemImage: "arrow.clockwise") { mediaServerStore.reload() }
+                    .controlSize(.small)
+                Spacer()
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity)
+        } else if filteredItems.isEmpty {
+            VStack(spacing: 8) {
+                Spacer()
+                Image(systemName: "play.tv").font(.title2).foregroundStyle(.secondary)
+                Text(trimmedQuery.isEmpty ? "No items found" : "No matches for \"\(query)\"")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity)
+        } else {
+            ScrollView {
+                if viewMode == "grid" {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 118, maximum: 156), spacing: 10)], spacing: 12) {
+                        ForEach(filteredItems) { item in
+                            mediaServerPosterCard(item)
+                        }
+                    }
+                    .padding(12)
+                } else {
+                    LazyVStack(spacing: 4) {
+                        ForEach(filteredItems) { item in
+                            mediaServerListRow(item)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+    }
+
+    private func mediaServerPosterCard(_ item: MediaServerItem) -> some View {
+        Button {
+            if item.isContainer {
+                mediaServerStore.openContainer(item)
+            } else {
+                mediaServerStore.play(item, model: model, append: false)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                ZStack(alignment: .bottomLeading) {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
+                        .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                        .overlay {
+                            if let posterURL = item.posterURL {
+                                AsyncImage(url: posterURL) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image.resizable().scaledToFill()
+                                    default:
+                                        Image(systemName: item.isContainer ? "folder.fill" : "film")
+                                            .font(.title2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            } else {
+                                Image(systemName: item.isContainer ? "folder.fill" : "film")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    if let rating = item.rating, rating > 0 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "star.fill").font(.system(size: 8))
+                            Text(String(format: "%.1f", rating)).font(.caption2.monospacedDigit().weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.68), in: Capsule())
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    }
+
+                    if let resume = item.resumePositionSeconds, let dur = item.durationSeconds, dur > 30, resume > 10 {
+                        let fraction = min(1.0, max(0.0, resume / dur))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(.black.opacity(0.45))
+                                Rectangle().fill(Color.accentColor).frame(width: geo.size.width * fraction)
+                            }
+                        }
+                        .frame(height: 3)
+                    }
+                }
+                Text(item.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(item.overview ?? item.title)
+        .contextMenu {
+            if !item.isContainer {
+                Button("Play", systemImage: "play.fill") {
+                    mediaServerStore.play(item, model: model, append: false)
+                }
+                Button("Add to Queue", systemImage: "text.badge.plus") {
+                    mediaServerStore.play(item, model: model, append: true)
+                }
+            }
+        }
+    }
+
+    private func mediaServerListRow(_ item: MediaServerItem) -> some View {
+        Button {
+            if item.isContainer {
+                mediaServerStore.openContainer(item)
+            } else {
+                mediaServerStore.play(item, model: model, append: false)
+            }
+        } label: {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.07))
+                    .frame(width: 38, height: 54)
+                    .overlay {
+                        if let posterURL = item.posterURL {
+                            AsyncImage(url: posterURL) { phase in
+                                if case .success(let image) = phase {
+                                    image.resizable().scaledToFill()
+                                } else {
+                                    Image(systemName: item.isContainer ? "folder.fill" : "film")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        } else {
+                            Image(systemName: item.isContainer ? "folder.fill" : "film")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.title).font(.callout.weight(.medium)).lineLimit(1)
+                        if let rating = item.rating, rating > 0 {
+                            Text(String(format: "★ %.1f", rating))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    if !item.subtitle.isEmpty {
+                        Text(item.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let overview = item.overview, !overview.isEmpty {
+                        Text(overview).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                    if let resume = item.resumePositionSeconds, let dur = item.durationSeconds, dur > 30, resume > 10 {
+                        ProgressView(value: min(1.0, max(0.0, resume / dur)))
+                            .controlSize(.mini)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: item.isContainer ? "chevron.right" : "play.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !item.isContainer {
+                Button("Play", systemImage: "play.fill") {
+                    mediaServerStore.play(item, model: model, append: false)
+                }
+                Button("Add to Queue", systemImage: "text.badge.plus") {
+                    mediaServerStore.play(item, model: model, append: true)
+                }
+            }
         }
     }
 

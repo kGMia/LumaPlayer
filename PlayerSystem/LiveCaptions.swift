@@ -14,16 +14,85 @@ private struct CaptionPacket: Sendable {
     let identity: String
     let state: String
 }
+
+/// Bounded async FIFO queue providing true producer backpressure for offline pre-transcription
+/// so ffmpeg never outruns SpeechAnalyzer or drops audio chunks.
+private actor BoundedCaptionQueue {
+    private let capacity: Int
+    private var buffer: [CaptionPacket] = []
+    private var finished = false
+    private var producerWaiters: [CheckedContinuation<Void, Never>] = []
+    private var consumerWaiters: [CheckedContinuation<CaptionPacket?, Never>] = []
+
+    init(capacity: Int = 8) {
+        self.capacity = max(1, capacity)
+    }
+
+    func enqueue(_ packet: CaptionPacket) async {
+        guard !finished else { return }
+        if !consumerWaiters.isEmpty {
+            let consumer = consumerWaiters.removeFirst()
+            consumer.resume(returning: packet)
+            return
+        }
+        while buffer.count >= capacity && !finished {
+            await withCheckedContinuation { continuation in
+                producerWaiters.append(continuation)
+            }
+        }
+        guard !finished else { return }
+        if !consumerWaiters.isEmpty {
+            let consumer = consumerWaiters.removeFirst()
+            consumer.resume(returning: packet)
+        } else {
+            buffer.append(packet)
+        }
+    }
+
+    func dequeue() async -> CaptionPacket? {
+        if !buffer.isEmpty {
+            let packet = buffer.removeFirst()
+            if !producerWaiters.isEmpty {
+                let producer = producerWaiters.removeFirst()
+                producer.resume()
+            }
+            return packet
+        }
+        if finished { return nil }
+        return await withCheckedContinuation { continuation in
+            consumerWaiters.append(continuation)
+        }
+    }
+
+    func finish() {
+        guard !finished else { return }
+        finished = true
+        let producers = producerWaiters
+        producerWaiters.removeAll()
+        for p in producers { p.resume() }
+        let consumers = consumerWaiters
+        consumerWaiters.removeAll()
+        for c in consumers { c.resume(returning: nil) }
+    }
+}
 private struct CaptionCue: Sendable {
     let start: Double
     let end: Double
     let text: String
 }
-struct RecordedCaptionEntry: Sendable, Equatable {
+struct RecordedCaptionEntry: Sendable, Equatable, Codable {
     let start: Double
     let end: Double
     let text: String
     var translated: String?
+}
+
+private struct PersistedCaptionDiskRecord: Codable {
+    let path: String
+    let language: String
+    let translationTarget: String
+    let updatedAt: TimeInterval
+    let entries: [RecordedCaptionEntry]
 }
 private enum CaptionFailure: LocalizedError, Equatable {
     case unavailable, language, modelRequired, format, overrun, tap
@@ -148,39 +217,47 @@ private actor CaptionRecognizer {
     }
     func consume(_ packets: AsyncStream<CaptionPacket>) async throws {
         for await packet in packets {
-            try Task.checkCancellation()
-            if let failure { throw failure }
-            if ["tap-unavailable", "unsupported-audio", "conversion-unavailable", "conversion-error"].contains(packet.state) {
-                throw CaptionFailure.tap
-            }
-            if packet.data.isEmpty {
-                if packet.state == "finished" { try await finishInput() }
-                continue
-            }
-            guard packet.data.count % 4 == 0, packet.pts.isFinite, packet.pts >= 0 else { continue }
-            if identity.isEmpty { identity = packet.identity }
-            if packet.identity != identity || expected.map({ abs(packet.pts - $0) > 0.1 }) == true || analyzer == nil {
-                await emit(nil)
-                try await begin(at: packet.pts)
-                identity = packet.identity
-            }
-            let frames = packet.data.count / 4
-            guard frames <= 32_000,
-                  let format = Self.inputFormat,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-                  let channel = buffer.floatChannelData?[0] else { throw CaptionFailure.format }
-            buffer.frameLength = AVAudioFrameCount(frames)
-            packet.data.copyBytes(to: UnsafeMutableRawBufferPointer(start: channel, count: packet.data.count))
-            expected = packet.pts + Double(frames) / 16_000
-            let converted = try convertBuffer(buffer)
-            if converted.frameLength > 0 {
-                // Sample-clock timestamps are relative to this epoch, mapped back to media PTS in results.
-                let startTime = CMTime(value: CMTimeValue(((packet.pts - origin) * 16_000).rounded()), timescale: 16_000)
-                let input = AnalyzerInput(buffer: converted, bufferStartTime: startTime)
-                if case .dropped = continuation?.yield(input) { throw CaptionFailure.overrun }
-            }
-            if packet.state == "finished" { try await finishInput() }
+            try await processPacket(packet)
         }
+    }
+    func consume(_ queue: BoundedCaptionQueue) async throws {
+        while let packet = await queue.dequeue() {
+            try await processPacket(packet)
+        }
+    }
+    private func processPacket(_ packet: CaptionPacket) async throws {
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        if ["tap-unavailable", "unsupported-audio", "conversion-unavailable", "conversion-error"].contains(packet.state) {
+            throw CaptionFailure.tap
+        }
+        if packet.data.isEmpty {
+            if packet.state == "finished" { try await finishInput() }
+            return
+        }
+        guard packet.data.count % 4 == 0, packet.pts.isFinite, packet.pts >= 0 else { return }
+        if identity.isEmpty { identity = packet.identity }
+        if packet.identity != identity || expected.map({ abs(packet.pts - $0) > 0.1 }) == true || analyzer == nil {
+            await emit(nil)
+            try await begin(at: packet.pts)
+            identity = packet.identity
+        }
+        let frames = packet.data.count / 4
+        guard frames <= 32_000,
+              let format = Self.inputFormat,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let channel = buffer.floatChannelData?[0] else { throw CaptionFailure.format }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        packet.data.copyBytes(to: UnsafeMutableRawBufferPointer(start: channel, count: packet.data.count))
+        expected = packet.pts + Double(frames) / 16_000
+        let converted = try convertBuffer(buffer)
+        if converted.frameLength > 0 {
+            // Sample-clock timestamps are relative to this epoch, mapped back to media PTS in results.
+            let startTime = CMTime(value: CMTimeValue(((packet.pts - origin) * 16_000).rounded()), timescale: 16_000)
+            let input = AnalyzerInput(buffer: converted, bufferStartTime: startTime)
+            if case .dropped = continuation?.yield(input) { throw CaptionFailure.overrun }
+        }
+        if packet.state == "finished" { try await finishInput() }
     }
     private func finishInput() async throws {
         guard let analyzer, !finalized else { return }
@@ -220,13 +297,26 @@ private actor CaptionRecognizer {
     private(set) var activeSourceLanguage = "en-US"
     private(set) var activeTranslationTarget = "off"
     private(set) var recordedCueCount = 0
+    private(set) var preTranscribing = false
+    private(set) var preTranscribeProgress: Double = 0.0
+    private(set) var preTranscribeStatus = ""
+    private(set) var batchTranslating = false
+    private(set) var batchTranslateTrigger = UUID()
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var worker: CaptionRecognizer?
+    @ObservationIgnored private var preTranscribeTask: Task<Void, Never>?
+    @ObservationIgnored private var preTranscribeWorker: CaptionRecognizer?
+    @ObservationIgnored private var preTranscribeProcess: Process?
+    @ObservationIgnored private var preTranscribeQueue: BoundedCaptionQueue?
+    @ObservationIgnored private var preTranscribeToken = UUID()
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var key = ""
     @ObservationIgnored private var cues: [CaptionCue] = []
     @ObservationIgnored private var recordedCues: [RecordedCaptionEntry] = []
     @ObservationIgnored private var recordedMediaPath = ""
+    @ObservationIgnored private var recordedLanguage = ""
+    @ObservationIgnored private var recordedDirty = false
+    @ObservationIgnored private var lastDiskSaveUptime = 0.0
     @ObservationIgnored private weak var session: MPVSession?
     @ObservationIgnored private var lastPosition = 0.0
     @ObservationIgnored private var lastClock = 0.0
@@ -248,9 +338,13 @@ private actor CaptionRecognizer {
             translationCache[source] = translated
             if translationCache.count > 256 { translationCache.removeAll(keepingCapacity: true) }
             for idx in recordedCues.indices.reversed() where recordedCues[idx].text == source {
-                recordedCues[idx].translated = translated
+                if recordedCues[idx].translated != translated {
+                    recordedCues[idx].translated = translated
+                    recordedDirty = true
+                }
                 break
             }
+            saveDiskCacheIfNeeded(force: false)
         }
         guard source == text else { return }
         if translatedText != translated { translatedText = translated }
@@ -262,6 +356,51 @@ private actor CaptionRecognizer {
 
     func cachedTranslation(for source: String) -> String? {
         translationCache[source]
+    }
+
+    func untranslatedCueTexts() -> [String] {
+        var seen = Set<String>()
+        var pending: [String] = []
+        for entry in recordedCues {
+            let src = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !src.isEmpty else { continue }
+            if let existing = entry.translated, !existing.isEmpty { continue }
+            if translationCache[src] != nil { continue }
+            if seen.insert(src).inserted { pending.append(src) }
+        }
+        return pending
+    }
+
+    func applyBatchTranslations(_ pairs: [(source: String, translated: String)]) {
+        guard !pairs.isEmpty else { return }
+        var map: [String: String] = [:]
+        for (src, tr) in pairs where !tr.isEmpty {
+            map[src] = tr
+            translationCache[src] = tr
+        }
+        guard !map.isEmpty else { return }
+        for idx in recordedCues.indices {
+            if let tr = map[recordedCues[idx].text], recordedCues[idx].translated != tr {
+                recordedCues[idx].translated = tr
+                recordedDirty = true
+            }
+        }
+        if let currentMatch = map[text], translatedText != currentMatch {
+            translatedText = currentMatch
+        }
+        saveDiskCacheIfNeeded(force: true)
+    }
+
+    func setBatchTranslationState(active: Bool, status: String? = nil) {
+        if batchTranslating != active { batchTranslating = active }
+        if let status, preTranscribeStatus != status { preTranscribeStatus = status }
+    }
+
+    func triggerBatchTranslationIfNeeded() {
+        guard isTranslationActive, !untranslatedCueTexts().isEmpty else { return }
+        batchTranslating = true
+        preTranscribeStatus = String(localized: "Translating cached captions…")
+        batchTranslateTrigger = UUID()
     }
 
     func makeSRTContent(bilingual: Bool = true) -> String {
@@ -303,15 +442,26 @@ private actor CaptionRecognizer {
     func update(session: MPVSession?, path: String, audio: String, language: String,
                 translationTarget: String = "off",
                 enabled: Bool, position: Double, paused: Bool, seeking: Bool, download: Bool = false) {
-        if !path.isEmpty && path != recordedMediaPath {
+        let mediaOrLangChanged = !path.isEmpty && (path != recordedMediaPath || language != recordedLanguage)
+        if mediaOrLangChanged {
+            cancelPreTranscription()
+            saveDiskCacheIfNeeded(force: true)
             recordedMediaPath = path
+            recordedLanguage = language
             recordedCues.removeAll(keepingCapacity: true)
-            recordedCueCount = 0
+            recordedDirty = false
+            loadDiskCache(forPath: path, language: language, translationTarget: translationTarget)
+            recordedCueCount = recordedCues.count
         }
         if activeSourceLanguage != language || activeTranslationTarget != translationTarget {
             activeSourceLanguage = language
             activeTranslationTarget = translationTarget
             translationCache.removeAll(keepingCapacity: true)
+            if !recordedCues.isEmpty {
+                for entry in recordedCues {
+                    if let tr = entry.translated, !tr.isEmpty { translationCache[entry.text] = tr }
+                }
+            }
             translatedText = ""
             translationStatus = ""
         }
@@ -320,6 +470,11 @@ private actor CaptionRecognizer {
             stop()
             activeSourceLanguage = language
             activeTranslationTarget = translationTarget
+            if !recordedCues.isEmpty {
+                for entry in recordedCues {
+                    if let tr = entry.translated, !tr.isEmpty { translationCache[entry.text] = tr }
+                }
+            }
             key = desired
             if !desired.isEmpty, let session { start(session: session, language: language, download: download) }
             else if enabled { status = String(localized: "Waiting for an audio track") }
@@ -337,16 +492,19 @@ private actor CaptionRecognizer {
         cues.removeAll { $0.end < position - 5 }
         // Never show decode-ahead text before its media timestamp. Late partial
         // results can remain readable briefly; this is live ASR, not zero-latency subtitles.
-        let current = cues.last { $0.start <= position + 0.15 && $0.end + 3 >= position }
-        let next = seeking ? "" : current?.text ?? ""
+        // Fall back to persisted recorded cues so reopened files and backward seeks display instantly.
+        let liveCurrent = cues.last { $0.start <= position + 0.15 && $0.end + 3 >= position }
+        let cachedCurrent = liveCurrent == nil ? recordedCues.last { $0.start <= position + 0.15 && $0.end + 0.5 >= position } : nil
+        let next = seeking ? "" : (liveCurrent?.text ?? cachedCurrent?.text ?? "")
         if text != next {
             text = next
             if next.isEmpty || !isTranslationActive {
                 translatedText = ""
-            } else if let cached = translationCache[next] {
+            } else if let cached = translationCache[next] ?? cachedCurrent?.translated {
                 translatedText = cached
             }
         }
+        saveDiskCacheIfNeeded(force: false)
     }
     private func start(session: MPVSession, language: String, download: Bool) {
         self.session = session
@@ -395,14 +553,236 @@ private actor CaptionRecognizer {
         recordedCues.append(entry)
         if recordedCues.count > 10_000 { recordedCues.removeFirst(recordedCues.count - 10_000) }
         if recordedCueCount != recordedCues.count { recordedCueCount = recordedCues.count }
+        recordedDirty = true
+        saveDiskCacheIfNeeded(force: false)
     }
     func stop() {
+        cancelPreTranscription()
+        saveDiskCacheIfNeeded(force: true)
         generation = UUID(); task?.cancel(); task = nil
         if let worker { Task { await worker.stop() } }; worker = nil
         session?.setCaptionAudioEnabled(false, handler: nil); session = nil
         key = ""; cues.removeAll(); text = ""; translatedText = ""; translationCache.removeAll()
         status = String(localized: "Off"); translationStatus = ""; needsDownload = false
         lastClock = 0; recognizing = false
+    }
+
+    /// Background faster-than-realtime full-video pre-transcription (local files only).
+    func startPreTranscription(path: String, duration: Double, language: String) {
+        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else {
+            preTranscribeStatus = String(localized: "Pre-transcription requires a local video file.")
+            return
+        }
+        guard let ffmpegURL = FFmpegPreviewDecoder.executable else {
+            preTranscribeStatus = String(localized: "ffmpeg not found for background pre-transcription.")
+            return
+        }
+        cancelPreTranscription()
+        let token = UUID()
+        preTranscribeToken = token
+        recordedMediaPath = path
+        recordedLanguage = language
+        activeSourceLanguage = language
+        preTranscribing = true
+        preTranscribeProgress = 0.0
+        preTranscribeStatus = String(localized: "Pre-transcribing audio ahead of playback…")
+        let worker = CaptionRecognizer { [weak self] cue in
+            await self?.receivePreTranscribed(cue, duration: duration, token: token)
+        }
+        self.preTranscribeWorker = worker
+
+        preTranscribeTask = Task { [weak self] in
+            defer {
+                Task { await worker.stop() }
+                Task { @MainActor [weak self] in
+                    guard let self, self.preTranscribeToken == token else { return }
+                    self.preTranscribeProcess?.terminate()
+                    self.preTranscribeProcess = nil
+                    self.preTranscribeQueue = nil
+                    self.preTranscribeWorker = nil
+                    self.preTranscribing = false
+                }
+            }
+            do {
+                try await worker.prepare(language: language, download: false)
+                try Task.checkCancellation()
+                let proc = Process()
+                proc.executableURL = ffmpegURL
+                proc.arguments = [
+                    "-v", "error", "-nostdin",
+                    "-i", path,
+                    "-vn", "-sn", "-dn",
+                    "-ac", "1", "-ar", "16000",
+                    "-f", "f32le", "-"
+                ]
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = FileHandle.nullDevice
+                try proc.run()
+                let queue = BoundedCaptionQueue(capacity: 8)
+                let stillActive = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.preTranscribeToken == token else { return false }
+                    self.preTranscribeProcess = proc
+                    self.preTranscribeQueue = queue
+                    return true
+                }
+                if !stillActive {
+                    proc.terminate()
+                    await queue.finish()
+                    return
+                }
+
+                let handle = pipe.fileHandleForReading
+                let identity = "pretranscribe|\(token.uuidString)"
+                let readerTask = Task.detached(priority: .utility) {
+                    let chunkBytes = 16_000 * 4
+                    var sampleOffset: Int64 = 0
+                    while !Task.isCancelled {
+                        let chunk = handle.readData(ofLength: chunkBytes)
+                        if chunk.isEmpty { break }
+                        let alignedCount = (chunk.count / 4) * 4
+                        guard alignedCount > 0 else { continue }
+                        let data = alignedCount == chunk.count ? chunk : chunk.prefix(alignedCount)
+                        let pts = Double(sampleOffset) / 16_000.0
+                        sampleOffset += Int64(alignedCount / 4)
+                        await queue.enqueue(CaptionPacket(data: data, pts: pts, identity: identity, state: "active"))
+                    }
+                    await queue.enqueue(CaptionPacket(data: Data(), pts: Double(sampleOffset) / 16_000.0, identity: identity, state: "finished"))
+                    await queue.finish()
+                }
+                defer {
+                    readerTask.cancel()
+                    Task { await queue.finish() }
+                }
+                try await withTaskCancellationHandler {
+                    try await worker.consume(queue)
+                } onCancel: {
+                    Task { await queue.finish() }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.preTranscribeToken == token else { return }
+                    self.preTranscribeProgress = 1.0
+                    self.preTranscribeStatus = String(localized: "Pre-transcription complete (\(self.recordedCueCount) cues cached)")
+                    self.saveDiskCacheIfNeeded(force: true)
+                    self.triggerBatchTranslationIfNeeded()
+                }
+            } catch {
+                if !Task.isCancelled {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.preTranscribeToken == token else { return }
+                        self.preTranscribeStatus = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    func cancelPreTranscription() {
+        preTranscribeToken = UUID()
+        preTranscribeTask?.cancel()
+        preTranscribeTask = nil
+        if let q = preTranscribeQueue { Task { await q.finish() } }
+        preTranscribeQueue = nil
+        if let proc = preTranscribeProcess, proc.isRunning { proc.terminate() }
+        preTranscribeProcess = nil
+        if let w = preTranscribeWorker { Task { await w.stop() } }
+        preTranscribeWorker = nil
+        batchTranslating = false
+        if preTranscribing {
+            preTranscribing = false
+            preTranscribeStatus = String(localized: "Pre-transcription stopped")
+            saveDiskCacheIfNeeded(force: true)
+        }
+    }
+
+    private func receivePreTranscribed(_ cue: CaptionCue?, duration: Double, token: UUID) {
+        guard token == preTranscribeToken, let cue else { return }
+        recordedCues.removeAll { $0.start >= cue.start - 0.05 && $0.start <= cue.end + 0.05 && ($0.end > cue.start && $0.start <= cue.start + 0.05) }
+        let entry = RecordedCaptionEntry(start: cue.start, end: cue.end, text: cue.text, translated: translationCache[cue.text])
+        recordedCues.append(entry)
+        recordedCues.sort { $0.start < $1.start }
+        if recordedCues.count > 10_000 { recordedCues.removeFirst(recordedCues.count - 10_000) }
+        if recordedCueCount != recordedCues.count { recordedCueCount = recordedCues.count }
+        if duration.isFinite && duration > 0 {
+            preTranscribeProgress = min(0.99, max(preTranscribeProgress, cue.end / duration))
+            let pct = Int((preTranscribeProgress * 100).rounded())
+            preTranscribeStatus = String(localized: "Pre-transcribing… \(pct)% (\(recordedCueCount) cues)")
+        }
+        recordedDirty = true
+        saveDiskCacheIfNeeded(force: false)
+    }
+
+    private static func cacheDirectoryURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("Luma Player/LiveCaptionsCache", isDirectory: true)
+    }
+
+    private static func cacheFileURL(forPath path: String, language: String) -> URL {
+        var stamp = ""
+        if path.hasPrefix("/"),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let size = attrs[.size] as? NSNumber {
+            let mtime = Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+            stamp = "|\(size.int64Value)|\(mtime)"
+        }
+        let keyString = path + stamp + "|" + language
+        var hash: UInt64 = 14695981039346656037
+        for byte in keyString.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let filename = String(format: "%016llx.json", hash)
+        return cacheDirectoryURL().appendingPathComponent(filename, isDirectory: false)
+    }
+
+    private func loadDiskCache(forPath path: String, language: String, translationTarget: String) {
+        guard !path.isEmpty, !language.isEmpty else { return }
+        let url = Self.cacheFileURL(forPath: path, language: language)
+        guard let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(PersistedCaptionDiskRecord.self, from: data),
+              record.path == path, record.language == language else { return }
+        recordedCues = record.entries
+        if record.translationTarget == translationTarget || translationTarget == "off" {
+            for entry in record.entries {
+                if let tr = entry.translated, !tr.isEmpty { translationCache[entry.text] = tr }
+            }
+        }
+    }
+
+    private func saveDiskCacheIfNeeded(force: Bool) {
+        guard recordedDirty, !recordedMediaPath.isEmpty, !recordedLanguage.isEmpty, !recordedCues.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && now - lastDiskSaveUptime < 4.0 { return }
+        recordedDirty = false
+        lastDiskSaveUptime = now
+        let record = PersistedCaptionDiskRecord(
+            path: recordedMediaPath,
+            language: recordedLanguage,
+            translationTarget: activeTranslationTarget,
+            updatedAt: Date().timeIntervalSince1970,
+            entries: recordedCues
+        )
+        let url = Self.cacheFileURL(forPath: recordedMediaPath, language: recordedLanguage)
+        let dir = Self.cacheDirectoryURL()
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let data = try? JSONEncoder().encode(record) {
+                try? data.write(to: url, options: .atomic)
+            }
+            if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]),
+               files.count > 64 {
+                let sorted = files.sorted {
+                    let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return d0 < d1
+                }
+                for stale in sorted.prefix(files.count - 64) {
+                    try? fm.removeItem(at: stale)
+                }
+            }
+        }
     }
 }
 
@@ -700,6 +1080,13 @@ struct SubtitleStyleControls: View {
                 .help("Choose custom subtitle color")
         }
         Toggle("Apply Style to ASS / Styled Subtitles", isOn: $model.subtitleOverrideASS)
+        Picker("HDR Subtitle Brightness", selection: $model.subtitleHDRPeakMode) {
+            Text("Auto").tag("auto")
+            Text("SDR Reference").tag("sdr")
+            Text("200 nits · Comfortable").tag("200")
+            Text("300 nits").tag("300")
+            Text("400 nits").tag("400")
+        }
     }
 }
 
@@ -759,6 +1146,30 @@ struct SubtitleControls: View {
                 Button("Restart Live Captions", systemImage: "arrow.clockwise") { model.liveCaptions.stop(); model.updateLiveCaptions() }
             }
         }
+        if model.loaded && model.path.hasPrefix("/") {
+            if captions.preTranscribing {
+                HStack(spacing: 8) {
+                    ProgressView(value: captions.preTranscribeProgress)
+                        .controlSize(.small)
+                    Button("Stop", role: .cancel) { captions.cancelPreTranscription() }
+                        .controlSize(.small)
+                }
+            } else {
+                Button("Pre-Transcribe Full Video (Fast)", systemImage: "bolt.horizontal.fill") {
+                    captions.startPreTranscription(path: model.path, duration: model.duration, language: model.captionLanguage)
+                }
+                .disabled(captions.needsDownload)
+            }
+            if !captions.preTranscribeStatus.isEmpty {
+                Text(captions.preTranscribeStatus)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if captions.recordedCueCount > 0 && captions.isTranslationActive && !captions.preTranscribing && !captions.batchTranslating && !captions.untranslatedCueTexts().isEmpty {
+            Button("Translate All Cached Captions", systemImage: "translate") {
+                captions.triggerBatchTranslationIfNeeded()
+            }
+        }
         if captions.recordedCueCount > 0 {
             Button("Export Live Captions (.srt)… (\(captions.recordedCueCount))", systemImage: "square.and.arrow.up") {
                 model.exportLiveCaptionsSRT(bilingual: true)
@@ -769,7 +1180,7 @@ struct SubtitleControls: View {
     }
 }
 
-/// Attaches Apple's on-device TranslationSession when live bilingual translation is active (macOS 15+).
+/// Attaches Apple's on-device TranslationSession when live or offline batch bilingual translation is active (macOS 15+).
 private struct LiveCaptionTranslationModifier: ViewModifier {
     let captions: LiveCaptionController
     let enabled: Bool
@@ -777,6 +1188,10 @@ private struct LiveCaptionTranslationModifier: ViewModifier {
     #if canImport(Translation)
     @State private var configuration: TranslationSession.Configuration?
     #endif
+
+    private var sessionNeeded: Bool {
+        captions.isTranslationActive && (enabled || captions.batchTranslating || captions.preTranscribing)
+    }
 
     func body(content: Content) -> some View {
         #if canImport(Translation)
@@ -786,6 +1201,13 @@ private struct LiveCaptionTranslationModifier: ViewModifier {
                 .onChange(of: enabled) { _, _ in syncConfiguration() }
                 .onChange(of: captions.activeSourceLanguage) { _, _ in syncConfiguration() }
                 .onChange(of: captions.activeTranslationTarget) { _, _ in syncConfiguration() }
+                .onChange(of: captions.batchTranslating) { _, _ in syncConfiguration() }
+                .onChange(of: captions.preTranscribing) { _, _ in syncConfiguration() }
+                .onChange(of: captions.batchTranslateTrigger) { _, _ in
+                    guard sessionNeeded else { return }
+                    if configuration == nil { syncConfiguration() }
+                    configuration?.invalidate()
+                }
                 .onChange(of: captions.text) { _, newText in
                     guard enabled, captions.isTranslationActive, !newText.isEmpty else { return }
                     if let cached = captions.cachedTranslation(for: newText) {
@@ -795,24 +1217,78 @@ private struct LiveCaptionTranslationModifier: ViewModifier {
                     configuration?.invalidate()
                 }
                 .translationTask(configuration) { session in
-                    guard enabled, captions.isTranslationActive else { return }
-                    let sourceText = await MainActor.run { captions.text }
-                    guard !sourceText.isEmpty else { return }
-                    if let cached = await MainActor.run(body: { captions.cachedTranslation(for: sourceText) }) {
-                        await MainActor.run { captions.setTranslatedText(cached, forSource: sourceText) }
-                        return
-                    }
-                    do {
-                        nonisolated(unsafe) let translator = session
-                        let response = try await translator.translate(sourceText)
-                        let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        await MainActor.run {
-                            captions.setTranslatedText(translated, forSource: sourceText)
-                            captions.setTranslationStatus(String(localized: "Translating · On-device"))
+                    guard sessionNeeded else { return }
+                    nonisolated(unsafe) let translator = session
+
+                    if enabled {
+                        let sourceText = await MainActor.run { captions.text }
+                        if !sourceText.isEmpty {
+                            if let cached = await MainActor.run(body: { captions.cachedTranslation(for: sourceText) }) {
+                                await MainActor.run { captions.setTranslatedText(cached, forSource: sourceText) }
+                            } else {
+                                do {
+                                    let response = try await translator.translate(sourceText)
+                                    let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    await MainActor.run {
+                                        captions.setTranslatedText(translated, forSource: sourceText)
+                                        captions.setTranslationStatus(String(localized: "Translating · On-device"))
+                                    }
+                                } catch {
+                                    await MainActor.run {
+                                        captions.setTranslationStatus(String(localized: "Translation pack unavailable or downloading"))
+                                    }
+                                }
+                            }
                         }
-                    } catch {
-                        await MainActor.run {
-                            captions.setTranslationStatus(String(localized: "Translation pack unavailable or downloading"))
+                    }
+
+                    let shouldBatch = await MainActor.run { captions.batchTranslating }
+                    if shouldBatch {
+                        let pending = await MainActor.run { captions.untranslatedCueTexts() }
+                        guard !pending.isEmpty else {
+                            await MainActor.run {
+                                captions.setBatchTranslationState(active: false, status: String(localized: "Bilingual captions ready (\(captions.recordedCueCount) cues)"))
+                            }
+                            return
+                        }
+                        let total = pending.count
+                        var done = 0
+                        var chunk: [(source: String, translated: String)] = []
+                        chunk.reserveCapacity(16)
+                        do {
+                            for src in pending {
+                                try Task.checkCancellation()
+                                let stillActive = await MainActor.run { captions.batchTranslating && captions.isTranslationActive }
+                                guard stillActive else { break }
+                                let response = try await translator.translate(src)
+                                let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !translated.isEmpty {
+                                    chunk.append((source: src, translated: translated))
+                                }
+                                done += 1
+                                if chunk.count >= 16 || done == total {
+                                    let batch = chunk
+                                    chunk.removeAll(keepingCapacity: true)
+                                    await MainActor.run {
+                                        captions.applyBatchTranslations(batch)
+                                        captions.setBatchTranslationState(active: true, status: String(localized: "Translating captions… \(done)/\(total)"))
+                                    }
+                                }
+                            }
+                            await MainActor.run {
+                                if captions.batchTranslating {
+                                    captions.setBatchTranslationState(active: false, status: String(localized: "Bilingual captions ready (\(captions.recordedCueCount) cues)"))
+                                }
+                            }
+                        } catch {
+                            if !chunk.isEmpty {
+                                let batch = chunk
+                                await MainActor.run { captions.applyBatchTranslations(batch) }
+                            }
+                            await MainActor.run {
+                                captions.setBatchTranslationState(active: false, status: String(localized: "Batch translation paused (\(done)/\(total))"))
+                                captions.setTranslationStatus(String(localized: "Translation pack unavailable or downloading"))
+                            }
                         }
                     }
                 }
@@ -827,7 +1303,7 @@ private struct LiveCaptionTranslationModifier: ViewModifier {
     #if canImport(Translation)
     private func syncConfiguration() {
         guard #available(macOS 15.0, *) else { return }
-        guard enabled, captions.isTranslationActive else {
+        guard sessionNeeded else {
             configuration = nil
             captions.setTranslationStatus("")
             return

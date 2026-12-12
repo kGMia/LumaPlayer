@@ -356,6 +356,9 @@ struct PlayerFileCommands: Commands {
                 if let model = activeModel { model.showNetworkSheet = true } else { openWindow(id: "player") }
             }
             .keyboardShortcut("l")
+            Button("Paste and Play URL") {
+                if let model = activeModel { _ = model.pasteAndPlayClipboardURL() } else { openWindow(id: "player") }
+            }
             Button("Use system HDR playback") { activeModel?.openSystemHDRPlayback() }
                 .keyboardShortcut("h", modifiers: [.command, .option])
             Divider()

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -212,6 +213,7 @@ struct PlayerSettings: View {
                 Form {
                     Section("Enhancement") { EnhancementControls(model: model) }.id("enhancement.Enhancement")
                     Section("Automatic Activation Limits") {
+                        Toggle("Dynamic Upscaling Factor (Fit Output Size)", isOn: $model.dynamicSRScale)
                         Stepper(value: $model.srMinimumScale, in: 1.05...2, step: 0.05) {
                             LabeledContent("Start SR above display scale", value: String(format: "%.2f×", model.srMinimumScale))
                         }
@@ -234,6 +236,12 @@ struct PlayerSettings: View {
                             }
                         }
                         Text("Detects upscaled video or duplicated frames (e.g. 720p-in-1080p or 30fps-in-60fps) and downsamples before SR or interpolation for cleaner results. Conservative multi-frame checks prevent false triggers.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("Anime Adaptive Decimation (Variable 1s/2s/3s Cadence)", isOn: $model.animeAdaptiveDecimation)
+                        Text("Dynamically drops held duplicate frames per shot in 24–30fps anime (on 1s, 2s, or 3s) while protecting mouth/eye movement, hard subtitles, and 24fps camera pans, then interpolates smoothly across each true motion span.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Toggle("Anime DRBA Mode (RIFE Cadence-Preserving Interpolation)", isOn: $model.rifeAnimeDRBA)
+                        Text("Uses bidirectional flow-linearity and residual checks inside RIFE to preserve crisp anime cel transitions during nonlinear jumps while keeping linear camera pans smooth. Automatically enabled for detected anime.")
                             .font(.caption).foregroundStyle(.secondary)
                         Text("Limits use the source video's resolution and container frame rate. Super resolution also compares the current viewport scale against the source display size.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -268,9 +276,13 @@ struct PlayerSettings: View {
                             Text("None").tag("no")
                             ForEach(model.audioTracks) { Text($0.title).tag(String($0.id)) }
                         }
-                        Stepper(value: numberBinding("audio-delay", default: 0), in: -10...10, step: 0.1) {
-                            LabeledContent("Audio delay", value: String(format: "%+.1f s", model.number("audio-delay") ?? 0))
+                        Stepper(value: Binding(
+                            get: { model.number("audio-delay") ?? 0 },
+                            set: { model.setAudioDelay($0) }
+                        ), in: -10...10, step: 0.1) {
+                            LabeledContent("Audio delay", value: String(format: "%+.2f s", model.number("audio-delay") ?? 0))
                         }
+                        AudioSyncCalibratorTrigger(model: model)
                     }.id("playback.Audio · Current Session")
                     Section("Audio Enhancement") {
                         AudioEnhancementSettings(model: model)
@@ -690,7 +702,7 @@ struct PlayerSettingsDestination: Identifiable {
         .init(page: .general, section: "History", terms: ["Recent videos", "Clear Recent Videos & Saved Positions", "Only local playback history is cleared. Media files are untouched.", "history 历史 歷史 记录 紀錄"]),
         .init(page: .general, section: "Mini Player", terms: ["Picture-in-Picture & Mini Player", "Picture-in-Picture Mode", "Floating Mini Player", "macOS System Picture-in-Picture", "Always on Top", "Show on All Desktops", "PiP", "mini 迷你 小窗 floating 悬浮 浮動 画中画 畫中畫"]),
         .init(page: .enhancement, section: "Enhancement", terms: ["Super Resolution", "Interpolation", "Model", "Target FPS", "Auto 2×", "Dynamic Performance Adjustment", "Performance Fallback", "RIFE FSRCNNX fps Apple 超分 超解析度 插帧 超帧 補幀 动态调节 動態調節"]),
-        .init(page: .enhancement, section: "Automatic Activation Limits", terms: ["Start SR above display scale", "SR maximum source height", "Interpolate sources up to", "Interpolation maximum source height", "Limits use the source video's resolution and container frame rate. Super resolution also compares the current viewport scale against the source display size.", "A limit bypasses the selected effect and explains why in its status. It does not lower inference resolution or change your chosen model.", "Reset Activation Limits", "threshold 阈值 門檻 分辨率 解析度"]),
+        .init(page: .enhancement, section: "Automatic Activation Limits", terms: ["Start SR above display scale", "SR maximum source height", "Interpolate sources up to", "Interpolation maximum source height", "Limits use the source video's resolution and container frame rate. Super resolution also compares the current viewport scale against the source display size.", "A limit bypasses the selected effect and explains why in its status. It does not lower inference resolution or change your chosen model.", "Reset Activation Limits", "Anime Adaptive Decimation", "Anime DRBA Mode", "DRBA", "动画抽帧", "動態抽幀", "threshold 阈值 門檻 分辨率 解析度"]),
         .init(page: .playback, section: "Playback", terms: ["Set A, move forward, then set B to repeat the interval. Loop points reset when opening media. Seeking beyond B leaves the loop until playback crosses B again.", "Repeat", "Off", "Current Video", "Play Queue", "A-B Loop 循环 循環 播放"]),
         .init(page: .playback, section: "Decoder", terms: ["hardware software 解码 解碼 软解 軟解 硬解"]),
         .init(page: .playback, section: "Picture & Color", terms: ["HDR EDR ICC rotation 旋转 旋轉 色彩 color aspect ratio"]),
@@ -814,5 +826,232 @@ struct AudioEnhancementSettings: View {
             }
             .controlSize(.small)
         }
+    }
+}
+
+private struct AudioSyncCalibratorTrigger: View {
+    @ObservedObject var model: PlayerModel
+    @State private var showCalibrator = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button("AV Sync Calibrator…", systemImage: "metronome") {
+                showCalibrator = true
+            }
+            Text("Flash-and-click beat tool for Bluetooth headphones and speakers. Saved automatically per audio output device.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .sheet(isPresented: $showCalibrator) {
+            AudioSyncCalibratorSheet(model: model)
+        }
+    }
+}
+
+@MainActor
+private final class BeatClickSynthesizer {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let clickBuffer: AVAudioPCMBuffer?
+    private var running = false
+
+    init() {
+        let sampleRate = 48_000.0
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)
+        let frameCount = AVAudioFrameCount(sampleRate * 0.022)
+        if let format, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) {
+            buffer.frameLength = frameCount
+            if let data = buffer.floatChannelData?[0] {
+                let freq = 1000.0
+                let count = Int(frameCount)
+                let fade = max(1, count / 8)
+                for i in 0..<count {
+                    let t = Double(i) / sampleRate
+                    var env = 1.0
+                    if i < fade {
+                        env = Double(i) / Double(fade)
+                    } else if i > count - fade {
+                        env = Double(count - i) / Double(fade)
+                    }
+                    data[i] = Float(sin(2.0 * .pi * freq * t) * env * 0.45)
+                }
+            }
+            self.clickBuffer = buffer
+        } else {
+            self.clickBuffer = nil
+        }
+        engine.attach(player)
+        if let format = clickBuffer?.format {
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+        }
+    }
+
+    func start() {
+        guard !running else { return }
+        do {
+            try engine.start()
+            player.play()
+            running = true
+        } catch {
+            running = false
+        }
+    }
+
+    func playClick() {
+        guard running, let clickBuffer else { return }
+        player.scheduleBuffer(clickBuffer, at: nil, options: .interrupts, completionHandler: nil)
+    }
+
+    func stop() {
+        guard running else { return }
+        player.stop()
+        engine.stop()
+        running = false
+    }
+}
+
+private struct AudioSyncCalibratorSheet: View {
+    @ObservedObject var model: PlayerModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var delaySeconds: Double = 0
+    @State private var running = true
+    @State private var epoch = ProcessInfo.processInfo.systemUptime
+    @State private var synthesizer = BeatClickSynthesizer()
+
+    private let period: Double = 1.0
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Label("AV Sync Calibrator", systemImage: "metronome")
+                    .font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+
+            Text("Adjust until the click sound lines up with the center flash. Negative values compensate for Bluetooth headphone latency.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            TimelineView(.animation(paused: !running)) { context in
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsed = max(0, now - epoch)
+                let phase = elapsed.truncatingRemainder(dividingBy: period) / period
+                let distanceToBeat = min(phase, 1.0 - phase)
+                let flashIntensity = running ? max(0.0, 1.0 - distanceToBeat / 0.07) : 0.0
+                let sweep = sin(phase * 2.0 * .pi) // crosses 0 at phase = 0 (and 0.5)
+
+                VStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.14 + 0.78 * flashIntensity))
+                            .frame(width: 64, height: 64)
+                            .scaleEffect(1.0 + 0.18 * flashIntensity)
+                        Circle()
+                            .strokeBorder(Color.accentColor.opacity(0.45 + 0.55 * flashIntensity), lineWidth: 2)
+                            .frame(width: 64, height: 64)
+                        Image(systemName: "bolt.fill")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(flashIntensity > 0.35 ? .white : .accentColor)
+                    }
+
+                    GeometryReader { geo in
+                        let width = geo.size.width
+                        let centerX = width / 2
+                        let xPos = centerX + CGFloat(sweep) * (width * 0.42)
+                        ZStack {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.2))
+                                .frame(height: 6)
+                            Rectangle()
+                                .fill(Color.accentColor.opacity(0.8))
+                                .frame(width: 2, height: 18)
+                                .position(x: centerX, y: geo.size.height / 2)
+                            Circle()
+                                .fill(flashIntensity > 0.25 ? Color.accentColor : Color.primary)
+                                .frame(width: 14, height: 14)
+                                .position(x: xPos, y: geo.size.height / 2)
+                        }
+                    }
+                    .frame(height: 24)
+                }
+                .padding(.vertical, 10)
+                .padding(.horizontal, 14)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            VStack(spacing: 8) {
+                HStack {
+                    Text("Audio Delay")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(String(format: "%+.0f ms (%+.2f s)", delaySeconds * 1000, delaySeconds))
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { delaySeconds },
+                        set: { applyDelay($0) }
+                    ),
+                    in: -1.5...1.5,
+                    step: 0.01
+                )
+
+                HStack(spacing: 8) {
+                    Button("-50 ms") { applyDelay(delaySeconds - 0.05) }
+                    Button("-10 ms") { applyDelay(delaySeconds - 0.01) }
+                    Button("Reset 0") { applyDelay(0) }
+                    Button("+10 ms") { applyDelay(delaySeconds + 0.01) }
+                    Button("+50 ms") { applyDelay(delaySeconds + 0.05) }
+                }
+                .controlSize(.small)
+            }
+
+            HStack {
+                Toggle("Play Beat Click", isOn: $running)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                Spacer()
+                Text("Saved for current output device")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .onAppear {
+            delaySeconds = model.number("audio-delay") ?? 0
+            epoch = ProcessInfo.processInfo.systemUptime
+            synthesizer.start()
+        }
+        .onDisappear {
+            synthesizer.stop()
+        }
+        .task(id: running) {
+            guard running else { return }
+            synthesizer.start()
+            while !Task.isCancelled && running {
+                let now = ProcessInfo.processInfo.systemUptime
+                let currentDelay = delaySeconds
+                // Next beat index k where epoch + k * period + currentDelay > now
+                let k = floor((now - epoch - currentDelay) / period) + 1.0
+                let targetTime = epoch + k * period + currentDelay
+                let waitSeconds = max(0.002, targetTime - now)
+                let waitNs = UInt64(waitSeconds * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled && running else { break }
+                synthesizer.playClick()
+            }
+        }
+    }
+
+    private func applyDelay(_ raw: Double) {
+        let clamped = min(1.5, max(-1.5, (raw * 1000).rounded() / 1000))
+        delaySeconds = clamped
+        model.setAudioDelay(clamped)
     }
 }

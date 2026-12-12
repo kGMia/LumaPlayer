@@ -537,6 +537,7 @@ struct ExportQueueJob: Identifiable, Equatable {
     let includeAudio: Bool
     let filters: [String]
     let audioFilters: [String]
+    let sourceAudioCodec: String
     let isHDR: Bool
     let deinterlace: String
     var status: ExportJobStatus = .pending
@@ -729,6 +730,7 @@ struct SavedExportPreset: Codable, Identifiable, Equatable {
                     includeAudio: self.includeAudio,
                     filters: model.exportableFilters,
                     audioFilters: model.activeAudioFilters,
+                    sourceAudioCodec: model.snapshot["audio-codec-name"] as? String ?? "",
                     isHDR: model.isHDRSource,
                     deinterlace: model.deinterlaceMode
                 )
@@ -775,6 +777,7 @@ struct SavedExportPreset: Codable, Identifiable, Equatable {
             includeAudio: includeAudio,
             filters: model.exportableFilters,
             audioFilters: model.activeAudioFilters,
+            sourceAudioCodec: model.snapshot["audio-codec-name"] as? String ?? "",
             isHDR: model.isHDRSource,
             deinterlace: model.deinterlaceMode,
             status: .running
@@ -840,10 +843,21 @@ struct SavedExportPreset: Codable, Identifiable, Equatable {
             args.append("--ovcopts=b=\(selectedQuality.bitrateArgument),realtime=0,allow_sw=1")
         }
         if withAudio {
-            args.append("--oac=aac")
-            args.append("--oacopts=b=192k")
-            if !audioFilters.isEmpty {
-                args.append("--af=\(audioFilters.joined(separator: ","))")
+            let srcAudio = job.sourceAudioCodec.lowercased()
+            let mp4SafeCopy: Set<String> = ["aac", "ac3", "eac3", "alac", "mp3", "mp2"]
+            let movSafeCopy: Set<String> = mp4SafeCopy.union(["flac", "lpcm"])
+            let canCopyAudio = audioFilters.isEmpty && (
+                (selectedCodec == .proresVT && (movSafeCopy.contains(srcAudio) || srcAudio.hasPrefix("pcm_"))) ||
+                (selectedCodec != .proresVT && mp4SafeCopy.contains(srcAudio))
+            )
+            if canCopyAudio {
+                args.append("--oac=copy")
+            } else {
+                args.append("--oac=aac")
+                args.append("--oacopts=b=192k")
+                if !audioFilters.isEmpty {
+                    args.append("--af=\(audioFilters.joined(separator: ","))")
+                }
             }
         } else {
             args.append("--no-audio")
@@ -985,12 +999,19 @@ struct SavedExportPreset: Codable, Identifiable, Equatable {
 
 extension PlayerModel {
     var exportableFilters: [String] {
-        // Reuse the active enhancement filter chain, forcing split=0 so exported output is full-frame.
+        // Reuse the active enhancement filter chain, forcing split=0 and fallback=no so offline encoding never silently degrades.
         activeAppliedFilters.map { filter in
-            if filter.contains("iive-fsrcnnx") || filter.contains("iive-apple") {
-                return filter.replacingOccurrences(of: #"split=[0-9.]+"#, with: "split=0.0", options: .regularExpression)
+            var out = filter
+            let isIIVE = out.contains("iive-fsrcnnx") || out.contains("iive-apple") || out.contains("iive-rife")
+            if isIIVE {
+                out = out.replacingOccurrences(of: #"split=[0-9.]+"#, with: "split=0.0", options: .regularExpression)
+                if out.range(of: #"fallback=(yes|no|1|0)"#, options: .regularExpression) != nil {
+                    out = out.replacingOccurrences(of: #"fallback=(yes|no|1|0)"#, with: "fallback=no", options: .regularExpression)
+                } else {
+                    out += ":fallback=no"
+                }
             }
-            return filter
+            return out
         }
     }
 

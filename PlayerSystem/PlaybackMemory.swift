@@ -88,6 +88,7 @@ private struct SendableSQLiteHandle: @unchecked Sendable { let pointer: OpaquePo
     private let dbQueue = DispatchQueue(label: "com.lumaplayer.playback-memory.db", qos: .utility)
     private let recordsLock = NSLock()
     nonisolated(unsafe) private var records: [String: PlaybackMemoryRecord] = [:]
+    nonisolated(unsafe) private var animeOverrides: [String: String] = [:]
 
     init(defaults: UserDefaults = .standard, databaseURL: URL? = nil) {
         self.defaults = defaults
@@ -137,6 +138,11 @@ private struct SendableSQLiteHandle: @unchecked Sendable { let pointer: OpaquePo
             external_secondary_subtitle TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_playback_memory_updated ON playback_memory(updated DESC);
+        CREATE TABLE IF NOT EXISTS anime_overrides (
+            scope_key TEXT PRIMARY KEY,
+            mode TEXT NOT NULL,
+            updated REAL NOT NULL
+        );
         """
         sqlite3_exec(handle, schema, nil, nil, nil)
     }
@@ -173,6 +179,17 @@ private struct SendableSQLiteHandle: @unchecked Sendable { let pointer: OpaquePo
                 externalSecondarySubtitle: text(10)
             )
             records[path] = record
+        }
+        var overrideStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT scope_key, mode FROM anime_overrides;", -1, &overrideStmt, nil) == SQLITE_OK,
+           let overrideStmt {
+            defer { sqlite3_finalize(overrideStmt) }
+            while sqlite3_step(overrideStmt) == SQLITE_ROW {
+                if let kPtr = sqlite3_column_text(overrideStmt, 0),
+                   let vPtr = sqlite3_column_text(overrideStmt, 1) {
+                    animeOverrides[String(cString: kPtr)] = String(cString: vPtr)
+                }
+            }
         }
     }
 
@@ -344,15 +361,58 @@ private struct SendableSQLiteHandle: @unchecked Sendable { let pointer: OpaquePo
         upsertSQLite(updated, for: path)
     }
 
+    func animeOverride(forScope scope: String) -> String? {
+        guard !scope.isEmpty else { return nil }
+        recordsLock.lock()
+        let mode = animeOverrides[scope]
+        recordsLock.unlock()
+        return mode
+    }
+
+    func setAnimeOverride(_ mode: String, forScope scope: String) {
+        guard !scope.isEmpty else { return }
+        let normalized = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        recordsLock.lock()
+        if normalized.isEmpty || normalized == "auto" {
+            animeOverrides.removeValue(forKey: scope)
+        } else {
+            animeOverrides[scope] = normalized
+        }
+        recordsLock.unlock()
+        guard let raw = db else { return }
+        let handle = SendableSQLiteHandle(pointer: raw)
+        let now = Date().timeIntervalSinceReferenceDate
+        dbQueue.async {
+            if normalized.isEmpty || normalized == "auto" {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(handle.pointer, "DELETE FROM anime_overrides WHERE scope_key = ?;", -1, &stmt, nil) == SQLITE_OK,
+                      let stmt else { return }
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_text(stmt, 1, scope, -1, sqliteTransient)
+                sqlite3_step(stmt)
+            } else {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(handle.pointer, "INSERT OR REPLACE INTO anime_overrides (scope_key, mode, updated) VALUES (?, ?, ?);", -1, &stmt, nil) == SQLITE_OK,
+                      let stmt else { return }
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_text(stmt, 1, scope, -1, sqliteTransient)
+                sqlite3_bind_text(stmt, 2, normalized, -1, sqliteTransient)
+                sqlite3_bind_double(stmt, 3, now)
+                sqlite3_step(stmt)
+            }
+        }
+    }
+
     func clear() {
         recordsLock.lock()
         records.removeAll()
+        animeOverrides.removeAll()
         recordsLock.unlock()
         defaults.removeObject(forKey: legacyKey)
         if let raw = db {
             let handle = SendableSQLiteHandle(pointer: raw)
             dbQueue.async {
-                sqlite3_exec(handle.pointer, "DELETE FROM playback_memory;", nil, nil, nil)
+                sqlite3_exec(handle.pointer, "DELETE FROM playback_memory; DELETE FROM anime_overrides;", nil, nil, nil)
             }
         }
     }

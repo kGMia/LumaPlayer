@@ -80,11 +80,17 @@ struct BrowserEntry: Identifiable, Equatable, Sendable {
     var relativeFolder: String? = nil
     var created: Date? = nil
     var modified: Date? = nil
+    var cachedDuration: Double? = nil
+    var cachedHDRBadge: String? = nil
+    var cachedResumePos: Double? = nil
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && lhs.url == rhs.url && lhs.name == rhs.name &&
         lhs.folder == rhs.folder && lhs.size == rhs.size &&
         lhs.nfoURL == rhs.nfoURL && lhs.relativeFolder == rhs.relativeFolder &&
-        lhs.created == rhs.created && lhs.modified == rhs.modified
+        lhs.created == rhs.created && lhs.modified == rhs.modified &&
+        lhs.cachedDuration == rhs.cachedDuration &&
+        lhs.cachedHDRBadge == rhs.cachedHDRBadge &&
+        lhs.cachedResumePos == rhs.cachedResumePos
     }
 }
 
@@ -1301,10 +1307,10 @@ struct BrowserEntryRow: View, @MainActor Equatable {
                 let cachedNFO = MediaNFOCache.shared.lookup(entry.id)
                 nfo = cachedNFO.found ? cachedNFO.value : nil
                 if let cached = ThumbnailImageCache.shared.lookup(thumbKey) {
-                    metadata = QueueMetadata(duration: cached.duration, size: cached.size ?? entry.size)
+                    metadata = QueueMetadata(duration: cached.duration ?? entry.cachedDuration, size: cached.size ?? entry.size)
                     coverImage = detailed ? cached.image : nil
                 } else {
-                    metadata = QueueMetadata(size: entry.size)
+                    metadata = QueueMetadata(duration: entry.cachedDuration, size: entry.size)
                     coverImage = nil
                 }
             } else if !wantsCover && coverImage != nil {
@@ -1348,6 +1354,17 @@ struct BrowserEntryRow: View, @MainActor Equatable {
             let updatedSize: Int64? = result.size ?? cachedSize
             metadata = QueueMetadata(duration: updatedDuration, size: updatedSize, cover: nextCover, subtitleCount: result.subtitleCount ?? metadata.subtitleCount)
             ThumbnailImageCache.shared.store(key: thumbKey, image: decodedImage, duration: metadata.duration, size: metadata.size)
+            if entry.url.isFileURL, let probedDur = result.duration, probedDur.isFinite, probedDur > 0 {
+                let entryID = entry.id
+                let fileSize = updatedSize
+                Task.detached(priority: .utility) {
+                    await MediaLibraryFTSIndex.shared.updateDisplayMetadata(
+                        entryID: entryID,
+                        duration: probedDur,
+                        fileSize: fileSize
+                    )
+                }
+            }
             if wantsCover, coverImage !== decodedImage {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                     coverImage = decodedImage
@@ -1361,28 +1378,32 @@ struct BrowserEntryRow: View, @MainActor Equatable {
     }
 
     private var effectiveDuration: Double? {
-        let value = (isCurrent && duration > 0) ? duration : metadata.duration
+        let value = (isCurrent && duration > 0) ? duration : (metadata.duration ?? entry.cachedDuration)
         guard let value, value.isFinite, value > 0 else { return nil }
         return value
     }
 
+    private var effectiveSavedPosition: Double? {
+        savedPosition ?? entry.cachedResumePos
+    }
+
     private var resumeProgressRatio: CGFloat? {
-        guard let savedPosition, savedPosition > 5, let total = effectiveDuration, total > 10 else { return nil }
-        let ratio = savedPosition / total
+        guard let pos = effectiveSavedPosition, pos > 5, let total = effectiveDuration, total > 10 else { return nil }
+        let ratio = pos / total
         guard ratio > 0.01 && ratio < 0.98 else { return nil }
         return CGFloat(ratio)
     }
 
     private var resumeTimeText: String? {
-        guard let savedPosition, savedPosition > 5 else { return nil }
-        let s = Int(min(savedPosition, Double(Int32.max)))
+        guard let pos = effectiveSavedPosition, pos > 5 else { return nil }
+        let s = Int(min(pos, Double(Int32.max)))
         return s >= 3600
             ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
             : String(format: "%d:%02d", s / 60, s % 60)
     }
 
     private var durationText: String {
-        guard let value = (isCurrent && duration > 0) ? duration : metadata.duration,
+        guard let value = (isCurrent && duration > 0) ? duration : (metadata.duration ?? entry.cachedDuration),
               value.isFinite, value >= 0 else { return "N/A" }
         let seconds = Int(min(value, Double(Int32.max)))
         return seconds >= 3600
@@ -1454,6 +1475,7 @@ struct BrowserPosterCard: View, @MainActor Equatable {
 
     private var badgeTag: String? {
         guard !entry.folder else { return nil }
+        if let cached = entry.cachedHDRBadge, !cached.isEmpty { return cached }
         let hay = entry.name.lowercased()
         if hay.contains("dovi") || hay.contains("dolby") || hay.contains(".dv.") { return "DV" }
         if hay.contains("hdr") || hay.contains("hlg") || hay.contains("pq10") { return "HDR" }
@@ -1462,7 +1484,7 @@ struct BrowserPosterCard: View, @MainActor Equatable {
     }
 
     private var effectiveDuration: Double? {
-        let value = (isCurrent && duration > 0) ? duration : metadata.duration
+        let value = (isCurrent && duration > 0) ? duration : (metadata.duration ?? entry.cachedDuration)
         guard let value, value.isFinite, value > 0 else { return nil }
         return value
     }
@@ -1476,8 +1498,8 @@ struct BrowserPosterCard: View, @MainActor Equatable {
     }
 
     private var resumeRatio: CGFloat? {
-        guard let savedPosition, savedPosition > 5, let total = effectiveDuration, total > 10 else { return nil }
-        let ratio = savedPosition / total
+        guard let pos = savedPosition ?? entry.cachedResumePos, pos > 5, let total = effectiveDuration, total > 10 else { return nil }
+        let ratio = pos / total
         guard ratio > 0.01 && ratio < 0.98 else { return nil }
         return CGFloat(ratio)
     }
@@ -1700,10 +1722,10 @@ struct BrowserPosterCard: View, @MainActor Equatable {
             let cachedNFO = MediaNFOCache.shared.lookup(entry.id)
             nfo = cachedNFO.found ? cachedNFO.value : nil
             if let cached = ThumbnailImageCache.shared.lookup(entry.id) {
-                metadata = QueueMetadata(duration: cached.duration, size: cached.size ?? entry.size)
+                metadata = QueueMetadata(duration: cached.duration ?? entry.cachedDuration, size: cached.size ?? entry.size)
                 coverImage = cached.image
             } else {
-                metadata = QueueMetadata(size: entry.size)
+                metadata = QueueMetadata(duration: entry.cachedDuration, size: entry.size)
                 coverImage = nil
             }
         }
@@ -1752,6 +1774,19 @@ struct BrowserPosterCard: View, @MainActor Equatable {
             subtitleCount: result.subtitleCount ?? metadata.subtitleCount
         )
         ThumbnailImageCache.shared.store(key: entry.id, image: decoded, duration: metadata.duration, size: metadata.size)
+        if entry.url.isFileURL, let probedDur = result.duration, probedDur.isFinite, probedDur > 0 {
+            let entryID = entry.id
+            let badge = badgeTag
+            let fileSize = metadata.size
+            Task.detached(priority: .utility) {
+                await MediaLibraryFTSIndex.shared.updateDisplayMetadata(
+                    entryID: entryID,
+                    duration: probedDur,
+                    hdrBadge: badge,
+                    fileSize: fileSize
+                )
+            }
+        }
         if coverImage !== decoded {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                 coverImage = decoded

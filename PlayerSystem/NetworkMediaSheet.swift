@@ -91,6 +91,19 @@ struct NetworkMediaSheet: View {
                     }
                 }
                 .help("Paste URL from Clipboard")
+                Menu {
+                    ForEach(model.recentStreamURLs, id: \.self) { urlString in
+                        Button(urlString) { address = urlString }
+                    }
+                    Divider()
+                    Button("Clear Recent Links", role: .destructive) {
+                        model.clearRecentStreamURLs()
+                    }
+                } label: {
+                    Label("Recent", systemImage: "clock.arrow.circlepath")
+                }
+                .disabled(model.recentStreamURLs.isEmpty)
+                .help("Recent Stream URLs")
             }.disabled(busy)
             HStack {
                 TextField("Username (optional)", text: $username)
@@ -124,7 +137,15 @@ struct NetworkMediaSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             RemoteRetryBanner(state: retry) { task?.cancel(); retry.reset(); ticket = UUID(); busy = false; message = "Request cancelled." }
-            if busy && retry.secondsRemaining == nil { ProgressView(operation).controlSize(.small) }
+            if busy && retry.secondsRemaining == nil {
+                HStack(spacing: 8) {
+                    ProgressView(operation).controlSize(.small)
+                    Spacer()
+                    Button("Cancel") {
+                        task?.cancel(); retry.reset(); ticket = UUID(); busy = false; message = "Request cancelled."
+                    }.controlSize(.small)
+                }
+            }
             if let folder {
                 HStack {
                     Button("Up", systemImage: "arrow.up", action: goUp)
@@ -154,6 +175,12 @@ struct NetworkMediaSheet: View {
         .onAppear {
             guard !appeared else { return }; appeared = true
             if let id = initialServerID ?? servers.lastSelected, servers.servers.contains(where: { $0.id == id }) { loadServer(id) }
+            else if address == "https://",
+                    let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !raw.isEmpty,
+                    (try? NetworkMediaRequest.parse(raw)) != nil {
+                address = raw
+            }
         }
         .onDisappear {
             if let listingKey { RemoteBrowserMemory.webDAV.select(selection, in: listingKey) }
@@ -345,6 +372,27 @@ struct NetworkServerSettings: View {
                 Text(model.networkCachePolicy.summary).font(.caption).foregroundStyle(.secondary)
                 Text("Applies when opening or reconnecting HTTP(S) media. Hidden queue items do not start metadata reads; buffering gives playback priority. RTSP keeps its existing settings.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Online Streaming & yt-dlp") {
+                Picker("Max Resolution (yt-dlp)", selection: $model.ytdlpMaxHeight) {
+                    Text("Best Available").tag(0)
+                    Text("4K (2160p)").tag(2160)
+                    Text("1440p").tag(1440)
+                    Text("1080p").tag(1080)
+                    Text("720p").tag(720)
+                }
+                Picker("Browser Cookies", selection: $model.ytdlpBrowserCookies) {
+                    Text("None").tag("none")
+                    Text("Safari").tag("safari")
+                    Text("Chrome").tag("chrome")
+                    Text("Edge").tag("edge")
+                    Text("Firefox").tag("firefox")
+                }
+                if let ytdlpPath = WebStreamResolver.findYTDLP() {
+                    Text("yt-dlp detected at \(ytdlpPath)").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("yt-dlp not found. Install via Homebrew (brew install yt-dlp) to extract streams from YouTube, Bilibili, and other video pages.").font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Remote Folder Browsing") {
                 Text("Folder listings and the last visited folder are remembered for this app session. Refresh checks the server again; quitting clears this cache. Addresses and page links are not written to preferences.")
@@ -538,6 +586,9 @@ struct MediaServerCredentials: Equatable, Sendable {
         let updated = servers.filter { $0.id != id }
         if let data = try? JSONEncoder().encode(updated) { defaults.set(data, forKey: key) }
         servers = updated
+        Task.detached(priority: .utility) {
+            await MediaLibraryFTSIndex.shared.removeRemoteServer(id)
+        }
     }
 }
 
@@ -549,6 +600,45 @@ struct MediaServerItem: Identifiable, Equatable, Sendable {
     let durationSeconds: Double?
     let streamURL: URL?
     let containerKey: String
+    let posterURL: URL?
+    let overview: String?
+    let rating: Double?
+    var resumePositionSeconds: Double?
+    let mediaType: String
+    let externalSubtitleURL: URL?
+    let chapters: [NetworkStreamChapter]
+
+    init(
+        id: String,
+        title: String,
+        subtitle: String,
+        isContainer: Bool,
+        durationSeconds: Double?,
+        streamURL: URL?,
+        containerKey: String,
+        posterURL: URL? = nil,
+        overview: String? = nil,
+        rating: Double? = nil,
+        resumePositionSeconds: Double? = nil,
+        mediaType: String = "",
+        externalSubtitleURL: URL? = nil,
+        chapters: [NetworkStreamChapter] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.isContainer = isContainer
+        self.durationSeconds = durationSeconds
+        self.streamURL = streamURL
+        self.containerKey = containerKey
+        self.posterURL = posterURL
+        self.overview = overview
+        self.rating = rating
+        self.resumePositionSeconds = resumePositionSeconds
+        self.mediaType = mediaType
+        self.externalSubtitleURL = externalSubtitleURL
+        self.chapters = chapters
+    }
 }
 
 enum MediaServerAPI {
@@ -601,7 +691,7 @@ enum MediaServerAPI {
                 URLQueryItem(name: "ParentId", value: parentID),
                 URLQueryItem(name: "SortBy", value: "IsFolder,SortName"),
                 URLQueryItem(name: "SortOrder", value: "Ascending"),
-                URLQueryItem(name: "Fields", value: "MediaSources,RunTimeTicks,ProductionYear")
+                URLQueryItem(name: "Fields", value: "MediaSources,RunTimeTicks,ProductionYear,Overview,CommunityRating,UserData,PrimaryImageAspectRatio,Chapters")
             ]
             url = comps.url!
         } else {
@@ -622,6 +712,10 @@ enum MediaServerAPI {
             let ticks = (item["RunTimeTicks"] as? NSNumber)?.doubleValue
             let duration = ticks.map { $0 / 10_000_000.0 }
             let year = (item["ProductionYear"] as? Int).map(String.init) ?? ""
+            let overview = (item["Overview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rating = (item["CommunityRating"] as? NSNumber)?.doubleValue
+            let userData = item["UserData"] as? [String: Any]
+            let resumePos = (userData?["PlaybackPositionTicks"] as? NSNumber).map { $0.doubleValue / 10_000_000.0 }
             var subParts: [String] = []
             if !year.isEmpty { subParts.append(year) }
             if let ep = item["IndexNumber"] as? Int {
@@ -631,7 +725,31 @@ enum MediaServerAPI {
             if !isFolder, let duration, duration > 0 { subParts.append(formatDuration(duration)) }
             else if isFolder, !type.isEmpty { subParts.append(type) }
 
+            var posterURL: URL? = nil
+            let imageTags = item["ImageTags"] as? [String: Any]
+            let hasPrimary = (imageTags?["Primary"] as? String)?.isEmpty == false
+            let seriesID = item["SeriesId"] as? String
+            if hasPrimary || isFolder {
+                var pComps = URLComponents(url: baseURL.appendingPathComponent("Items/\(id)/Images/Primary"), resolvingAgainstBaseURL: false)
+                pComps?.queryItems = [
+                    URLQueryItem(name: "maxWidth", value: "480"),
+                    URLQueryItem(name: "quality", value: "88"),
+                    URLQueryItem(name: "api_key", value: token)
+                ]
+                posterURL = pComps?.url
+            } else if let seriesID, !seriesID.isEmpty {
+                var pComps = URLComponents(url: baseURL.appendingPathComponent("Items/\(seriesID)/Images/Primary"), resolvingAgainstBaseURL: false)
+                pComps?.queryItems = [
+                    URLQueryItem(name: "maxWidth", value: "480"),
+                    URLQueryItem(name: "quality", value: "88"),
+                    URLQueryItem(name: "api_key", value: token)
+                ]
+                posterURL = pComps?.url
+            }
+
             var streamURL: URL? = nil
+            var externalSubURL: URL? = nil
+            var parsedChapters: [NetworkStreamChapter] = []
             if !isFolder {
                 var comps = URLComponents(url: baseURL.appendingPathComponent("Videos/\(id)/stream"), resolvingAgainstBaseURL: false)
                 comps?.queryItems = [
@@ -639,8 +757,51 @@ enum MediaServerAPI {
                     URLQueryItem(name: "api_key", value: token)
                 ]
                 streamURL = comps?.url
+
+                if let mediaSources = item["MediaSources"] as? [[String: Any]],
+                   let firstSource = mediaSources.first,
+                   let streams = firstSource["MediaStreams"] as? [[String: Any]] {
+                    let sourceID = (firstSource["Id"] as? String) ?? id
+                    let extSubs = streams.filter { ($0["Type"] as? String) == "Subtitle" && ($0["IsExternal"] as? Bool) == true }
+                    if let chosen = extSubs.first(where: { ($0["IsDefault"] as? Bool) == true }) ?? extSubs.first,
+                       let subIndex = chosen["Index"] as? Int {
+                        let rawCodec = ((chosen["Codec"] as? String) ?? "srt").lowercased()
+                        let ext: String = switch rawCodec {
+                        case "subrip", "srt": "srt"
+                        case "ass": "ass"
+                        case "ssa": "ssa"
+                        case "webvtt", "vtt": "vtt"
+                        default: "srt"
+                        }
+                        var sComps = URLComponents(url: baseURL.appendingPathComponent("Videos/\(id)/\(sourceID)/Subtitles/\(subIndex)/Stream.\(ext)"), resolvingAgainstBaseURL: false)
+                        sComps?.queryItems = [URLQueryItem(name: "api_key", value: token)]
+                        externalSubURL = sComps?.url
+                    }
+                }
+                if let rawChapters = item["Chapters"] as? [[String: Any]] {
+                    parsedChapters = rawChapters.enumerated().compactMap { idx, ch in
+                        guard let startTicks = (ch["StartPositionTicks"] as? NSNumber)?.doubleValue else { return nil }
+                        let chName = ((ch["Name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        return NetworkStreamChapter(title: chName.isEmpty ? "Chapter \(idx + 1)" : chName, time: max(0, startTicks / 10_000_000.0))
+                    }.sorted { $0.time < $1.time }
+                }
             }
-            return MediaServerItem(id: id, title: name, subtitle: subParts.joined(separator: " · "), isContainer: isFolder, durationSeconds: duration, streamURL: streamURL, containerKey: id)
+            return MediaServerItem(
+                id: id,
+                title: name,
+                subtitle: subParts.joined(separator: " · "),
+                isContainer: isFolder,
+                durationSeconds: duration,
+                streamURL: streamURL,
+                containerKey: id,
+                posterURL: posterURL,
+                overview: (overview?.isEmpty == false) ? overview : nil,
+                rating: rating,
+                resumePositionSeconds: (resumePos ?? 0) > 0 ? resumePos : nil,
+                mediaType: type,
+                externalSubtitleURL: externalSubURL,
+                chapters: parsedChapters
+            )
         }
     }
 
@@ -652,7 +813,11 @@ enum MediaServerAPI {
             throw NetworkMediaError.invalid("Invalid Plex server URL.")
         }
         comps.path = path.hasPrefix("/") ? path : ("/" + path)
-        comps.queryItems = [URLQueryItem(name: "X-Plex-Token", value: token)]
+        comps.queryItems = [
+            URLQueryItem(name: "includeChapters", value: "1"),
+            URLQueryItem(name: "includeMarkers", value: "1"),
+            URLQueryItem(name: "X-Plex-Token", value: token)
+        ]
         guard let url = comps.url else { throw NetworkMediaError.invalid("Unable to build Plex request URL.") }
         var req = URLRequest(url: url)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -664,11 +829,29 @@ enum MediaServerAPI {
               let mc = root["MediaContainer"] as? [String: Any] else { return [] }
 
         var results: [MediaServerItem] = []
+        func plexImageURL(_ rawPath: String?) -> URL? {
+            guard let rawPath, !rawPath.isEmpty else { return nil }
+            var imgComps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            imgComps?.path = rawPath.hasPrefix("/") ? rawPath : ("/" + rawPath)
+            imgComps?.queryItems = [URLQueryItem(name: "X-Plex-Token", value: token)]
+            return imgComps?.url
+        }
         if let dirs = mc["Directory"] as? [[String: Any]] {
             for dir in dirs {
                 guard let key = dir["key"] as? String, let title = dir["title"] as? String else { continue }
                 let nextPath = (path == "/library/sections") ? "/library/sections/\(key)/all" : (key.hasPrefix("/") ? key : "\(path)/\(key)")
-                results.append(MediaServerItem(id: nextPath, title: title, subtitle: (dir["type"] as? String)?.capitalized ?? "Folder", isContainer: true, durationSeconds: nil, streamURL: nil, containerKey: nextPath))
+                let poster = plexImageURL((dir["thumb"] as? String) ?? (dir["composite"] as? String) ?? (dir["art"] as? String))
+                results.append(MediaServerItem(
+                    id: nextPath,
+                    title: title,
+                    subtitle: (dir["type"] as? String)?.capitalized ?? "Folder",
+                    isContainer: true,
+                    durationSeconds: nil,
+                    streamURL: nil,
+                    containerKey: nextPath,
+                    posterURL: poster,
+                    mediaType: (dir["type"] as? String) ?? "Folder"
+                ))
             }
         }
         if let videos = mc["Metadata"] as? [[String: Any]] {
@@ -678,6 +861,10 @@ enum MediaServerAPI {
                 let key = (entry["key"] as? String) ?? ""
                 let isContainer = ["show", "season", "artist", "album"].contains(type)
                 let duration = (entry["duration"] as? NSNumber).map { $0.doubleValue / 1000.0 }
+                let resumePos = (entry["viewOffset"] as? NSNumber).map { $0.doubleValue / 1000.0 }
+                let overview = (entry["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rating = (entry["audienceRating"] as? NSNumber)?.doubleValue ?? (entry["rating"] as? NSNumber)?.doubleValue
+                let poster = plexImageURL((entry["thumb"] as? String) ?? (entry["parentThumb"] as? String) ?? (entry["grandparentThumb"] as? String))
                 let year = (entry["year"] as? Int).map(String.init) ?? ""
                 var subParts: [String] = []
                 if !year.isEmpty { subParts.append(year) }
@@ -688,16 +875,67 @@ enum MediaServerAPI {
                 }
                 if let duration, duration > 0 { subParts.append(formatDuration(duration)) }
                 var streamURL: URL? = nil
+                var externalSubURL: URL? = nil
+                var parsedChapters: [NetworkStreamChapter] = []
                 if !isContainer,
                    let mediaList = entry["Media"] as? [[String: Any]],
                    let parts = mediaList.first?["Part"] as? [[String: Any]],
-                   let partKey = parts.first?["key"] as? String {
+                   let firstPart = parts.first,
+                   let partKey = firstPart["key"] as? String {
                     var streamComps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
                     streamComps?.path = partKey.hasPrefix("/") ? partKey : ("/" + partKey)
                     streamComps?.queryItems = [URLQueryItem(name: "X-Plex-Token", value: token)]
                     streamURL = streamComps?.url
+
+                    if let streams = firstPart["Stream"] as? [[String: Any]] {
+                        let extSubs = streams.filter { ($0["streamType"] as? Int) == 3 && (($0["key"] as? String)?.isEmpty == false) }
+                        if let chosen = extSubs.first(where: { ($0["selected"] as? Bool) == true || ($0["default"] as? Bool) == true }) ?? extSubs.first,
+                           let subKey = chosen["key"] as? String {
+                            var subComps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+                            subComps?.path = subKey.hasPrefix("/") ? subKey : ("/" + subKey)
+                            subComps?.queryItems = [URLQueryItem(name: "X-Plex-Token", value: token)]
+                            externalSubURL = subComps?.url
+                        }
+                    }
                 }
-                results.append(MediaServerItem(id: (entry["ratingKey"] as? String) ?? key, title: title, subtitle: subParts.joined(separator: " · "), isContainer: isContainer, durationSeconds: duration, streamURL: streamURL, containerKey: key))
+                if !isContainer {
+                    if let rawChapters = entry["Chapter"] as? [[String: Any]] {
+                        for (idx, ch) in rawChapters.enumerated() {
+                            guard let startMs = (ch["startTimeOffset"] as? NSNumber)?.doubleValue else { continue }
+                            let chName = ((ch["tag"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            parsedChapters.append(NetworkStreamChapter(title: chName.isEmpty ? "Chapter \(idx + 1)" : chName, time: max(0, startMs / 1000.0)))
+                        }
+                    }
+                    if let rawMarkers = entry["Marker"] as? [[String: Any]] {
+                        for mk in rawMarkers {
+                            guard let mkType = (mk["type"] as? String)?.lowercased(),
+                                  mkType == "intro" || mkType == "credits",
+                                  let startMs = (mk["startTimeOffset"] as? NSNumber)?.doubleValue else { continue }
+                            let label = mkType == "intro" ? "Intro" : "Credits"
+                            parsedChapters.append(NetworkStreamChapter(title: label, time: max(0, startMs / 1000.0)))
+                            if let endMs = (mk["endTimeOffset"] as? NSNumber)?.doubleValue, endMs > startMs {
+                                parsedChapters.append(NetworkStreamChapter(title: mkType == "intro" ? "Main" : "End", time: endMs / 1000.0))
+                            }
+                        }
+                    }
+                    parsedChapters.sort { $0.time < $1.time }
+                }
+                results.append(MediaServerItem(
+                    id: (entry["ratingKey"] as? String) ?? key,
+                    title: title,
+                    subtitle: subParts.joined(separator: " · "),
+                    isContainer: isContainer,
+                    durationSeconds: duration,
+                    streamURL: streamURL,
+                    containerKey: key,
+                    posterURL: poster,
+                    overview: (overview?.isEmpty == false) ? overview : nil,
+                    rating: rating,
+                    resumePositionSeconds: (resumePos ?? 0) > 0 ? resumePos : nil,
+                    mediaType: type,
+                    externalSubtitleURL: externalSubURL,
+                    chapters: parsedChapters
+                ))
             }
         }
         return results
@@ -729,6 +967,40 @@ enum MediaServerAPI {
             "PlayMethod": "DirectStream"
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        _ = try? await session.data(for: req)
+    }
+
+    /// Reports playback timeline progress back to a Plex Media Server (/:/timeline).
+    static func reportPlexProgress(
+        baseURL: URL,
+        token: String,
+        ratingKey: String,
+        positionSeconds: Double,
+        durationSeconds: Double,
+        isPaused: Bool,
+        isStopped: Bool
+    ) async {
+        guard positionSeconds.isFinite, positionSeconds >= 0, !ratingKey.isEmpty, !token.isEmpty else { return }
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return }
+        comps.path = "/:/timeline"
+        let state = isStopped ? "stopped" : (isPaused ? "paused" : "playing")
+        let timeMs = max(0, Int64((positionSeconds * 1000.0).rounded()))
+        let durationMs = max(timeMs, Int64((max(0, durationSeconds) * 1000.0).rounded()))
+        comps.queryItems = [
+            URLQueryItem(name: "ratingKey", value: ratingKey),
+            URLQueryItem(name: "key", value: "/library/metadata/\(ratingKey)"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "time", value: String(timeMs)),
+            URLQueryItem(name: "duration", value: String(durationMs)),
+            URLQueryItem(name: "X-Plex-Token", value: token),
+            URLQueryItem(name: "X-Plex-Client-Identifier", value: "lumaplayer-mac"),
+            URLQueryItem(name: "X-Plex-Product", value: "LumaPlayer")
+        ]
+        guard let url = comps.url else { return }
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        var req = URLRequest(url: url)
+        req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
         _ = try? await session.data(for: req)
     }
 
@@ -955,12 +1227,64 @@ struct MediaServerBrowserSheet: View {
     private func play(_ item: MediaServerItem, append: Bool) {
         guard let url = item.streamURL else { return }
         do {
-            let request = try NetworkMediaRequest(url: url, titleOverride: item.title)
+            let resumeStart: Double? = {
+                guard !append, let pos = item.resumePositionSeconds, pos > 10 else { return nil }
+                if let dur = item.durationSeconds, dur > 30, pos >= dur - 15 { return nil }
+                return pos
+            }()
+            let request = try NetworkMediaRequest(
+                url: url,
+                extraSubtitleURL: item.externalSubtitleURL,
+                titleOverride: item.title,
+                startSeconds: resumeStart,
+                initialChapters: item.chapters
+            )
             openWindow(id: "player")
-            if !append, (kind == .jellyfin || kind == .emby), let baseURL = try? MediaServerAPI.normalizeBaseURL(baseURLText) {
-                model.activeMediaServerPlayback = (streamURL: url.absoluteString, baseURL: baseURL, token: apiToken, itemID: item.id)
+            let normalizedBase = try? MediaServerAPI.normalizeBaseURL(baseURLText)
+            if !append {
+                model.savePosition(isStopping: true)
+                model.mediaServerQueueMetadata.removeAll()
+            }
+            if let baseURL = normalizedBase {
+                model.mediaServerQueueMetadata[url.absoluteString] = (
+                    kind: kind, baseURL: baseURL, token: apiToken,
+                    itemID: item.id, durationSeconds: item.durationSeconds ?? 0,
+                    chapters: item.chapters
+                )
             }
             model.openNetwork(request, append: append)
+            if !append, let baseURL = normalizedBase {
+                model.activeMediaServerPlayback = (
+                    kind: kind,
+                    streamURL: url.absoluteString,
+                    baseURL: baseURL,
+                    token: apiToken,
+                    itemID: item.id,
+                    durationSeconds: item.durationSeconds ?? 0
+                )
+            }
+            if !append, model.autoQueueFolder,
+               let idx = items.firstIndex(where: { $0.id == item.id }) {
+                let trailing = items[(idx + 1)...].filter { !$0.isContainer && $0.streamURL != nil }
+                for nextItem in trailing {
+                    guard let nextURL = nextItem.streamURL else { continue }
+                    if let nextReq = try? NetworkMediaRequest(
+                        url: nextURL,
+                        extraSubtitleURL: nextItem.externalSubtitleURL,
+                        titleOverride: nextItem.title,
+                        initialChapters: nextItem.chapters
+                    ) {
+                        if let baseURL = normalizedBase {
+                            model.mediaServerQueueMetadata[nextURL.absoluteString] = (
+                                kind: kind, baseURL: baseURL, token: apiToken,
+                                itemID: nextItem.id, durationSeconds: nextItem.durationSeconds ?? 0,
+                                chapters: nextItem.chapters
+                            )
+                        }
+                        model.openNetwork(nextReq, append: true)
+                    }
+                }
+            }
             if append { statusMessage = "Added to queue: \(item.title)" } else { dismiss() }
         } catch { statusMessage = error.localizedDescription }
     }

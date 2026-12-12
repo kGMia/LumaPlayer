@@ -596,7 +596,11 @@ struct FloatingTransport: View {
                 }.transition(.opacity)
             }
             PlaybackProgressNotice(message: model.playbackActivity.progressMessage(
-                paused: model.paused, retryAttempt: model.networkRetryAttempt))
+                paused: model.paused,
+                retryAttempt: model.networkRetryAttempt,
+                bufferingPercent: model.number("cache-buffering-state"),
+                cachedSeconds: model.number("demuxer-cache-duration")
+            ))
             PlaybackTimeline(model: model, timeline: model.timeline, scrubbing: $scrubbing)
                 .zIndex(20)
             // Keep a single set of popover anchors across width changes.
@@ -1034,20 +1038,46 @@ struct EnhancementControls: View {
                      : String(localized: "Active Auto-Profile: \(model.autoProfileSummary)"))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Picker("Content Type", selection: Binding(
+                get: { model.animeClassificationOverride },
+                set: { model.setAnimeClassificationOverride($0) }
+            )) {
+                Text("Auto").tag(PlayerEnhancementPlanner.AnimeClassificationOverride.auto)
+                Text("Anime").tag(PlayerEnhancementPlanner.AnimeClassificationOverride.anime)
+                Text("Live-Action").tag(PlayerEnhancementPlanner.AnimeClassificationOverride.liveAction)
+            }
+            if model.loaded && model.hasMotionVideo {
+                let detection = model.detectedAnimeResult
+                let statusText: String = {
+                    switch detection.overrideApplied {
+                    case .anime:
+                        return String(localized: "Manual override: Anime (remembered for this folder)")
+                    case .liveAction:
+                        return String(localized: "Manual override: Live-Action (remembered for this folder)")
+                    case .auto:
+                        return detection.isAnime
+                            ? String(localized: "Detected: Anime (score \(detection.score))")
+                            : String(localized: "Detected: Live-Action")
+                    }
+                }()
+                Text(statusText)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Picker("Super Resolution", selection: $model.sr) {
                 Text("Off").tag("off")
                 Text("FSRCNNX Metal · Fast").tag("fsrcnnx_metal8")
                 Text("FSRCNNX Metal · Quality").tag("fsrcnnx_metal16")
                 Text("Apple · Low Latency").tag("apple")
                 Text("Apple MetalFX · 2× (SDR/HDR)").tag("metalfx")
-                Text("Anime Line-Art · 2× (SDR/HDR)").tag("anime_lineart")
+                Text("Anime Fidelity · 2× + CfL (SDR/HDR)").tag("anime_fidelity")
+                Text("Anime Restoration · 2× + CfL (SDR/HDR)").tag("anime_restoration")
                 Text("FSRCNNX GLSL · 8 (SDR/HDR)").tag("fsrcnnx8")
                 Text("FSRCNNX GLSL · 16 (SDR/HDR)").tag("fsrcnnx16")
             }
             if model.sr != "off" {
                 Toggle("Split-Screen SR Compare", isOn: $model.srCompare)
                     .disabled(!model.supportsSRComparison)
-                Text("Compare bilinear source scaling with FSRCNNX Metal or Apple MetalFX output. Both sides retain the current interpolation.")
+                Text("Compare bilinear source scaling with FSRCNNX Metal, Apple MetalFX, or Anime 2× output. Both sides retain the current interpolation.")
                     .font(.caption).foregroundStyle(.secondary)
                 if model.srCompare {
                     HStack(spacing: 8) {
@@ -1087,6 +1117,21 @@ struct EnhancementControls: View {
                     Text("2×").tag(2)
                     Text("4×").tag(4)
                 }.pickerStyle(.segmented)
+            }
+            if model.fi != "off" && !model.supportsSRComparison {
+                Toggle("Split-Screen FI Compare", isOn: $model.srCompare)
+                Text("Compare original source cadence (left) with interpolated frames (right).")
+                    .font(.caption).foregroundStyle(.secondary)
+                if model.srCompare {
+                    HStack(spacing: 8) {
+                        Text("Split").font(.caption).foregroundStyle(.secondary)
+                        Slider(value: $model.srSplitRatio, in: 0.05...0.95)
+                        Text("\(Int((model.srSplitRatio * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, alignment: .trailing)
+                    }
+                }
             }
             LabeledContent("Super Resolution") {
                 HStack(spacing: 5) {

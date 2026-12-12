@@ -199,7 +199,7 @@ struct MediaTrack: Identifiable, Equatable {
         if hasMetricsRecording != hasSaved { hasMetricsRecording = hasSaved }
         if abCompareActive != model.abCompareActive { abCompareActive = model.abCompareActive }
         if srCompare != model.srCompare { srCompare = model.srCompare }
-        if supportsSRComparison != model.supportsSRComparison { supportsSRComparison = model.supportsSRComparison }
+        if supportsSRComparison != model.supportsSplitComparison { supportsSRComparison = model.supportsSplitComparison }
         let loopOn = model.abLoopStart != nil || model.abLoopEnd != nil
         if abLoopActive != loopOn { abLoopActive = loopOn }
         syncKeyboardFocus(from: model)
@@ -279,7 +279,9 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var systemHDRActive = false {
         didSet {
             if oldValue != systemHDRActive {
-                videoView?.setLuminanceSamplingEnabled(!systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo)
+                let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
+                videoView?.setLuminanceSamplingEnabled(sampleLuma)
+                session?.setLuminanceSamplingEnabled(sampleLuma)
                 applyColorProfile()
             }
         }
@@ -354,7 +356,9 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var hasMotionVideo = false {
         didSet {
             menuState.sync(from: self)
-            videoView?.setLuminanceSamplingEnabled(!systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo)
+            let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
+            videoView?.setLuminanceSamplingEnabled(sampleLuma)
+            session?.setLuminanceSamplingEnabled(sampleLuma)
             if !hasMotionVideo { adaptiveLightGlass = false }
         }
     }
@@ -377,13 +381,25 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var networkReconnecting = false
     @Published var networkRetryAvailable = false
     @Published var networkRetryAttempt = 0
+    @Published var streamResolving = false
+    @Published var streamResolveMessage = ""
+    var pendingStreamChapters: (url: String, chapters: [MediaChapter])?
+    @Published var recentStreamURLs: [String] = (UserDefaults.standard.stringArray(forKey: "recentStreamURLs") ?? [])
+    @Published var ytdlpMaxHeight: Int = UserDefaults.standard.integer(forKey: "ytdlpMaxHeight") {
+        didSet { defaults.set(ytdlpMaxHeight, forKey: "ytdlpMaxHeight"); broadcastSharedSettings() }
+    }
+    @Published var ytdlpBrowserCookies: String = UserDefaults.standard.string(forKey: "ytdlpBrowserCookies") ?? "none" {
+        didSet { defaults.set(ytdlpBrowserCookies, forKey: "ytdlpBrowserCookies"); broadcastSharedSettings() }
+    }
     @Published var rememberNetworkProgress = UserDefaults.standard.object(forKey: "rememberNetworkProgress") as? Bool ?? true {
         didSet { defaults.set(rememberNetworkProgress, forKey: "rememberNetworkProgress"); broadcastSharedSettings() }
     }
     @Published var networkResumeStatus = ""
     let remotePlaybackMemory = RemotePlaybackMemory()
     var remotePlaybackContext: (key: String, identity: String, revision: String)?
-    var activeMediaServerPlayback: (streamURL: String, baseURL: URL, token: String, itemID: String)?
+    var activeMediaServerPlayback: (kind: MediaServerKind, streamURL: String, baseURL: URL, token: String, itemID: String, durationSeconds: Double)?
+    var mediaServerQueueMetadata: [String: (kind: MediaServerKind, baseURL: URL, token: String, itemID: String, durationSeconds: Double, chapters: [NetworkStreamChapter])] = [:]
+    var onMediaServerProgressUpdate: ((String, Double) -> Void)? = nil
     private(set) var metadataPriorityRevision: UInt64 = 0
     @Published var remoteMetadataDeferred = false {
         didSet {
@@ -587,12 +603,19 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var sr: String {
         didSet {
             if preferencesReady {
-                if !supportsSRComparison && srCompare { srCompare = false }
+                if !supportsSplitComparison && srCompare { srCompare = false }
                 configure()
             }
         }
     }
-    @Published var fi: String { didSet { if preferencesReady { configure() } } }
+    @Published var fi: String {
+        didSet {
+            if preferencesReady {
+                if !supportsSplitComparison && srCompare { srCompare = false }
+                configure()
+            }
+        }
+    }
     @Published var tier: String { didSet { if preferencesReady { configure() } } }
     @Published var targetFPS: Int { didSet { if preferencesReady { configure() } } }
     @Published var appleFIFactor: Int { didSet { if preferencesReady { configure() } } }
@@ -618,10 +641,11 @@ struct MediaTrack: Identifiable, Equatable {
             guard oldValue != srCompare else { return }
             let ratio = srCompare ? srSplitRatio : 0.0
             scheduleApply()
-            if supportsSRComparison {
+            if supportsSplitComparison {
                 session?.updateSplit(ratio, expectedPath: path)
             }
-            osd.show(srCompare ? "SR Split Compare On" : "SR Split Compare Off", symbol: "rectangle.split.2x1")
+            let label = (!supportsSRComparison && supportsFIComparison) ? "FI Split Compare" : "SR Split Compare"
+            osd.show(srCompare ? "\(label) On" : "\(label) Off", symbol: "rectangle.split.2x1")
         }
     }
     @Published var srSplitRatio = 0.5 {
@@ -631,18 +655,26 @@ struct MediaTrack: Identifiable, Equatable {
                 srSplitRatio = clamped
                 return
             }
-            if srCompare && supportsSRComparison {
+            if srCompare && supportsSplitComparison {
                 session?.updateSplit(srSplitRatio, expectedPath: path)
             }
         }
     }
-    var supportsSRComparison: Bool { ["fsrcnnx_metal8", "fsrcnnx_metal16", "metalfx"].contains(sr) }
+    var supportsSRComparison: Bool {
+        ["fsrcnnx_metal8", "fsrcnnx_metal16", "metalfx", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(sr)
+    }
+    var supportsFIComparison: Bool { fi == "apple" || fi == "rife" }
+    var supportsSplitComparison: Bool { supportsSRComparison || supportsFIComparison }
     var isSRSplitActive: Bool {
+        if PlayerEnhancementPlanner.isAnimeSRMode(sr) {
+            return srCompare && supportsSRComparison && master && !fallback && loaded && !miniPlayer &&
+                (!isDolbyVision || isDolbyVisionProfile8) && srEffectActive && (number("shader-split-ratio") ?? 0) > 0
+        }
         let fiMeta = meta("iive-fi")
         let isFused = fiMeta["fused_sr"] == "yes"
         let metadata = isFused ? fiMeta : meta("iive-sr")
         let reportedBackend = (isFused ? metadata["sr_backend"] : metadata["backend"]) ?? ""
-        let colorOK = (sr == "metalfx" || sr.hasPrefix("fsrcnnx_metal")) ? (sdr || appleFIHDRSupported) : metalSRColorSupported
+        let colorOK = (sr == "metalfx" || sr.hasPrefix("fsrcnnx_metal")) ? (sdr || hdrSRColorSupported) : metalSRColorSupported
         let backendOK: Bool = {
             if sr == "metalfx" { return ["apple-metalfx", "apple-metalfx-hdr"].contains(reportedBackend) }
             let expected = sr == "fsrcnnx_metal16" ? "fsrcnnx16-mpsgraph" : "fsrcnnx8-mpsgraph"
@@ -652,6 +684,16 @@ struct MediaTrack: Identifiable, Equatable {
             backendOK && ["active", "finished"].contains(metadata["state"] ?? "") &&
             (Double(metadata["split_ratio"] ?? "") ?? 0) > 0
     }
+    var isFISplitActive: Bool {
+        guard srCompare && !isSRSplitActive && supportsFIComparison && master && !fallback && loaded && !miniPlayer else {
+            return false
+        }
+        let fiLabel = fi == "rife" ? "iive-rife" : "iive-fi"
+        let metadata = meta(fiLabel)
+        return ["active", "finished", "duplicate-hold", "scene-cut-hold"].contains(metadata["state"] ?? "") &&
+            (Double(metadata["split_ratio"] ?? "") ?? 0) > 0
+    }
+    var isSplitCompareActive: Bool { isSRSplitActive || isFISplitActive }
     @Published var abCompareActive = false { didSet { menuState.sync(from: self) } }
     @Published var abLoopStart: Double? = nil { didSet { menuState.sync(from: self) } }
     @Published var abLoopEnd: Double? = nil { didSet { menuState.sync(from: self) } }
@@ -720,6 +762,13 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var srMinimumScale = preference("srMinimumScale", default: 1.3, range: 1.05...2.0) {
         didSet { if preferencesReady { configure() } }
     }
+    @Published var dynamicSRScale = UserDefaults.standard.object(forKey: "dynamicSRScale") as? Bool ?? true {
+        didSet {
+            defaults.set(dynamicSRScale, forKey: "dynamicSRScale")
+            if preferencesReady { configure() }
+        }
+    }
+    private var lastDynamicMetalFXScale: Double = 0
     @Published var srMaximumHeight = preference("srMaximumHeight", default: 0, range: 0...4320) {
         didSet { if preferencesReady { configure() } }
     }
@@ -728,6 +777,18 @@ struct MediaTrack: Identifiable, Equatable {
     }
     @Published var fiMaximumHeight = preference("fiMaximumHeight", default: 0, range: 0...4320) {
         didSet { if preferencesReady { configure() } }
+    }
+    @Published var animeAdaptiveDecimation = UserDefaults.standard.bool(forKey: "animeAdaptiveDecimation") {
+        didSet {
+            defaults.set(animeAdaptiveDecimation, forKey: "animeAdaptiveDecimation")
+            if preferencesReady { configure() }
+        }
+    }
+    @Published var rifeAnimeDRBA = UserDefaults.standard.bool(forKey: "rifeAnimeDRBA") {
+        didSet {
+            defaults.set(rifeAnimeDRBA, forKey: "rifeAnimeDRBA")
+            if preferencesReady { configure() }
+        }
     }
     @Published var autoDownsampleLowEffectiveSource = UserDefaults.standard.bool(forKey: "autoDownsampleLowEffectiveSource") {
         didSet {
@@ -783,9 +844,10 @@ struct MediaTrack: Identifiable, Equatable {
             case "fsrcnnx_metal8": stages.append("FSRCNNX Fast")
             case "fsrcnnx_metal16": stages.append("FSRCNNX Quality")
             case "apple": stages.append("Apple SR")
-            case "metalfx": stages.append("MetalFX 2×")
+            case "metalfx": stages.append(activeMetalFXDisplayLabel)
             case "fsrcnnx8", "fsrcnnx16": stages.append("FSRCNNX GLSL")
-            case "anime_lineart": stages.append("Anime Line-Art 2×")
+            case "anime_fidelity": stages.append("Anime Fidelity 2×")
+            case "anime_restoration", "anime_lineart": stages.append("Anime Restoration 2×")
             default: break
             }
         }
@@ -845,7 +907,7 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var quickSettings = false
     @Published var miniPlayer = false { didSet { menuState.sync(from: self); updateTelemetryDemand() } }
     @Published var windowTransition = false
-    var liveResizing = false { didSet { updateTelemetryDemand() } }
+    var liveResizing = false { didSet { updateTelemetryDemand(); if !liveResizing { apply() } } }
     var enhancementPlanResumeAt = 0.0
     let windowModes = PlayerWindowModes()
     lazy var windowLifecycle = PlayerWindowLifecycle(model: self)
@@ -899,7 +961,9 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var chromeTheme = UserDefaults.standard.string(forKey: "chromeTheme") ?? "dark" {
         didSet {
             UserDefaults.standard.set(chromeTheme, forKey: "chromeTheme")
-            videoView?.setLuminanceSamplingEnabled(!systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo)
+            let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
+            videoView?.setLuminanceSamplingEnabled(sampleLuma)
+            session?.setLuminanceSamplingEnabled(sampleLuma)
             applyMiniWindowAppearance()
             broadcastSharedSettings()
         }
@@ -1074,6 +1138,47 @@ struct MediaTrack: Identifiable, Equatable {
             broadcastSharedSettings()
         }
     }
+    @Published var subtitleHDRPeakMode = UserDefaults.standard.string(forKey: "subtitleHDRPeakMode") ?? "200" {
+        didSet {
+            defaults.set(subtitleHDRPeakMode, forKey: "subtitleHDRPeakMode")
+            applySubtitleAppearance()
+            broadcastSharedSettings()
+        }
+    }
+    @Published var animeClassificationOverride: PlayerEnhancementPlanner.AnimeClassificationOverride = .auto
+    @Published private(set) var detectedAnimeResult: PlayerEnhancementPlanner.AnimeDetectionResult = .none
+    private var contentTypeAnalysisTask: Task<Void, Never>?
+    private var contentTypeAnalysisPath: String = ""
+    private var contentTypeNFO: PlayerEnhancementPlanner.NFOAnimeSignals?
+    private var contentTypeVisualScore: Double?
+    private var visualScoreCache: [String: Double] = [:]
+
+    var sourceBitDepth: Int {
+        let pf = ((source["pixelformat"] as? String) ?? "").lowercased()
+        let hw = ((source["hw-subformat"] as? String) ?? "").lowercased()
+        let combined = pf + " " + hw
+        if combined.contains("p012") || combined.contains("12") { return 12 }
+        if combined.contains("p010") || combined.contains("p016") || combined.contains("10") || combined.contains("16") || combined.contains("x420") { return 10 }
+        return 8
+    }
+
+    func animeOverrideScopeKey(for mediaPath: String) -> String {
+        guard !mediaPath.isEmpty else { return "" }
+        if mediaPath.hasPrefix("/") {
+            return URL(fileURLWithPath: mediaPath).deletingLastPathComponent().standardizedFileURL.path
+        }
+        return mediaPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? mediaPath
+    }
+
+    func setAnimeClassificationOverride(_ mode: PlayerEnhancementPlanner.AnimeClassificationOverride) {
+        animeClassificationOverride = mode
+        if !path.isEmpty {
+            playbackMemory.setAnimeOverride(mode.rawValue, forScope: animeOverrideScopeKey(for: path))
+        }
+        lastAutoProfileKey = ""
+        applyAutoEnhancementProfileIfNeeded()
+        apply()
+    }
     @Published var captionLanguage = UserDefaults.standard.string(forKey: "captionLanguage") ?? "en-US" {
         didSet { defaults.set(captionLanguage, forKey: "captionLanguage"); updateLiveCaptions(); broadcastSharedSettings() }
     }
@@ -1149,7 +1254,7 @@ struct MediaTrack: Identifiable, Equatable {
         var enhancementChanged = false
         let nextMaster = defaults.object(forKey: "master") as? Bool ?? true
         if master != nextMaster { master = nextMaster; enhancementChanged = true }
-        let nextSR = defaults.string(forKey: "sr") ?? "fsrcnnx_metal8"
+        let nextSR = PlayerEnhancementPlanner.normalizedSRMode(defaults.string(forKey: "sr") ?? "fsrcnnx_metal8")
         if sr != nextSR { sr = nextSR; enhancementChanged = true }
         let nextFI = defaults.string(forKey: "fi") ?? "apple"
         if fi != nextFI { fi = nextFI; enhancementChanged = true }
@@ -1178,12 +1283,18 @@ struct MediaTrack: Identifiable, Equatable {
         if autoEnhancementProfile != nextAutoProfile { autoEnhancementProfile = nextAutoProfile }
         let nextSRScale = preference("srMinimumScale", default: 1.3, range: 1.05...2.0)
         if srMinimumScale != nextSRScale { srMinimumScale = nextSRScale; enhancementChanged = true }
+        let nextDynamicSR = defaults.object(forKey: "dynamicSRScale") as? Bool ?? true
+        if dynamicSRScale != nextDynamicSR { dynamicSRScale = nextDynamicSR; enhancementChanged = true }
         let nextSRMaxH = preference("srMaximumHeight", default: 0, range: 0...4320)
         if srMaximumHeight != nextSRMaxH { srMaximumHeight = nextSRMaxH; enhancementChanged = true }
         let nextFIMaxFPS = preference("fiMaximumFPS", default: 30, range: 24...60)
         if fiMaximumFPS != nextFIMaxFPS { fiMaximumFPS = nextFIMaxFPS; enhancementChanged = true }
         let nextFIMaxH = preference("fiMaximumHeight", default: 0, range: 0...4320)
         if fiMaximumHeight != nextFIMaxH { fiMaximumHeight = nextFIMaxH; enhancementChanged = true }
+        let nextAnimeDecimate = defaults.bool(forKey: "animeAdaptiveDecimation")
+        if animeAdaptiveDecimation != nextAnimeDecimate { animeAdaptiveDecimation = nextAnimeDecimate; enhancementChanged = true }
+        let nextRifeDRBA = defaults.bool(forKey: "rifeAnimeDRBA")
+        if rifeAnimeDRBA != nextRifeDRBA { rifeAnimeDRBA = nextRifeDRBA; enhancementChanged = true }
         let nextAutoDownsample = defaults.bool(forKey: "autoDownsampleLowEffectiveSource")
         if autoDownsampleLowEffectiveSource != nextAutoDownsample { autoDownsampleLowEffectiveSource = nextAutoDownsample; enhancementChanged = true }
         if enhancementChanged { configure() }
@@ -1313,6 +1424,8 @@ struct MediaTrack: Identifiable, Equatable {
         if subtitleFont != nextSubFont { subtitleFont = nextSubFont }
         let nextOverrideASS = defaults.object(forKey: "subtitleOverrideASS") as? Bool ?? true
         if subtitleOverrideASS != nextOverrideASS { subtitleOverrideASS = nextOverrideASS }
+        let nextSubHDRPeak = defaults.string(forKey: "subtitleHDRPeakMode") ?? "200"
+        if subtitleHDRPeakMode != nextSubHDRPeak { subtitleHDRPeakMode = nextSubHDRPeak }
         let nextCaptionLang = defaults.string(forKey: "captionLanguage") ?? "en-US"
         if captionLanguage != nextCaptionLang { captionLanguage = nextCaptionLang }
         let nextCaptionTrans = defaults.string(forKey: "captionTranslationTarget") ?? "off"
@@ -1341,13 +1454,19 @@ struct MediaTrack: Identifiable, Equatable {
         if showDetectedChapters != nextShowDetected { showDetectedChapters = nextShowDetected }
         let nextRecent = (defaults.stringArray(forKey: "recent") ?? []).filter { $0.hasPrefix("/") }
         if recent != nextRecent { recent = nextRecent }
+        let nextYtdlpMaxH = defaults.integer(forKey: "ytdlpMaxHeight")
+        if ytdlpMaxHeight != nextYtdlpMaxH { ytdlpMaxHeight = nextYtdlpMaxH }
+        let nextYtdlpCookies = defaults.string(forKey: "ytdlpBrowserCookies") ?? "none"
+        if ytdlpBrowserCookies != nextYtdlpCookies { ytdlpBrowserCookies = nextYtdlpCookies }
+        let nextRecentStreams = defaults.stringArray(forKey: "recentStreamURLs") ?? []
+        if recentStreamURLs != nextRecentStreams { recentStreamURLs = nextRecentStreams }
     }
 
     init() {
         // Retire the unstable presenter, including previously persisted opt-in.
         // IIVE_EXPERIMENTAL_EDR is deliberately no longer read by the application.
         UserDefaults.standard.removeObject(forKey: "experimentalEDRPresenter")
-        sr = defaults.string(forKey: "sr") ?? "fsrcnnx_metal8"
+        sr = PlayerEnhancementPlanner.normalizedSRMode(defaults.string(forKey: "sr") ?? "fsrcnnx_metal8")
         fi = defaults.string(forKey: "fi") ?? "apple"
         tier = defaults.string(forKey: "tier") ?? "fast"
         if defaults.object(forKey: "fps") == nil {
@@ -1384,7 +1503,7 @@ struct MediaTrack: Identifiable, Equatable {
             appleFIQuality = value.lowercased()
         }
         if let value = argument("--tier"), ["fast", "balanced", "hq"].contains(value) { tier = value }
-        if let value = argument("--sr"), ["off", "fsrcnnx8", "fsrcnnx16", "fsrcnnx_metal8", "fsrcnnx_metal16", "apple", "metalfx", "anime_lineart"].contains(value) { sr = value }
+        if let value = argument("--sr"), ["off", "fsrcnnx8", "fsrcnnx16", "fsrcnnx_metal8", "fsrcnnx_metal16", "apple", "metalfx", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(value) { sr = PlayerEnhancementPlanner.normalizedSRMode(value) }
         if let value = argument("--fi"), ["off", "rife", "apple"].contains(value) { fi = value }
         if let value = argument("--renderer"), ["opengl", "gpu-next-metal"].contains(value) { videoRendererBackend = value }
         preferencesReady = true
@@ -1594,7 +1713,9 @@ struct MediaTrack: Identifiable, Equatable {
         applySubtitleAppearance()
         applyDecoder()
         applyMiniWindowAppearance()
-        view.setLuminanceSamplingEnabled(!systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo)
+        let sampleLuma = !systemHDRActive && chromeTheme == "adaptive" && hasMotionVideo
+        view.setLuminanceSamplingEnabled(sampleLuma)
+        session.setLuminanceSamplingEnabled(sampleLuma)
         if let pending = pendingRemote {
             pendingRemote = nil
             if pending.playNext { playNextRemoteBatch(pending.explicitItems ?? [pending.item], origin: pending.origin) }
@@ -1782,19 +1903,65 @@ struct MediaTrack: Identifiable, Equatable {
         }
     }
     func openStreamURL(_ url: URL, append: Bool = false) {
+        recordRecentStreamURL(url.absoluteString)
         remoteResolution?.cancel()
         error = ""
-        osd.show("Resolving stream…", symbol: "network")
+        let resolveLoc: String.LocalizationValue = WebStreamResolver.isKnownVideoPageHost(url)
+            ? "Extracting video stream…"
+            : "Resolving stream…"
+        streamResolving = true
+        streamResolveMessage = String(localized: resolveLoc)
+        osd.show(resolveLoc, symbol: "network")
         remoteResolution = Task { @MainActor [weak self] in
             do {
                 let request = try await NetworkPlaybackResolver.prepare(url)
                 guard !Task.isCancelled, let self else { return }
+                self.streamResolving = false
+                self.streamResolveMessage = ""
                 self.openNetwork(request, append: append)
             } catch {
                 guard !Task.isCancelled, let self else { return }
+                self.streamResolving = false
+                self.streamResolveMessage = ""
                 self.error = NetworkMediaError.message(for: error)
             }
         }
+    }
+    func cancelStreamResolution() {
+        remoteResolution?.cancel()
+        remoteResolution = nil
+        streamResolving = false
+        streamResolveMessage = ""
+    }
+    @discardableResult
+    func pasteAndPlayClipboardURL() -> Bool {
+        guard let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = try? NetworkMediaRequest.parse(raw) else { return false }
+        openStreamURL(url, append: false)
+        return true
+    }
+    func recordRecentStreamURL(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, mediaServerQueueMetadata[trimmed] == nil else { return }
+        if let parsed = URL(string: trimmed), (parsed.user != nil || parsed.password != nil) { return }
+        let lower = trimmed.lowercased()
+        let sensitiveMarkers = ["token=", "sig=", "signature=", "auth=", "expire=", "expires=", "x-amz-", "x-plex-token", "api_key=", "key=", "secret=", "password=", "pass="]
+        guard !sensitiveMarkers.contains(where: { lower.contains($0) }) else { return }
+        var updated = recentStreamURLs.filter { $0 != trimmed }
+        updated.insert(trimmed, at: 0)
+        if updated.count > 10 { updated = Array(updated.prefix(10)) }
+        if recentStreamURLs != updated {
+            recentStreamURLs = updated
+            defaults.set(updated, forKey: "recentStreamURLs")
+            broadcastSharedSettings()
+        }
+    }
+    func clearRecentStreamURLs() {
+        guard !recentStreamURLs.isEmpty else { return }
+        recentStreamURLs = []
+        defaults.set([], forKey: "recentStreamURLs")
+        broadcastSharedSettings()
     }
     func open(_ url: URL, resume: Bool = true, scanFolder: Bool = true) {
         guard url.isFileURL else {
@@ -1803,7 +1970,9 @@ struct MediaTrack: Identifiable, Equatable {
         }
         pendingNetwork = nil
         guard session != nil else { pendingQueue = nil; pendingOpen = (url, resume); return }
-        savePosition()
+        savePosition(isStopping: true)
+        mediaServerQueueMetadata.removeAll()
+        onMediaServerProgressUpdate = nil
         cancelFolderScan()
         skipResumePath = resume ? nil : url.path
         fallback = false; lastPlan = ""; settledSamples = 0; error = ""
@@ -1825,15 +1994,23 @@ struct MediaTrack: Identifiable, Equatable {
     func prepareRemoteReplacement() {
         systemHDRPlayback.close(restoring: false)
         beginMediaSwitch()
-        cancelScrubbing(); timeline.cancelSeek(); savePosition(); skipResumePath = nil
+        cancelScrubbing(); timeline.cancelSeek(); savePosition(isStopping: true); skipResumePath = nil
         fallback = false; lastPlan = ""; settledSamples = 0
     }
     func openNetwork(_ request: NetworkMediaRequest, append: Bool = false) {
         if !append { systemHDRPlayback.close(restoring: false) }
         pendingRemote = nil
+        if !append && !request.initialChapters.isEmpty {
+            pendingStreamChapters = (request.url.absoluteString, request.initialChapters.enumerated().map {
+                MediaChapter(id: $0.offset, title: $0.element.title, time: $0.element.time)
+            })
+        }
+        if request.options["demuxer"] != "lavf" {
+            recordRecentStreamURL(request.url.absoluteString)
+        }
         guard let session else { pendingOpen = nil; pendingQueue = nil; pendingNetwork = (request, append); return }
         cancelFolderScan()
-        if !append { cancelScrubbing(); timeline.cancelSeek(); savePosition(); skipResumePath = nil; fallback = false; lastPlan = ""; settledSamples = 0 }
+        if !append { cancelScrubbing(); timeline.cancelSeek(); savePosition(isStopping: true); skipResumePath = nil; fallback = false; lastPlan = ""; settledSamples = 0 }
         if !append || !loaded { beginMediaSwitch() }
         error = ""; applyDecoder()
         // Remote URLs (including signed queries) and credentials are not persisted.
@@ -1967,7 +2144,10 @@ struct MediaTrack: Identifiable, Equatable {
         for (key, value) in ["sr": sr, "fi": fi, "tier": tier] { defaults.set(value, forKey: key) }
         for (key, value) in ["srMinimumScale": srMinimumScale, "srMaximumHeight": srMaximumHeight,
                              "fiMaximumFPS": fiMaximumFPS, "fiMaximumHeight": fiMaximumHeight] { defaults.set(value, forKey: key) }
-        srScaleEligible = false
+        defaults.set(dynamicSRScale, forKey: "dynamicSRScale")
+        defaults.set(animeAdaptiveDecimation, forKey: "animeAdaptiveDecimation")
+        defaults.set(rifeAnimeDRBA, forKey: "rifeAnimeDRBA")
+        srScaleEligible = false; lastDynamicMetalFXScale = 0
         defaults.set(master, forKey: "master"); shaderFailed = false; unverifiedSamples = 0
         defaults.set(targetFPS, forKey: "fps"); defaults.set(appleFIFactor, forKey: "appleFIFactor"); defaults.set(appleFIQuality, forKey: "appleFIQuality"); defaults.set(automatic, forKey: "automatic")
         badSamples = 0; settledSamples = 0
@@ -1983,7 +2163,7 @@ struct MediaTrack: Identifiable, Equatable {
     }
     func resetActivationLimits() {
         preferencesReady = false
-        srMinimumScale = 1.3; srMaximumHeight = 0; fiMaximumFPS = 30; fiMaximumHeight = 0
+        srMinimumScale = 1.3; dynamicSRScale = true; srMaximumHeight = 0; fiMaximumFPS = 30; fiMaximumHeight = 0; animeAdaptiveDecimation = false; rifeAnimeDRBA = false
         preferencesReady = true
         configure()
     }
@@ -2009,6 +2189,9 @@ struct MediaTrack: Identifiable, Equatable {
         let validGammas = ["bt.1886", "srgb", "bt.709", "gamma2.2", "gamma2.8"]
         return validPrimaries.contains(prim) && validGammas.contains(gamma)
     }
+    var isDolbyVisionProfile8: Bool {
+        isDolbyVision && dolbyVisionProfile == 8
+    }
     var appleFIHDRSupported: Bool {
         guard !isDolbyVision else { return false }
         let prim = (source["primaries"] as? String)?.lowercased() ?? ""
@@ -2016,6 +2199,38 @@ struct MediaTrack: Identifiable, Equatable {
         let hdrGammas = ["pq", "hlg", "smpte2084", "arib-std-b67"]
         let validPrimaries = ["bt.2020", "display-p3", "p3", "bt.709"]
         return hdrGammas.contains(gamma) && validPrimaries.contains(prim)
+    }
+    var hdrSRColorSupported: Bool {
+        appleFIHDRSupported || isDolbyVisionProfile8
+    }
+    private var lastAudioDeviceKey = ""
+    private func normalizedAudioDeviceKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "auto" { return "auto" }
+        if let slash = trimmed.firstIndex(of: "/") {
+            let uid = String(trimmed[trimmed.index(after: slash)...])
+            return uid.isEmpty ? "auto" : uid
+        }
+        return trimmed
+    }
+    private func savedAudioDelayMap() -> [String: Double] {
+        UserDefaults.standard.dictionary(forKey: "audioDelayByDevice") as? [String: Double] ?? [:]
+    }
+    func setAudioDelay(_ seconds: Double) {
+        let clamped = max(-10.0, min(10.0, seconds))
+        let rounded = (clamped * 100.0).rounded() / 100.0
+        command(["set", "audio-delay", String(format: "%.2f", rounded)])
+        let rawDev = (telemetry.raw["audio-device"] as? String) ?? "auto"
+        let devKey = normalizedAudioDeviceKey(rawDev)
+        var map = savedAudioDelayMap()
+        if abs(rounded) < 0.005 {
+            map.removeValue(forKey: devKey)
+        } else {
+            map[devKey] = rounded
+        }
+        UserDefaults.standard.set(map, forKey: "audioDelayByDevice")
+        lastAudioDeviceKey = devKey
+        telemetry.flush()
     }
     var sourceDescription: String {
         guard let w = source["w"], let h = source["h"] else { return "N/A" }
@@ -2082,9 +2297,24 @@ struct MediaTrack: Identifiable, Equatable {
         let nextLoaded = value["media-loaded"] as? Bool ?? false
         let nextPath = value["path"] as? String ?? ""
         if systemHDRActive, nextPath != path || !nextLoaded { systemHDRPlayback.close(restoring: false) }
-        if nextPath != path || (loaded && value["media-loaded"] as? Bool != true) { frameActions.textSession.close(); savePosition() }
+        if nextPath != path || (loaded && value["media-loaded"] as? Bool != true) { frameActions.textSession.close(); savePosition(isStopping: true) }
         telemetry.update(value, visible: telemetryVisible)
         playbackPreferences.update(value)
+        if nextLoaded && !systemHDRActive {
+            let rawDev = (value["audio-device"] as? String) ?? "auto"
+            let devKey = normalizedAudioDeviceKey(rawDev)
+            if devKey != lastAudioDeviceKey {
+                lastAudioDeviceKey = devKey
+                let saved = savedAudioDelayMap()[devKey] ?? 0.0
+                let current = number("audio-delay") ?? 0.0
+                if abs(current - saved) > 0.005 {
+                    command(["set", "audio-delay", String(format: "%.2f", saved)])
+                    if abs(saved) >= 0.005 {
+                        osd.show("Audio Delay Restored · \(String(format: "%+.1f s", saved))", symbol: "speaker.wave.2")
+                    }
+                }
+            }
+        }
         playbackGeometry.update(value)
 
         let tracks = value["track-list"] as? [[String: Any]] ?? []
@@ -2270,7 +2500,7 @@ struct MediaTrack: Identifiable, Equatable {
                     autoLoadMatchingSubtitles(for: URL(fileURLWithPath: path))
                 }
             }
-            srScaleEligible = false
+            srScaleEligible = false; lastDynamicMetalFXScale = 0
             effectiveSourceTask?.cancel(); effectiveSourceTask = nil
             effectiveSourceKey = ""
             nextPrewarmTask?.cancel(); nextPrewarmTask = nil
@@ -2281,9 +2511,30 @@ struct MediaTrack: Identifiable, Equatable {
             if effectiveSourceAnalyzing { effectiveSourceAnalyzing = false }
             lastAutoProfileKey = ""
             lastAutoDebandValue = nil
+            contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil
+            contentTypeAnalysisPath = ""
+            contentTypeNFO = nil
+            contentTypeVisualScore = nil
             if !autoProfileSummary.isEmpty { autoProfileSummary = "" }
+            let savedOverride = playbackMemory.animeOverride(forScope: animeOverrideScopeKey(for: path))
+                .flatMap(PlayerEnhancementPlanner.AnimeClassificationOverride.init(rawValue:)) ?? .auto
+            if animeClassificationOverride != savedOverride { animeClassificationOverride = savedOverride }
+            if detectedAnimeResult != .none { detectedAnimeResult = .none }
             startupQuietUntil = now + 0.65
             fileEpoch = path; shaderFailed = false; unverifiedSamples = 0; fallback = false; badSamples = 0; settledSamples = 0; lastPlan = ""
+        }
+        if !isTransientEmptySwitch, nextLoaded, let queuedMS = mediaServerQueueMetadata[nextPath] {
+            if activeMediaServerPlayback?.streamURL != nextPath {
+                activeMediaServerPlayback = (kind: queuedMS.kind, streamURL: nextPath, baseURL: queuedMS.baseURL, token: queuedMS.token, itemID: queuedMS.itemID, durationSeconds: queuedMS.durationSeconds)
+            }
+            if chapters.isEmpty, generatedChapters.isEmpty, !queuedMS.chapters.isEmpty {
+                generatedChapters = queuedMS.chapters.enumerated().map { MediaChapter(id: $0.offset, title: $0.element.title, time: $0.element.time) }
+            }
+        }
+        if !isTransientEmptySwitch, nextLoaded, chapters.isEmpty, generatedChapters.isEmpty,
+           let pending = pendingStreamChapters, pending.url == nextPath {
+            generatedChapters = pending.chapters
+            pendingStreamChapters = nil
         }
         refreshIntroOutroDetectionIfNeeded()
         if now >= startupQuietUntil && (value["media-started"] as? Bool == true) {
@@ -2411,12 +2662,24 @@ struct MediaTrack: Identifiable, Equatable {
         }
         applyAutoEnhancementProfileIfNeeded()
         apply()
-        let splitMeta = (meta("iive-fi")["fused_sr"] == "yes") ? meta("iive-fi") : meta("iive-sr")
-        if supportsSRComparison && (srCompare || splitMeta["split_ratio"] != nil) {
+        if PlayerEnhancementPlanner.isAnimeSRMode(sr), srEffectActive {
             let expectedSplit = srCompare ? srSplitRatio : 0.0
-            if let reported = Double(splitMeta["split_ratio"] ?? ""),
-               abs(reported - expectedSplit) > 0.005 {
+            let reported = number("shader-split-ratio") ?? 0.0
+            if (srCompare || reported > 0.0005), abs(reported - expectedSplit) > 0.005 {
                 session?.updateSplit(expectedSplit, expectedPath: path)
+            }
+        } else {
+            let splitMeta: [String: String] = {
+                if meta("iive-fi")["fused_sr"] == "yes" { return meta("iive-fi") }
+                if supportsSRComparison { return meta("iive-sr") }
+                return fi == "rife" ? meta("iive-rife") : meta("iive-fi")
+            }()
+            if supportsSplitComparison && (srCompare || splitMeta["split_ratio"] != nil) {
+                let expectedSplit = srCompare ? srSplitRatio : 0.0
+                if let reported = Double(splitMeta["split_ratio"] ?? ""),
+                   abs(reported - expectedSplit) > 0.005 {
+                    session?.updateSplit(expectedSplit, expectedPath: path)
+                }
             }
         }
         if let isRec = value["metrics-recording"] as? Bool {
@@ -2458,6 +2721,7 @@ struct MediaTrack: Identifiable, Equatable {
         if loaded && edrSyncKey != lastEDRConfigKey {
             lastEDRConfigKey = edrSyncKey
             applyColorProfile()
+            applySubtitleAppearance()
         }
         if automaticSystemHDR, !systemHDRActive, loaded, hasMotionVideo,
            path.hasPrefix("/"), ["mp4", "mov", "m4v"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()),
@@ -2472,109 +2736,169 @@ struct MediaTrack: Identifiable, Equatable {
             }
         }
     }
-    private func isLikelyAnimeSource() -> Bool {
-        let meta = telemetry.raw["metadata"] as? [String: String] ?? [:]
-        for (k, v) in meta {
-            let lk = k.lowercased(), lv = v.lowercased()
-            if (lk.contains("genre") || lk.contains("comment")) && (lv.contains("anime") || lv.contains("animation") || lv.contains("动画") || lv.contains("动漫")) {
-                return true
+    private static func makeNFOSignals(from metadata: MediaNFOMetadata?) -> PlayerEnhancementPlanner.NFOAnimeSignals? {
+        guard let metadata, metadata.hasContent else { return nil }
+        return PlayerEnhancementPlanner.NFOAnimeSignals(
+            title: metadata.title,
+            originalTitle: metadata.originalTitle,
+            genres: metadata.genres,
+            tags: metadata.tags,
+            studio: metadata.studio,
+            plot: metadata.plot
+        )
+    }
+
+    private func scheduleContentTypeAnalysisIfNeeded(for targetPath: String, duration targetDuration: Double) {
+        guard !targetPath.isEmpty, targetPath.hasPrefix("/") else { return }
+        guard contentTypeAnalysisPath != targetPath else { return }
+        contentTypeAnalysisTask?.cancel()
+        contentTypeAnalysisPath = targetPath
+
+        if let cachedVisual = visualScoreCache[targetPath] {
+            contentTypeVisualScore = cachedVisual
+        }
+        let nfoCached = MediaNFOCache.shared.lookup(targetPath)
+        if nfoCached.found {
+            contentTypeNFO = Self.makeNFOSignals(from: nfoCached.value)
+        }
+        let needsVisual = visualScoreCache[targetPath] == nil && targetDuration >= 10
+        let needsNFO = !nfoCached.found
+        guard needsVisual || needsNFO else { return }
+
+        contentTypeAnalysisTask = Task(priority: .utility) { [weak self] in
+            // Yield briefly so initial video decode & vo_gpu_next shader startup are never contended.
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            if Task.isCancelled { return }
+            var loadedNFO: PlayerEnhancementPlanner.NFOAnimeSignals? = nil
+            if needsNFO {
+                let snapshot = await MediaNFOCache.shared.localSnapshot(for: targetPath)
+                if Task.isCancelled { return }
+                MediaNFOCache.shared.store(targetPath, value: snapshot.metadata)
+                loadedNFO = Self.makeNFOSignals(from: snapshot.metadata)
+            }
+
+            var visualScore: Double? = nil
+            if needsVisual {
+                visualScore = await Task.detached(priority: .utility) { () -> Double? in
+                    let reader = IIVELocalVideoPreview()
+                    defer { reader.close() }
+                    let fractions: [Double] = [0.20, 0.48, 0.72]
+                    var frameScores: [Double] = []
+                    frameScores.reserveCapacity(fractions.count)
+                    for frac in fractions {
+                        if Task.isCancelled {
+                            reader.cancel()
+                            return nil
+                        }
+                        let ts = max(2.0, min(targetDuration - 2.0, targetDuration * frac))
+                        if let frame = reader.readKeyframePath(targetPath, seconds: ts),
+                           let s = AnimeVisualClassifier.score(image: frame.image) {
+                            frameScores.append(s)
+                        }
+                    }
+                    return AnimeVisualClassifier.aggregate(scores: frameScores)
+                }.value
+            }
+
+            if Task.isCancelled { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.path == targetPath else { return }
+                var updated = false
+                if needsNFO, self.contentTypeNFO != loadedNFO {
+                    self.contentTypeNFO = loadedNFO
+                    updated = true
+                }
+                if let visualScore {
+                    if self.visualScoreCache.count >= 128 { self.visualScoreCache.removeAll() }
+                    self.visualScoreCache[targetPath] = visualScore
+                    if self.contentTypeVisualScore != visualScore {
+                        self.contentTypeVisualScore = visualScore
+                        updated = true
+                    }
+                }
+                if updated {
+                    let prevSR = self.sr, prevFI = self.fi, prevFactor = self.appleFIFactor
+                    self.applyAutoEnhancementProfileIfNeeded()
+                    if self.sr != prevSR || self.fi != prevFI || self.appleFIFactor != prevFactor {
+                        self.scheduleApply()
+                    }
+                }
             }
         }
-        let tracks = telemetry.raw["track-list"] as? [[String: Any]] ?? []
-        let hasJapaneseAudio = tracks.contains {
-            ($0["type"] as? String) == "audio" && ["ja", "jpn", "japanese"].contains(($0["lang"] as? String ?? "").lowercased())
-        }
-        let hasASSSubtitle = tracks.contains {
-            ($0["type"] as? String) == "sub" && ["ass", "ssa"].contains(($0["codec"] as? String ?? "").lowercased())
-        }
-        if hasJapaneseAudio && hasASSSubtitle { return true }
-        let lowerName = URL(fileURLWithPath: path).lastPathComponent.lowercased()
-        if hasJapaneseAudio && (lowerName.contains("bdrip") || lowerName.contains("ova") || lowerName.contains("anime")) {
-            return true
-        }
-        return false
     }
+
     func applyAutoEnhancementProfileIfNeeded() {
-        guard autoEnhancementProfile, master, !fallback, loaded, hasMotionVideo, !systemHDRActive else { return }
+        guard loaded, hasMotionVideo, !systemHDRActive else { return }
         guard EnhancementInputReadiness.ready(
             source: source, fps: number("container-fps"), started: telemetry.raw["media-started"] as? Bool == true
         ) else { return }
+        scheduleContentTypeAnalysisIfNeeded(for: path, duration: duration)
         let rawW = (source["w"] as? NSNumber)?.doubleValue ?? 0
         let rawH = (source["h"] as? NSNumber)?.doubleValue ?? 0
-        let shortSide = (rawW > 0 && rawH > 0) ? min(rawW, rawH) : rawH
-        guard shortSide > 0 else { return }
-        let fps = number("container-fps") ?? 0
-        let hdr = isHDRSource
-        let dovi = isDolbyVision
-        let isAnime = isLikelyAnimeSource()
-        let bitrate = number("video-bitrate") ?? 0
-        let lowBitrateDeband = activeRendererBackend == "gpu-next-metal" && !hdr && ((bitrate > 0 && bitrate < 4_500_000) || isAnime)
-        let key = "\(path)|\(Int(rawW.rounded()))x\(Int(rawH.rounded()))|\(Int((fps * 10).rounded()))|\(hdr)|\(dovi)|\(isAnime)"
-        guard key != lastAutoProfileKey else { return }
-        lastAutoProfileKey = key
+        let metadataDict = telemetry.raw["metadata"] as? [String: String] ?? [:]
+        let trackList = telemetry.raw["track-list"] as? [[String: Any]] ?? []
+        let chapterTitles = effectiveChapters.map(\.title)
+        let fpsValue = number("container-fps") ?? 0
+        let effectiveNFO = contentTypeNFO ?? Self.makeNFOSignals(from: MediaNFOCache.shared.lookup(path).value)
+        let effectiveVisualScore = contentTypeVisualScore ?? visualScoreCache[path]
+        let detected = PlayerEnhancementPlanner.detectAnime(
+            path: path,
+            metadata: metadataDict,
+            tracks: trackList,
+            chapters: chapterTitles,
+            duration: duration,
+            fps: fpsValue,
+            rawWidth: rawW,
+            rawHeight: rawH,
+            override: animeClassificationOverride,
+            nfo: effectiveNFO,
+            visualAnimeScore: effectiveVisualScore
+        )
+        if detectedAnimeResult != detected { detectedAnimeResult = detected }
+        guard autoEnhancementProfile, master, !fallback else { return }
+        let input = PlayerEnhancementPlanner.AutoProfileInput(
+            path: path,
+            rawWidth: rawW,
+            rawHeight: rawH,
+            fps: fpsValue,
+            isHDR: isHDRSource,
+            isDolbyVision: isDolbyVision,
+            isDolbyVisionProfile8: isDolbyVisionProfile8,
+            sdr: sdr,
+            appleFIHDRSupported: appleFIHDRSupported,
+            appleFISupported: valueBool("apple-fi-supported"),
+            videoBitrate: number("video-bitrate") ?? 0,
+            activeRendererBackend: activeRendererBackend,
+            metadata: metadataDict,
+            tracks: trackList,
+            chapters: chapterTitles,
+            duration: duration,
+            bitDepth: sourceBitDepth,
+            animeOverride: animeClassificationOverride,
+            nfo: effectiveNFO,
+            visualAnimeScore: effectiveVisualScore
+        )
+        guard let rec = PlayerEnhancementPlanner.recommendAutoProfile(input), rec.key != lastAutoProfileKey else { return }
+        lastAutoProfileKey = rec.key
 
-        let targetSR: String
-        let targetFI: String
-        let targetFactor = 2
-        var summary: String
-        let canInterpolate = !dovi && fps > 0 && fps <= 30.5 && (sdr || appleFIHDRSupported) && valueBool("apple-fi-supported")
-
-        if shortSide >= 1440 {
-            targetSR = "off"
-            if canInterpolate {
-                targetFI = "apple"
-                summary = hdr ? String(localized: "4K HDR · Native + Apple FI 2×") : String(localized: "4K · Native + Apple FI 2×")
-            } else {
-                targetFI = "off"
-                summary = hdr ? String(localized: "4K HDR · Native Passthrough") : String(localized: "4K · Native Passthrough")
-            }
-        } else if isAnime && !dovi && shortSide >= 600 {
-            targetSR = "anime_lineart"
-            targetFI = canInterpolate ? "apple" : "off"
-            summary = canInterpolate ? String(localized: "Anime · Line-Art 2× + Apple FI 2×") : String(localized: "Anime · Line-Art 2×")
-        } else if shortSide >= 900 {
-            if dovi {
-                targetSR = "off"
-                targetFI = "off"
-                summary = String(localized: "1080p Dolby Vision · Native Passthrough")
-            } else {
-                targetSR = "metalfx"
-                targetFI = canInterpolate ? "apple" : "off"
-                if hdr {
-                    summary = canInterpolate ? String(localized: "1080p HDR · MetalFX 2× + Apple FI 2×") : String(localized: "1080p HDR · MetalFX 2×")
-                } else {
-                    summary = canInterpolate ? String(localized: "1080p SDR · MetalFX 2× + Apple FI 2×") : String(localized: "1080p SDR · MetalFX 2×")
-                }
-            }
-        } else {
-            if dovi {
-                targetSR = "off"
-                targetFI = "off"
-                summary = String(localized: "SD/720p Dolby Vision · Native")
-            } else {
-                targetSR = (sdr || appleFIHDRSupported) ? "fsrcnnx_metal8" : "metalfx"
-                targetFI = canInterpolate ? "apple" : "off"
-                summary = canInterpolate ? String(localized: "SD/720p · FSRCNNX Fast + Apple FI 2×") : String(localized: "SD/720p · FSRCNNX Fast")
-            }
-        }
-
+        var summary = rec.summary
         if !mpvDebandEnabled {
-            if lastAutoDebandValue != lowBitrateDeband {
-                lastAutoDebandValue = lowBitrateDeband
-                command(["set", "deband", lowBitrateDeband ? "yes" : "no"])
+            if lastAutoDebandValue != rec.lowBitrateDeband {
+                lastAutoDebandValue = rec.lowBitrateDeband
+                command(["set", "deband", rec.lowBitrateDeband ? "yes" : "no"])
             }
-            if lowBitrateDeband { summary += " · Deband" }
+            if rec.lowBitrateDeband { summary += " · Deband" }
         }
 
         if autoProfileSummary != summary { autoProfileSummary = summary }
-        let changed = (sr != targetSR) || (fi != targetFI) || (targetFI == "apple" && appleFIFactor != targetFactor)
+        let changed = (sr != rec.targetSR) || (fi != rec.targetFI) || (rec.targetFI == "apple" && appleFIFactor != rec.targetFactor)
         if changed {
             let prevReady = preferencesReady
             preferencesReady = false
-            sr = targetSR
-            fi = targetFI
-            if targetFI == "apple" { appleFIFactor = targetFactor }
-            if !supportsSRComparison && srCompare { srCompare = false }
+            sr = rec.targetSR
+            fi = rec.targetFI
+            if rec.targetFI == "apple" { appleFIFactor = rec.targetFactor }
+            if !supportsSplitComparison && srCompare { srCompare = false }
             preferencesReady = prevReady
             // Commit synchronously so the immediately following apply() builds the final filter chain in a single pass.
             rifePerformance.reset()
@@ -2626,307 +2950,83 @@ struct MediaTrack: Identifiable, Equatable {
             session?.setRIFEPerformanceState(performanceState)
             lastPerformanceState = performanceState
         }
-        var filters: [String] = []; var shader: String?
-        if isDolbyVision && !dolbyVisionMapping {
-            filters.append("@iive-dovi-base:format=dolbyvision=no")
-        }
-        let disabled = !master || fallback
-        let allowAppleHDRFI = !sdr && fi == "apple" && appleFIHDRSupported
-        let allowRIFEHDRFI = !sdr && fi == "rife" && appleFIHDRSupported
-        let allowHDRSR = !sdr && (((sr == "metalfx" || sr.hasPrefix("fsrcnnx_metal")) && appleFIHDRSupported) || (isHDRSource && ["fsrcnnx8", "fsrcnnx16", "anime_lineart"].contains(sr)))
-        let base = disabled ? (fallback ? "Degraded · Retry to restore" : "Off") : !loaded ? "Waiting for video" : !hasMotionVideo ? "Not applicable · no video" : (!sdr && !allowAppleHDRFI && !allowRIFEHDRFI && !allowHDRSR) ? "Bypassed · HDR or unknown color metadata" : nil
-        var nextFiStatus = fi == "off" ? "Off" : (!sdr && !allowAppleHDRFI && !allowRIFEHDRFI ? "Bypassed · HDR or unknown color metadata" : (base ?? "Warming"))
-        var nextSrStatus = sr == "off" ? "Off" : (!sdr && !allowHDRSR ? "Bypassed · HDR or unknown color metadata" : (base ?? "Warming"))
-        var nextPreScaleLabel = ""
-        var nextPreFPSLabel = ""
-        var nextSRActive = false
-        var nextFIActive = false
-        var nextFIDisplayTag = ""
-        let fallbackOption = automatic ? "yes" : "no"
-        if base == nil {
-            let containerFPS = number("container-fps") ?? 0
-            let rawW = (source["w"] as? NSNumber)?.doubleValue ?? 0
-            let rawH = (source["h"] as? NSNumber)?.doubleValue ?? 0
-            let containerShortSide = (rawW > 0 && rawH > 0) ? min(rawW, rawH) : rawH
-            let canonicalPath = path.hasPrefix("/") ? URL(fileURLWithPath: path).standardizedFileURL.path : ""
-            let matchedProfile: EffectiveSourceProfile? = {
-                guard autoDownsampleLowEffectiveSource,
-                      let prof = effectiveSourceProfile,
-                      !canonicalPath.isEmpty,
-                      prof.path == canonicalPath,
-                      prof.containerWidth == Int(rawW.rounded()),
-                      prof.containerHeight == Int(rawH.rounded()) else { return nil }
-                return prof
-            }()
-
-            let preScaleDims: (width: Int, height: Int)? = (sr != "off") ? matchedProfile?.downsampledDimensions : nil
-            let effectiveW = preScaleDims.map { Double($0.width) } ?? rawW
-            let effectiveH = preScaleDims.map { Double($0.height) } ?? rawH
-            let sourceHeight = (effectiveW > 0 && effectiveH > 0) ? min(effectiveW, effectiveH) : containerShortSide
-            let sourcePixels = effectiveW * effectiveH
-
-            // Zero-copy native pre-decimation inside vf_iive_apple / vf_iive_rife supports both 8-bit SDR and 10-bit HDR10 P010.
-            let preFPSExpr: String? = (fi != "off" && deinterlaceMode == "no") ? matchedProfile?.fpsFilterExpression : nil
-            let preDecimateMode: Int = (preFPSExpr != nil) ? ((matchedProfile?.hasLargeOverlayMotion == true) ? 2 : 1) : 0
-            let preMaxDrop: Int = {
-                guard preFPSExpr != nil, let eff = matchedProfile?.effectiveFPS, containerFPS > 0 else { return 4 }
-                return min(14, max(4, Int(ceil((containerFPS / max(5.0, eff)) * 1.6))))
-            }()
-            let fps = (preFPSExpr != nil ? matchedProfile?.effectiveFPS : nil) ?? containerFPS
-            let preScaleTag: String? = preScaleDims.map { dims in
-                let effShort = min(dims.width, dims.height)
-                return "Pre-downscaled \(Int(containerShortSide.rounded()))p→\(effShort)p (2× → \(effShort * 2)p)"
-            }
-            let preFPSTag: String? = (preFPSExpr != nil && matchedProfile?.effectiveFPS != nil)
-                ? String(format: "Pre-decimated %.3g→%.3g fps", containerFPS, fps)
-                : nil
-
-            // Auto 2× (targetFPS == 0) and Auto 4× (targetFPS == 4) pick exact integer cadences
-            // (e.g. 15→30/60, 24→48/96, 25→50/100, 30→60/120), avoiding fractional judder.
-            // Explicit Auto 4× honors 4× even after FPS pre-decimation; fixed targets (48/60)
-            // stay capped at 2× on pre-decimated sources to prevent unintended high multipliers.
-            let effectiveRifeFactor = rifePerformance.effectiveFactor(targetFPS == 4 ? 4 : 2)
-            let effectiveRifeTargetFPS: Int = {
-                if targetFPS == 4 {
-                    guard fps > 0 else { return effectiveRifeFactor == 4 ? 96 : 48 }
-                    return min(120, max(16, Int((fps * Double(effectiveRifeFactor)).rounded())))
-                }
-                if targetFPS == 0 {
-                    guard fps > 0 else { return 48 }
-                    let cap = min(120, max(60, Int((fiMaximumFPS * 2.0).rounded())))
-                    return min(cap, max(16, Int((fps * 2.0).rounded())))
-                }
-                if preFPSExpr != nil, fps > 0 {
-                    return min(targetFPS, max(16, Int((fps * 2.0).rounded())))
-                }
-                return targetFPS
-            }()
-
-            let fiWithinFPS = fps <= fiMaximumFPS + 0.01
-            let fiWithinHeight = fiMaximumHeight == 0 || sourceHeight <= fiMaximumHeight
-            let fiWithinLimits = fiWithinFPS && fiWithinHeight
-            var rifeScheduled = false
-            var fiScheduled = false
-            var fiFilterToInsert: String? = nil
-
-            if fi != "off" && deinterlaceMode != "no" {
-                nextFiStatus = "Bypassed · deinterlacing active"
-            } else if fi != "off" && rifePerformance.stage == .off {
-                nextFiStatus = "Dynamic protection · interpolation off · Retry to restore"
-            } else if fi != "off" && !fiWithinLimits {
-                nextFiStatus = !fiWithinFPS
-                    ? "Bypassed · source exceeds \(Int(fiMaximumFPS)) fps limit"
-                    : "Bypassed · source exceeds \(Int(fiMaximumHeight))p limit"
-            } else if fi == "rife", fps > 0, fps >= Double(effectiveRifeTargetFPS) - 0.05 {
-                nextFiStatus = String(format: "Bypassed · already %.3g fps", fps)
-            } else if fi == "rife" && !sdr && !allowRIFEHDRFI {
-                nextFiStatus = "Bypassed · RIFE requires SDR or HDR10"
-            } else if fi == "rife", fps > 0, fps < Double(effectiveRifeTargetFPS) {
-                rifeScheduled = true
-                fiScheduled = true
-                let effectiveTier = rifePerformance.effectiveTier(tier)
-                let rifeFactorArg: String = {
-                    if targetFPS == 4 { return effectiveRifeFactor == 4 ? "4x" : "2x" }
-                    if targetFPS == 0 || preFPSExpr != nil { return "2x" }
-                    return "auto"
-                }()
-                let decimateArg = preDecimateMode > 0 ? ":pre_decimate=\(preDecimateMode):max_drop=\(preMaxDrop)" : ""
-                fiFilterToInsert = "@iive-rife:iive-rife=fps=\(effectiveRifeTargetFPS):factor=\(rifeFactorArg):tier=\(effectiveTier)\(decimateArg):fallback=\(fallbackOption)"
-                let is4x = (targetFPS == 4 && effectiveRifeFactor == 4 && abs(Double(effectiveRifeTargetFPS) - fps * 4.0) < 1.2)
-                let is2x = !is4x && (targetFPS == 0 || targetFPS == 4 || preFPSExpr != nil || abs(Double(effectiveRifeTargetFPS) - fps * 2.0) < 0.6)
-                let cadenceSuffix = is4x ? " (4×)" : (is2x ? " (2×)" : "")
-                let hdrSuffix = allowRIFEHDRFI ? " · HDR10 P010" : ""
-                let rifeBase = meta("iive-rife")["state"] == "switching-source" ? state("iive-rife") :
-                    meta("iive-rife")["requested_tier"] == effectiveTier ? state("iive-rife") : "Warming model"
-                nextFiStatus = rifeBase + String(format: " · %.3g → %d fps%@%@", fps, effectiveRifeTargetFPS, cadenceSuffix, hdrSuffix)
-                if rifePerformance.stage == .x2 {
-                    nextFiStatus += " · Dynamic → 2×"
-                    nextFIDisplayTag = allowRIFEHDRFI ? "RIFE HDR↓2×" : "RIFE↓2×"
-                } else if rifePerformance.stage == .balanced {
-                    nextFiStatus += " · Dynamic → Balanced"
-                    nextFIDisplayTag = allowRIFEHDRFI ? "RIFE HDR↓Bal" : "RIFE↓Bal"
-                } else if rifePerformance.stage == .fast {
-                    nextFiStatus += " · Dynamic → Fast"
-                    nextFIDisplayTag = allowRIFEHDRFI ? "RIFE HDR↓Fast" : "RIFE↓Fast"
-                } else {
-                    let prefix = allowRIFEHDRFI ? "RIFE HDR" : "RIFE"
-                    nextFIDisplayTag = is4x ? "\(prefix) 4×" : (is2x ? "\(prefix) 2×" : "\(prefix) \(effectiveRifeTargetFPS)")
-                }
-                if meta("iive-rife")["state"] == "active", let input = meta("iive-rife")["input_path"] {
-                    nextFiStatus += allowRIFEHDRFI ? " · Metal P010" : (input == "nv12-metal" ? (meta("iive-rife")["output_path"] == "nv12-metal" ? " · Metal NV12" : " · NV12 → Metal") : " · BGRA")
-                }
-            } else if fi == "apple", valueBool("apple-fi-supported"), fps > 0, fps <= 60.01 {
-                fiScheduled = true
-                let effectiveAppleFactor = (fps > 30.01) ? 2 : rifePerformance.effectiveFactor(appleFIFactor)
-                let baseQuality = effectiveAppleFIQuality
-                let effectiveQuality = (allowAppleHDRFI && baseQuality == "low_latency") ? "normal" : baseQuality
-                let appleMaxFPS = preFPSExpr != nil ? Int((fps * Double(effectiveAppleFactor)).rounded()) : 0
-                let maxFPSArg = appleMaxFPS > 0 ? ":max_fps=\(appleMaxFPS)" : ""
-                let decimateArg = preDecimateMode > 0 ? ":pre_decimate=\(preDecimateMode):max_drop=\(preMaxDrop)" : ""
-                fiFilterToInsert = "@iive-fi:iive-apple=mode=fi:factor=\(effectiveAppleFactor)x:quality=\(effectiveQuality)\(maxFPSArg)\(decimateArg):fallback=\(fallbackOption)"
-                let qualityLabel = effectiveQuality == "quality" ? " · FRC Quality" : (effectiveQuality == "normal" ? " · FRC Normal" : "")
-                let hdrSuffix = allowAppleHDRFI ? " · HDR10 P010" : ""
-                nextFiStatus = state("iive-fi") + String(format: " · %.3g → %.3g fps (%d×)%@%@", fps, fps * Double(effectiveAppleFactor), effectiveAppleFactor, qualityLabel, hdrSuffix)
-                if rifePerformance.stage == .x2 {
-                    nextFiStatus += " · Dynamic → 2×"
-                    nextFIDisplayTag = allowAppleHDRFI ? "Apple HDR↓2×" : "Apple↓2×"
-                } else if rifePerformance.stage == .fast {
-                    nextFiStatus += allowAppleHDRFI ? " · Dynamic → FRC Normal" : " · Dynamic → Low Latency"
-                    nextFIDisplayTag = allowAppleHDRFI ? "Apple HDR↓N" : "Apple↓LL"
-                } else if allowAppleHDRFI {
-                    let qShort = effectiveQuality == "quality" ? " HQ" : ""
-                    nextFIDisplayTag = "Apple HDR\(qShort) \(effectiveAppleFactor)×"
-                } else {
-                    let qShort = effectiveQuality == "quality" ? " HQ" : (effectiveQuality == "normal" ? " FRC" : "")
-                    nextFIDisplayTag = "Apple\(qShort) \(effectiveAppleFactor)×"
-                }
-            } else if fi != "off" { nextFiStatus = "Unavailable for this source / target" }
-
-            let rawDW = (source["dw"] as? NSNumber)?.doubleValue ?? (source["w"] as? NSNumber)?.doubleValue ?? 1
-            let rawDH = (source["dh"] as? NSNumber)?.doubleValue ?? (source["h"] as? NSNumber)?.doubleValue ?? 1
-            let scaleFactorForPreDown = (preScaleDims != nil && containerShortSide > 0) ? (sourceHeight / containerShortSide) : 1.0
-            let w = max(1, rawDW * scaleFactorForPreDown)
-            let h = max(1, rawDH * scaleFactorForPreDown)
-            let scale = min((number("viewport-width") ?? w) / w, (number("viewport-height") ?? h) / h)
-            // GLSL's own WHEN guard still requires >1.3×; native models use the chosen threshold.
-            // When Split-Screen SR Compare or pre-downscaling is enabled, always allow 2x SR on the downsampled input.
-            let minimumScale = sr.hasPrefix("fsrcnnx") && !sr.contains("metal") ? max(1.3, srMinimumScale) : srMinimumScale
-            srScaleEligible = (srCompare && supportsSRComparison) || preScaleDims != nil || (scale > (srScaleEligible ? max(sr.hasPrefix("fsrcnnx") && !sr.contains("metal") ? 1.3 : 1.01, minimumScale - 0.1) : minimumScale))
-            let srWithinLimits = srMaximumHeight == 0 || sourceHeight <= srMaximumHeight
-            var srScheduled = false
-            var srFilterToInsert: String? = nil
-            var usesInternalFSRPreScale = false
-            let isHDRCapableSR = ((sr == "metalfx" || sr.hasPrefix("fsrcnnx_metal")) && appleFIHDRSupported) || (isHDRSource && (sr == "fsrcnnx8" || sr == "fsrcnnx16" || sr == "anime_lineart"))
-
-            if sr != "off" && !sdr && !isHDRCapableSR { nextSrStatus = "Bypassed · HDR requires MetalFX/FSRCNNX/GLSL/Anime SR" }
-            else if sr != "off" && !srWithinLimits { nextSrStatus = "Bypassed · source exceeds super resolution limit" }
-            else if sr != "off" && !srScaleEligible { nextSrStatus = "Bypassed · below upscaling threshold" }
-            else if sr == "apple" && !nativeSRColorSupported {
-                nextSrStatus = "Bypassed · Apple SR requires BT.709 / BT.1886 SDR"
-            }
-            else if sr.hasPrefix("fsrcnnx_metal") && !metalSRColorSupported && !appleFIHDRSupported {
-                nextSrStatus = "Bypassed · Metal SR requires SDR or HDR10"
-            }
-            else if automatic && rifeScheduled && sr.hasPrefix("fsrcnnx_metal") && !srCompare && sourcePixels >= 1920 * 1080 &&
-                !(AppleSiliconHeadroom.current.supportsConcurrent1080pFastRIFEAndSR && sr == "fsrcnnx_metal8" && rifePerformance.effectiveTier(tier) == "fast" && effectiveRifeTargetFPS <= 60 && sourcePixels <= 1920 * 1080) {
-                nextSrStatus = "Bypassed · 1080p+ RIFE \(effectiveRifeTargetFPS)fps budget guard"
-            }
-            else if sr.hasPrefix("fsrcnnx_metal") {
-                srScheduled = true
-                let is16 = sr == "fsrcnnx_metal16"
-                let model = is16 ? "quality" : "fast"
-                let initialSplit = srCompare ? "0.5" : "0.0"
-                if sdr, let dims = preScaleDims {
-                    // Downscale inside iive-fsrcnnx so Split Compare left side always shows the
-                    // original non-downsampled video while right side shows downsampled -> 2x SR.
-                    usesInternalFSRPreScale = true
-                    srFilterToInsert = "@iive-sr:iive-fsrcnnx=tier=\(model):split=\(initialSplit):pre_w=\(dims.width):pre_h=\(dims.height):fallback=\(fallbackOption)"
-                } else {
-                    srFilterToInsert = "@iive-sr:iive-fsrcnnx=tier=\(model):split=\(initialSplit):fallback=\(fallbackOption)"
-                }
-                let backend = is16 ? "fsrcnnx16-mpsgraph" : "fsrcnnx8-mpsgraph"
-                let hdrTag = appleFIHDRSupported ? " · HDR10 P010" : ""
-                let baseStatus = meta("iive-sr")["backend"] == backend ? state("iive-sr") + " · MPSGraph 2×\(hdrTag)" : "Warming native FSRCNNX"
-                nextSrStatus = srCompare ? baseStatus + " · Split Compare" : baseStatus
-            }
-            else if shaderFailed && sr.hasPrefix("fsrcnnx") && !sr.contains("metal") { nextSrStatus = "Disabled · shader execution not confirmed; Retry" }
-            else if sr == "apple" {
-                let scales = telemetry.raw["apple-sr-scales"] as? [Double] ?? []
-                let supported = scales.filter { $0 > 1 }.sorted()
-                let chosenFactor: Double?
-                if preScaleDims != nil {
-                    // Always scale 2× on top of the pre-downsampled resolution (e.g. 480p -> 960p, 720p -> 1440p).
-                    chosenFactor = supported.first(where: { abs($0 - 2.0) < 0.05 }) ?? 2.0
-                } else {
-                    chosenFactor = supported.first(where: { $0 >= scale }) ?? supported.last
-                }
-                if let factor = chosenFactor {
-                    srScheduled = true
-                    srFilterToInsert = "@iive-sr:iive-apple=mode=sr:scale=\(factor):fallback=\(fallbackOption)"
-                    nextSrStatus = state("iive-sr") + " · \(factor)×"
-                } else { nextSrStatus = "Unavailable · no supported scale for source" }
-            } else if sr == "metalfx" {
-                srScheduled = true
-                let initialSplit = srCompare ? String(format: "%.3f", srSplitRatio) : "0.0"
-                srFilterToInsert = "@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=\(initialSplit):fallback=\(fallbackOption)"
-                let hdrTag = appleFIHDRSupported ? " · HDR10 P010" : ""
-                let splitTag = srCompare ? " · Split Compare" : ""
-                nextSrStatus = state("iive-sr") + " · MetalFX 2×\(hdrTag)\(splitTag)"
-            } else if sr == "anime_lineart" {
-                let bundled = Bundle.main.url(forResource: "IIVE_Anime_LineArt_x2", withExtension: "glsl", subdirectory: "Shaders")?.path
-                let devFallback = "/Users/august/Project/video enhancer/plugin/shaders/IIVE_Anime_LineArt_x2.glsl"
-                shader = bundled ?? (FileManager.default.fileExists(atPath: devFallback) ? devFallback : nil)
-                srScheduled = shader != nil
-                let hdrTag = isHDRSource ? " · 16-bit HDR" : ""
-                nextSrStatus = shader == nil ? "Error · Anime Line-Art shader missing" : "Active · Anime Line-Art 2×\(hdrTag)"
-            } else if sr.hasPrefix("fsrcnnx") {
-                if sr.contains("metal") {
-                    nextSrStatus = "Bypassed · no upscaling needed"
-                } else {
-                    let name = sr == "fsrcnnx16" ? "FSRCNNX_x2_16-0-4-1" : "FSRCNNX_x2_8-0-4-1"
-                    shader = Bundle.main.url(forResource: name, withExtension: "glsl", subdirectory: "Shaders")?.path
-                    srScheduled = shader != nil
-                    let passes = String(describing: telemetry.raw["vo-passes"] ?? "")
-                    let hdrTag = isHDRSource ? " · 16-bit HDR" : ""
-                    nextSrStatus = shader == nil ? "Error · shader resource missing" : passes.contains(sr == "fsrcnnx16" ? "IIVE FSRCNNX 16 / aggregation" : "IIVE FSRCNNX 8 / aggregation") ? "Active · GPU pass confirmed\(hdrTag)" : "Verifying GPU shader execution\(hdrTag)"
-                }
-            }
-
-            // Assemble filter chain in optimal quality order:
-            // 1) Pre-downscale (external for non-Metal SR; internal inside iive-fsrcnnx for Metal SR so Split Compare keeps original left side)
-            // 2) Zero-copy native pre-decimation inside FI filter (supports both SDR & 10-bit HDR10) -> 3) FI -> 4) SR.
-            // When Apple FI + MetalFX/FSRCNNX run together without pre-downscale, fuse them into a single
-            // iive-apple graph node (zero RGBA16F->NV12->RGBA16F chroma loss for MetalFX; double-buffered batch SR for FSRCNNX).
-            let fusedSRArg: String? = (fiScheduled && !rifeScheduled && srScheduled && preScaleDims == nil) ? {
-                switch sr {
-                case "metalfx": return "metalfx"
-                case "fsrcnnx_metal8": return "fsrcnnx8"
-                case "fsrcnnx_metal16": return "fsrcnnx16"
-                default: return nil
-                }
-            }() : nil
-            let fiLabel = rifeScheduled ? "iive-rife" : "iive-fi"
-            let fiHealthy = fiScheduled && !isFilterFailedOrBypassed(fiLabel)
-            let srHealthy = srScheduled && (fusedSRArg != nil ? fiHealthy : (srFilterToInsert == nil || !isFilterFailedOrBypassed("iive-sr")))
-            nextSRActive = srHealthy
-            nextFIActive = fiHealthy
-            if !fiHealthy { nextFIDisplayTag = "" }
-            if srScheduled, let dims = preScaleDims {
-                if !usesInternalFSRPreScale {
-                    filters.append("@iive-pre-scale:format=w=\(dims.width):h=\(dims.height):convert=yes")
-                }
-                nextPreScaleLabel = "\(min(dims.width, dims.height))p"
-                if let preScaleTag { nextSrStatus += " · \(preScaleTag)" }
-            }
-            if fiScheduled, preDecimateMode > 0 {
-                nextPreFPSLabel = String(format: "%.3gfps", fps)
-                if let preFPSTag { nextFiStatus += " · \(preFPSTag) (Zero-Copy)" }
-            }
-            if let fusedSRArg, let baseFI = fiFilterToInsert {
-                let splitArg = srCompare ? String(format: "%.3f", srSplitRatio) : "0.0"
-                filters.append("\(baseFI):sr=\(fusedSRArg):scale=2.0:split=\(splitArg)")
-                let fusedState = state("iive-fi")
-                let hdrTag = appleFIHDRSupported ? " · HDR10 P010" : ""
-                let splitTag = srCompare ? " · Split Compare" : ""
-                nextSrStatus = fusedState + (fusedSRArg == "metalfx" ? " · Fused MetalFX 2×\(hdrTag)\(splitTag)" : " · Fused MPSGraph 2×\(hdrTag)\(splitTag)")
-            } else {
-                if let fiFilterToInsert { filters.append(fiFilterToInsert) }
-                if let srFilterToInsert { filters.append(srFilterToInsert) }
-            }
-        }
-        if fiStatus != nextFiStatus { fiStatus = nextFiStatus }
-        if srStatus != nextSrStatus { srStatus = nextSrStatus }
-        if preScaleActiveLabel != nextPreScaleLabel { preScaleActiveLabel = nextPreScaleLabel }
-        if preFPSActiveLabel != nextPreFPSLabel { preFPSActiveLabel = nextPreFPSLabel }
-        if srEffectActive != nextSRActive { srEffectActive = nextSRActive }
-        if fiEffectActive != nextFIActive { fiEffectActive = nextFIActive }
-        if activeFIDisplayTag != nextFIDisplayTag { activeFIDisplayTag = nextFIDisplayTag }
-        activeAppliedFilters = filters
-        let plan = filters.joined(separator: ",") + "|" + (shader ?? "")
+        let rawW = (source["w"] as? NSNumber)?.doubleValue ?? 0
+        let rawH = (source["h"] as? NSNumber)?.doubleValue ?? 0
+        let planInput = PlayerEnhancementPlanner.FilterPlanInput(
+            path: path,
+            master: master,
+            fallback: fallback,
+            loaded: loaded,
+            hasMotionVideo: hasMotionVideo,
+            paused: paused,
+            automatic: automatic,
+            sr: sr,
+            fi: fi,
+            tier: tier,
+            targetFPS: targetFPS,
+            appleFIFactor: appleFIFactor,
+            effectiveAppleFIQuality: effectiveAppleFIQuality,
+            rifeStage: rifePerformance.stage,
+            effectiveRifeTier: rifePerformance.effectiveTier(tier),
+            effectiveRifeFactor: rifePerformance.effectiveFactor(targetFPS == 4 ? 4 : 2),
+            effectiveAppleFactorRequested: rifePerformance.effectiveFactor(appleFIFactor),
+            srMinimumScale: srMinimumScale,
+            dynamicSRScale: dynamicSRScale,
+            srMaximumHeight: srMaximumHeight,
+            fiMaximumFPS: fiMaximumFPS,
+            fiMaximumHeight: fiMaximumHeight,
+            animeAdaptiveDecimation: animeAdaptiveDecimation,
+            isAnimeSource: detectedAnimeResult.isAnime,
+            autoEnhancementProfile: autoEnhancementProfile,
+            rifeDRBA: rifeAnimeDRBA,
+            autoDownsampleLowEffectiveSource: autoDownsampleLowEffectiveSource,
+            effectiveSourceProfile: effectiveSourceProfile,
+            deinterlaceMode: deinterlaceMode,
+            dolbyVisionMapping: dolbyVisionMapping,
+            srCompare: srCompare,
+            srSplitRatio: srSplitRatio,
+            supportsSRComparison: supportsSRComparison,
+            shaderFailed: shaderFailed,
+            prevSRScaleEligible: srScaleEligible,
+            prevLastDynamicMetalFXScale: lastDynamicMetalFXScale,
+            sdr: sdr,
+            isHDRSource: isHDRSource,
+            isDolbyVision: isDolbyVision,
+            isDolbyVisionProfile8: isDolbyVisionProfile8,
+            nativeSRColorSupported: nativeSRColorSupported,
+            metalSRColorSupported: metalSRColorSupported,
+            appleFIHDRSupported: appleFIHDRSupported,
+            hdrSRColorSupported: hdrSRColorSupported,
+            appleFISupported: valueBool("apple-fi-supported"),
+            appleSRScales: telemetry.raw["apple-sr-scales"] as? [Double] ?? [],
+            containerFPS: number("container-fps") ?? 0,
+            rawWidth: rawW,
+            rawHeight: rawH,
+            rawDW: (source["dw"] as? NSNumber)?.doubleValue ?? rawW,
+            rawDH: (source["dh"] as? NSNumber)?.doubleValue ?? rawH,
+            viewportWidth: number("viewport-width"),
+            viewportHeight: number("viewport-height"),
+            voPassesDescription: String(describing: telemetry.raw["vo-passes"] ?? ""),
+            rifeMeta: meta("iive-rife"),
+            fiMeta: meta("iive-fi"),
+            srMeta: meta("iive-sr")
+        )
+        let output = PlayerEnhancementPlanner.buildPlan(planInput)
+        srScaleEligible = output.nextSRScaleEligible
+        lastDynamicMetalFXScale = output.nextLastDynamicMetalFXScale
+        if fiStatus != output.fiStatus { fiStatus = output.fiStatus }
+        if srStatus != output.srStatus { srStatus = output.srStatus }
+        if preScaleActiveLabel != output.preScaleActiveLabel { preScaleActiveLabel = output.preScaleActiveLabel }
+        if preFPSActiveLabel != output.preFPSActiveLabel { preFPSActiveLabel = output.preFPSActiveLabel }
+        if srEffectActive != output.srEffectActive { srEffectActive = output.srEffectActive }
+        if fiEffectActive != output.fiEffectActive { fiEffectActive = output.fiEffectActive }
+        if activeFIDisplayTag != output.activeFIDisplayTag { activeFIDisplayTag = output.activeFIDisplayTag }
+        activeAppliedFilters = output.filters
+        let plan = output.filters.joined(separator: ",") + "|" + output.shaders.joined(separator: ";")
         if plan != lastPlan {
             let currentEpoch = (telemetry.raw["media-epoch"] as? NSNumber)?.uint64Value ?? 0
-            session?.applyFilters(filters, shader: shader, expectedEpoch: currentEpoch); lastPlan = plan; settledSamples = 0
-            if srCompare && supportsSRComparison {
+            session?.applyFilters(output.filters, shaders: output.shaders, expectedEpoch: currentEpoch); lastPlan = plan; settledSamples = 0
+            if srCompare && supportsSplitComparison {
                 session?.updateSplit(srSplitRatio, expectedPath: path)
             }
         }
@@ -2935,36 +3035,11 @@ struct MediaTrack: Identifiable, Equatable {
         }
         applyAudioEnhancement()
     }
+    var activeMetalFXDisplayLabel: String {
+        let factor = (dynamicSRScale && preScaleActiveLabel.isEmpty && lastDynamicMetalFXScale >= 1.25) ? lastDynamicMetalFXScale : 2.0
+        return "MetalFX \(PlayerEnhancementPlanner.formatScaleFactor(factor))"
+    }
     private func valueBool(_ key: String) -> Bool { telemetry.raw[key] as? Bool ?? false }
-    private func isFilterFailedOrBypassed(_ label: String) -> Bool {
-        guard let st = meta(label)["state"], !st.isEmpty else { return false }
-        return st == "unsupported-or-model-unavailable"
-            || st == "error-bypass"
-            || st == "degraded"
-            || st == "degraded-finished"
-            || st.hasPrefix("bypassed")
-    }
-    private func state(_ label: String) -> String {
-        switch meta(label)["state"] ?? "warming" {
-        case "active": return paused ? "Paused · ready" : "Active"
-        case "duplicate-hold": return paused ? "Paused · ready" : "Active · static hold"
-        case "warming": return "Warming model"
-        case "seek-preroll": return "Seeking · preparing source frames"
-        case "backstep-preroll": return "Stepping · holding source"
-        case "switching-source": return "Switching model · source playback"
-        case "finished": return "Finished"
-        case "scene-cut-hold": return "Scene cut · holding source"
-        case "degraded", "degraded-finished": return "Degraded · processing too slow"
-        case "unsupported-or-model-unavailable": return "Unavailable · dimensions or system model"
-        case "error-bypass":
-            let details = meta(label)
-            let code = details["error_code"] ?? "?"
-            let stage = details["error_stage"] ?? "unknown"
-            let reason = details["error_reason"] ?? "unknown"
-            return "Error · \(stage) / \(reason) [\(code)] · source playback restored"
-        default: return "Bypassed · unsupported input"
-        }
-    }
     /// Runs directly on a high-priority background queue so mpv's `on_load` hook never waits on MainActor UI layout.
     nonisolated private func prepareLocalPlaybackOffMain(_ file: String, hook: UInt64, session currentSession: MPVSession) {
         let defaults = UserDefaults.standard
@@ -3125,21 +3200,38 @@ struct MediaTrack: Identifiable, Equatable {
         // A replacement/close must not overwrite the handoff position with mpv's paused frame.
         if !restoring, localMemoryContext?.path == path { localMemoryContext = nil }
     }
-    func savePosition(overridePosition: Double? = nil, overrideSpeed: Double? = nil) {
+    func savePosition(overridePosition: Double? = nil, overrideSpeed: Double? = nil, isStopping: Bool = false) {
         let position = overridePosition ?? (systemHDRActive ? systemHDRPlayback.currentPosition : self.position)
         let speed = overrideSpeed ?? (systemHDRActive && !systemHDRPlayback.isPaused ? systemHDRPlayback.playbackRate : self.speed)
         lastSave = ProcessInfo.processInfo.systemUptime
-        if loaded, let ms = activeMediaServerPlayback, path == ms.streamURL, position.isFinite, position > 0 {
+        if loaded, let ms = activeMediaServerPlayback, path == ms.streamURL, position.isFinite, position >= 0 {
             let isPausedNow = paused
-            Task.detached(priority: .utility) {
-                await MediaServerAPI.reportJellyfinProgress(
-                    baseURL: ms.baseURL,
-                    token: ms.token,
-                    itemID: ms.itemID,
-                    positionSeconds: position,
-                    isPaused: isPausedNow,
-                    isStopped: false
-                )
+            let effectiveDuration = (duration.isFinite && duration > 0) ? duration : ms.durationSeconds
+            onMediaServerProgressUpdate?(ms.itemID, position)
+            if isStopping { activeMediaServerPlayback = nil }
+            if position > 0 || isStopping {
+                Task.detached(priority: .utility) {
+                    if ms.kind == .plex {
+                        await MediaServerAPI.reportPlexProgress(
+                            baseURL: ms.baseURL,
+                            token: ms.token,
+                            ratingKey: ms.itemID,
+                            positionSeconds: position,
+                            durationSeconds: effectiveDuration,
+                            isPaused: isPausedNow,
+                            isStopped: isStopping
+                        )
+                    } else {
+                        await MediaServerAPI.reportJellyfinProgress(
+                            baseURL: ms.baseURL,
+                            token: ms.token,
+                            itemID: ms.itemID,
+                            positionSeconds: position,
+                            isPaused: isPausedNow,
+                            isStopped: isStopping
+                        )
+                    }
+                }
             }
         }
         if loaded, resumePlayback, rememberNetworkProgress, let context = remotePlaybackContext,
@@ -3214,7 +3306,7 @@ struct MediaTrack: Identifiable, Equatable {
         transportArtwork = image
     }
 
-    func shutdown() { configureTask?.cancel(); configureTask = nil; applyTask?.cancel(); applyTask = nil; systemHDRPlayback.close(restoring: false); effectiveSourceTask?.cancel(); effectiveSourceTask = nil; effectiveSourceKey = ""; nextPrewarmTask?.cancel(); nextPrewarmTask = nil; nextPrewarmKey = ""; fsrPrewarmTask?.cancel(); fsrPrewarmTask = nil; fsrPrewarmKey = ""; effectiveSourceProfile = nil; effectiveSourceAnalyzing = false; preScaleActiveLabel = ""; preFPSActiveLabel = ""; srEffectActive = false; fiEffectActive = false; activeFIDisplayTag = ""; subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil; introOutroTask?.cancel(); introOutroTask = nil; introOutroRequestKey = ""; chapterAnalysisTask?.cancel(); chapterAnalysisTask = nil; chapterWriteTask?.cancel(); chapterWriteTask = nil; folderBatchTask?.cancel(); folderBatchTask = nil; folderBatchBusy = false; folderBatchPaused = false; folderBatchETA = ""; folderBatchItems = []; ManagedProcessRunner.terminateAll(); chapterAnalysisKey = ""; chapterAnalysisBusy = false; chapterWriteBusy = false; chapterAnalysisProgress = 0; chapterAnalysisEngineUsed = .native; chapterAnalysisAccuracyUsed = .balanced; chapterAnalysisStatus = ""; generatedChapters = []; chapterSummaries = [:]; tagRecommendationTask?.cancel(); tagRecommendationTask = nil; tagRecommendationKey = ""; tagRecommendationBusy = false; tagRecommendationProgress = 0; tagRecommendationEngineUsed = .native; tagRecommendationStatus = ""; recommendedTags = []; recommendedTagOverview = ""; selectedRecommendedTags = []; skipSegments = []; dismissedSkipSegmentIDs = []; autoSkippedSegmentIDs = []; mediaSwitch = MediaSwitchPresentation(); playbackGeometry.reset(); windowLifecycle.resetTransientState(); savePosition(); playbackActivity = .idle; resumeNotice = PlaybackResumeNotice(); resumedFrom = nil; remotePlaybackContext = nil; networkResumeStatus = ""; localPreparationTask?.cancel(); localPreparationTask = nil; localMemoryContext = nil; networkBuffering = false; networkReconnecting = false; networkRetryAvailable = false; networkRetryAttempt = 0; remoteMetadataDeferred = false; metadataContinuity = PlaybackContinuityGate(); performanceContinuity = PlaybackContinuityGate(); remoteResolution?.cancel(); remoteResolution = nil; remoteEntries.removeAll(); pendingRemote = nil; Task { await remoteMetadata.clear() }; mediaTitleNotice = MediaTitleNotice(); transportTitleHovered = false; transportTitle = ""; transportArtworkTask?.cancel(); transportArtworkTask = nil; transportArtworkPath = ""; transportArtwork = nil; mediaOpening = false; pendingNetwork = nil; showNetworkSheet = false; recordingMetrics = false; recordedMetricsSamples = 0; audioArtwork.clear(); audioOnly = false; hasMotionVideo = false; audioArtist = ""; audioAlbum = ""; cancelScrubbing(); seekPreviewTask?.cancel(); seekPreviewTask = nil; frameActions.close(); liveCaptions.stop(); liveCaptionPlacement = "off"; secondarySubtitleID = "no"; queuePopover = false; quickSettings = false; cancelFolderScan(); queueDateTask?.cancel(); customQueueOrder = []; queueDates = [:]; queueMembership = ""; queueDateMembership = ""; queueOrderRequest = ""; deferredSnapshot = nil; windowModes.prepareForShutdown(self); savePosition(); session?.shutdown(); fileDialogs.shutdown(); windowModes.resetAfterClose(self); session = nil; lastDecoderOption = ""; colorProfileTask?.cancel(); cachedPlaylist = nil; cachedChapters = nil; telemetry.reset(); timeline.reset(); enhancementWarming = false; loaded = false; adaptiveLightGlass = false; muted = false; queue = []; chapters = []; queueIndex = -1; path = ""; title = PlayerIdentity.displayName; paused = true; audioTracks = []; subtitles = []; audioID = "no"; subtitleID = "no"; srStatus = "Off"; fiStatus = "Off"; error = ""; skipResumePath = nil; lastAutoProfileKey = ""; autoProfileSummary = ""; lastPlan = ""; fileEpoch = ""; menuState.sync(from: self); nowPlaying.clear() }
+    func shutdown() { configureTask?.cancel(); configureTask = nil; applyTask?.cancel(); applyTask = nil; systemHDRPlayback.close(restoring: false); effectiveSourceTask?.cancel(); effectiveSourceTask = nil; effectiveSourceKey = ""; nextPrewarmTask?.cancel(); nextPrewarmTask = nil; nextPrewarmKey = ""; fsrPrewarmTask?.cancel(); fsrPrewarmTask = nil; fsrPrewarmKey = ""; contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil; contentTypeAnalysisPath = ""; contentTypeNFO = nil; contentTypeVisualScore = nil; effectiveSourceProfile = nil; effectiveSourceAnalyzing = false; preScaleActiveLabel = ""; preFPSActiveLabel = ""; srEffectActive = false; fiEffectActive = false; activeFIDisplayTag = ""; subtitleDiscoveryTask?.cancel(); subtitleDiscoveryTask = nil; introOutroTask?.cancel(); introOutroTask = nil; introOutroRequestKey = ""; chapterAnalysisTask?.cancel(); chapterAnalysisTask = nil; chapterWriteTask?.cancel(); chapterWriteTask = nil; folderBatchTask?.cancel(); folderBatchTask = nil; folderBatchBusy = false; folderBatchPaused = false; folderBatchETA = ""; folderBatchItems = []; ManagedProcessRunner.terminateAll(); chapterAnalysisKey = ""; chapterAnalysisBusy = false; chapterWriteBusy = false; chapterAnalysisProgress = 0; chapterAnalysisEngineUsed = .native; chapterAnalysisAccuracyUsed = .balanced; chapterAnalysisStatus = ""; generatedChapters = []; chapterSummaries = [:]; tagRecommendationTask?.cancel(); tagRecommendationTask = nil; tagRecommendationKey = ""; tagRecommendationBusy = false; tagRecommendationProgress = 0; tagRecommendationEngineUsed = .native; tagRecommendationStatus = ""; recommendedTags = []; recommendedTagOverview = ""; selectedRecommendedTags = []; skipSegments = []; dismissedSkipSegmentIDs = []; autoSkippedSegmentIDs = []; mediaSwitch = MediaSwitchPresentation(); playbackGeometry.reset(); windowLifecycle.resetTransientState(); savePosition(isStopping: true); playbackActivity = .idle; resumeNotice = PlaybackResumeNotice(); resumedFrom = nil; remotePlaybackContext = nil; activeMediaServerPlayback = nil; mediaServerQueueMetadata.removeAll(); onMediaServerProgressUpdate = nil; networkResumeStatus = ""; localPreparationTask?.cancel(); localPreparationTask = nil; localMemoryContext = nil; networkBuffering = false; networkReconnecting = false; networkRetryAvailable = false; networkRetryAttempt = 0; remoteMetadataDeferred = false; metadataContinuity = PlaybackContinuityGate(); performanceContinuity = PlaybackContinuityGate(); remoteResolution?.cancel(); remoteResolution = nil; remoteEntries.removeAll(); pendingRemote = nil; streamResolving = false; streamResolveMessage = ""; pendingStreamChapters = nil; Task { await remoteMetadata.clear() }; mediaTitleNotice = MediaTitleNotice(); transportTitleHovered = false; transportTitle = ""; transportArtworkTask?.cancel(); transportArtworkTask = nil; transportArtworkPath = ""; transportArtwork = nil; mediaOpening = false; pendingNetwork = nil; showNetworkSheet = false; recordingMetrics = false; recordedMetricsSamples = 0; audioArtwork.clear(); audioOnly = false; hasMotionVideo = false; audioArtist = ""; audioAlbum = ""; cancelScrubbing(); seekPreviewTask?.cancel(); seekPreviewTask = nil; frameActions.close(); liveCaptions.stop(); liveCaptionPlacement = "off"; secondarySubtitleID = "no"; queuePopover = false; quickSettings = false; cancelFolderScan(); queueDateTask?.cancel(); customQueueOrder = []; queueDates = [:]; queueMembership = ""; queueDateMembership = ""; queueOrderRequest = ""; deferredSnapshot = nil; windowModes.prepareForShutdown(self); savePosition(); session?.shutdown(); fileDialogs.shutdown(); windowModes.resetAfterClose(self); session = nil; lastDecoderOption = ""; colorProfileTask?.cancel(); cachedPlaylist = nil; cachedChapters = nil; telemetry.reset(); timeline.reset(); enhancementWarming = false; loaded = false; adaptiveLightGlass = false; muted = false; queue = []; chapters = []; queueIndex = -1; path = ""; title = PlayerIdentity.displayName; paused = true; audioTracks = []; subtitles = []; audioID = "no"; subtitleID = "no"; srStatus = "Off"; fiStatus = "Off"; error = ""; skipResumePath = nil; lastAutoProfileKey = ""; lastAudioDeviceKey = ""; autoProfileSummary = ""; animeClassificationOverride = .auto; detectedAnimeResult = .none; lastPlan = ""; fileEpoch = ""; menuState.sync(from: self); nowPlaying.clear() }
 }
 private extension String { var nonempty: String? { isEmpty ? nil : self } }
 

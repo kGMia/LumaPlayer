@@ -98,15 +98,23 @@ enum PlaybackActivity: String {
         default: rawValue
         }
     }
-    func progressMessage(paused: Bool, retryAttempt: Int) -> String? {
+    func progressMessage(paused: Bool, retryAttempt: Int, bufferingPercent: Double? = nil, cachedSeconds: Double? = nil) -> String? {
         switch self {
-        case .opening: "Opening media…"
-        case .starting: "Preparing playback…"
-        case .reconnecting: retryAttempt > 0 ? "Reconnecting · attempt \(retryAttempt) of 2…" : "Reconnecting network media…"
-        case .buffering: "Buffering media…"
-        case .warming: paused ? "Preparing enhancement · staying paused" : "Preparing enhancement…"
+        case .opening: return "Opening media…"
+        case .starting: return "Preparing playback…"
+        case .reconnecting: return retryAttempt > 0 ? "Reconnecting · attempt \(retryAttempt) of 2…" : "Reconnecting network media…"
+        case .buffering:
+            var parts: [String] = []
+            if let pct = bufferingPercent, pct.isFinite, pct >= 0 {
+                parts.append("\(min(100, Int(pct.rounded())))%")
+            }
+            if let cached = cachedSeconds, cached.isFinite, cached >= 0.1 {
+                parts.append(String(format: "%.1fs cached", cached))
+            }
+            return parts.isEmpty ? "Buffering media…" : "Buffering · " + parts.joined(separator: " · ")
+        case .warming: return paused ? "Preparing enhancement · staying paused" : "Preparing enhancement…"
         // Seeking retains the timeline's delayed indication; short seeks do not flash.
-        default: nil
+        default: return nil
         }
     }
 }

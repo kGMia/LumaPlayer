@@ -80,7 +80,7 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     uint64_t _lastRenders;
     double _lastTime,_lastSpeed;
     NSArray *_filters;
-    NSString *_shader;
+    NSArray<NSString *> *_shaders;
     NSDictionary *_rifePerformanceState;
     uint64_t _rifeTierCommands;
     uint64_t _filterRebuildSeeks;
@@ -104,7 +104,7 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     dispatch_source_t _interactionTimer;
     NSString *_scrubPath, *_splitPath;
     BOOL _scrubResume, _scrubDirty, _splitDirty, _interactionWaiting;
-    double _scrubTarget, _splitTarget, _interactionIssuedAt, _interactionLastDispatch;
+    double _scrubTarget, _splitTarget, _lastShaderSplit, _interactionIssuedAt, _interactionLastDispatch;
     double _splitUpdatedAt, _splitPendingSince;
     uint64_t _splitRefreshSeeks;
     _Atomic(uint64_t) _splitGeneration;
@@ -115,6 +115,9 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     NSString *_cropRatio;
     NSArray<NSString *> *_audioFilters;
     NSString *_activeRendererBackend;
+    BOOL _luminanceSamplingEnabled;
+    double _gpuNextLuminance;
+    double _lastLuminanceSampleTime;
 }
 - (NSString *)activeRendererBackend {
     return _activeRendererBackend ?: @"opengl";
@@ -196,6 +199,9 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     _observed=[NSMutableDictionary dictionary];
     _preferredAudioDevice=@"auto";
     _activeRendererBackend=@"opengl";
+    _gpuNextLuminance=NAN;
+    _lastLuminanceSampleTime=0;
+    _lastShaderSplit=-1.0;
     NSArray *args=NSProcessInfo.processInfo.arguments;
     NSUInteger log=[args indexOfObject:@"--metrics"];
     if(log!=NSNotFound&&log+1<args.count){int fd=open([args[log+1] fileSystemRepresentation],O_WRONLY|O_CREAT|O_EXCL,0600);if(fd>=0){_metrics=[[NSFileHandle alloc]initWithFileDescriptor:fd closeOnDealloc:YES];_metricsPath=[args[log+1] copy];_metricsSamples=0;}}
@@ -450,17 +456,46 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     _splitDirty=NO;
     if (![[self property:@"path"] isEqual:_splitPath]) return NO;
     id filters=[self property:@"vf"];
-    if ([filters isKindOfClass:NSArray.class]) for (NSDictionary *filter in filters) {
-        NSString *label = filter[@"label"];
-        BOOL isSRFilter = [label isEqual:@"iive-sr"] &&
-            ([filter[@"name"] isEqual:@"iive-fsrcnnx"] || [filter[@"name"] isEqual:@"iive-apple"]);
-        BOOL isFusedFI = [label isEqual:@"iive-fi"] && [filter[@"name"] isEqual:@"iive-apple"];
-        if (isSRFilter || isFusedFI) {
-            id metadata=[self property:[@"vf-metadata/" stringByAppendingString:label]];
-            if (isFusedFI && (![metadata isKindOfClass:NSDictionary.class] || ![metadata[@"fused_sr"] isEqual:@"yes"])) continue;
-            id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
-            if ([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005) return NO;
-            return [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
+    // Pass 1: SR split (standalone iive-sr or fused iive-fi with fused_sr == yes)
+    if ([filters isKindOfClass:NSArray.class]) {
+        for (NSDictionary *filter in filters) {
+            NSString *label = filter[@"label"];
+            BOOL isSRFilter = [label isEqual:@"iive-sr"] &&
+                ([filter[@"name"] isEqual:@"iive-fsrcnnx"] || [filter[@"name"] isEqual:@"iive-apple"]);
+            BOOL isFusedFI = [label isEqual:@"iive-fi"] && [filter[@"name"] isEqual:@"iive-apple"];
+            if (isSRFilter || isFusedFI) {
+                id metadata=[self property:[@"vf-metadata/" stringByAppendingString:label]];
+                if (isFusedFI && (![metadata isKindOfClass:NSDictionary.class] || ![metadata[@"fused_sr"] isEqual:@"yes"])) continue;
+                id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
+                if ([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005) return NO;
+                return [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
+            }
+        }
+    }
+    // Pass 1b: GLSL SR shader chain split (e.g. Anime Fidelity / Restoration + CfL on vo=gpu-next and vo=gpu)
+    if (iiveShadersSupportSplit(_shaders)) {
+        if (fabs(_lastShaderSplit - _splitTarget) < 0.0005) return NO;
+        NSString *opt = _splitTarget > 0.0005
+            ? [NSString stringWithFormat:@"split_ratio=%.4f", _splitTarget]
+            : @"split_ratio=0.0";
+        if ([self send:@[@"set", @"glsl-shader-opts", opt]] >= 0) {
+            _lastShaderSplit = _splitTarget;
+            // Both vo=gpu-next and vo=gpu redraw immediately on glsl-shader-opts changes without a paused exact seek.
+            return NO;
+        }
+    }
+    // Pass 2: Standalone FI split (Apple Optical Flow or RIFE)
+    if ([filters isKindOfClass:NSArray.class]) {
+        for (NSDictionary *filter in filters) {
+            NSString *label = filter[@"label"];
+            BOOL isStandaloneFI = ([label isEqual:@"iive-fi"] && [filter[@"name"] isEqual:@"iive-apple"]) ||
+                ([label isEqual:@"iive-rife"] && [filter[@"name"] isEqual:@"iive-rife"]);
+            if (isStandaloneFI) {
+                id metadata=[self property:[@"vf-metadata/" stringByAppendingString:label]];
+                id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
+                if ([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005) return NO;
+                return [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
+            }
         }
     }
     return NO;
@@ -478,8 +513,9 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
         [[self property:@"seeking"] boolValue]) return;
     // Paused filters cannot redraw by themselves: every refresh re-decodes a
     // frame. Wait for a brief pointer rest, but retain bounded visual feedback
-    // during a long drag. Scrubbing/final seeks already refresh the filter.
-    if (_splitDirty && !_scrubPath && [[self property:@"pause"] boolValue] &&
+    // during a long drag. GLSL shader uniforms redraw directly without re-decoding.
+    BOOL isShaderSplitTarget = iiveShadersSupportSplit(_shaders);
+    if (_splitDirty && !isShaderSplitTarget && !_scrubPath && [[self property:@"pause"] boolValue] &&
         now-_splitUpdatedAt<0.18 && now-_splitPendingSince<0.6) return;
     BOOL splitChanged=[self applyPendingSplit];
     if (splitChanged) _interactionLastDispatch=now;
@@ -1062,18 +1098,34 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
         self->_observed[@"af"]=[self property:@"af"];
     });
 }
+static BOOL iiveShadersSupportSplit(NSArray<NSString *> *shaders) {
+    for (NSString *path in shaders) {
+        if ([path containsString:@"IIVE_Anime_LineArt"] ||
+            [path containsString:@"IIVE_Anime_Fidelity"] ||
+            [path containsString:@"IIVE_CfL_Chroma"] ||
+            [path containsString:@"IIVE_Anime_Color_Restore"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(NSString *)shader {
-    [self applyFilters:filters shader:shader expectedEpoch:0];
+    [self applyFilters:filters shaders:(shader.length ? @[shader] : @[]) expectedEpoch:0];
 }
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(NSString *)shader expectedEpoch:(uint64_t)epoch {
+    [self applyFilters:filters shaders:(shader.length ? @[shader] : @[]) expectedEpoch:epoch];
+}
+- (void)applyFilters:(NSArray<NSString *> *)filters shaders:(NSArray<NSString *> *)shaders expectedEpoch:(uint64_t)epoch {
     if(_closed)return;
+    NSArray<NSString *> *shaderList = [shaders copy] ?: @[];
     dispatch_async(_queue,^{
         // Ignore stale filter plans arriving from an earlier media epoch or while
         // unloading/opening a new file; PlayerModel re-evaluates once parameters arrive.
         if(!self->_mpv || !self->_fileLoaded || (epoch > 0 && self->_mediaEpoch != epoch))return;
         self->_error=nil;
+        NSArray<NSString *> *prevShaders = self->_shaders ?: @[];
         BOOL changed=![self->_filters isEqual:filters];
-        BOOL shaderChanged=![self->_shader isEqual:shader]&&(shader||self->_shader);
+        BOOL shaderChanged=![prevShaders isEqualToArray:shaderList];
         BOOL firstPlan=self->_fileLoaded && self->_switchTiming.epoch && !self->_switchTiming.plan_seen;
         if(firstPlan) {
             self->_switchTiming.plan_seen=true;self->_switchTiming.plan_changed=changed||shaderChanged;
@@ -1124,10 +1176,25 @@ static BOOL retagPNGWithColorSpace(NSString *path, CFStringRef colorSpaceName) {
                 if([pts isKindOfClass:NSNumber.class] && [self send:@[@"seek",[pts stringValue],@"absolute+exact"]]>=0)self->_filterRebuildSeeks++;
             }
         }
-        if(![self->_shader isEqual:shader] && (shader || self->_shader)) {
-            if(self->_shader)[self send:@[@"change-list",@"glsl-shaders",@"remove",self->_shader]];
-            if(shader)[self send:@[@"change-list",@"glsl-shaders",@"append",shader]];
-            self->_shader=[shader copy];
+        if(shaderChanged) {
+            // Single atomic property update avoids triggering 3 consecutive vo_gpu_next shader rebuilds
+            // (clr + append + append) while playback is running on the mpv core thread.
+            NSString *joinedShaders = shaderList.count ? [shaderList componentsJoinedByString:@":"] : @"";
+            [self send:@[@"set",@"glsl-shaders",joinedShaders]];
+            self->_shaders=shaderList;
+            self->_lastShaderSplit=-1.0;
+            if(iiveShadersSupportSplit(shaderList)) {
+                BOOL sameSplitPath = self->_splitPath.length && [[self property:@"path"] isEqual:self->_splitPath];
+                double initialRatio = (sameSplitPath && self->_splitTarget > 0.0005) ? self->_splitTarget : 0.0;
+                NSString *opt = initialRatio > 0.0005
+                    ? [NSString stringWithFormat:@"split_ratio=%.4f", initialRatio]
+                    : @"split_ratio=0.0";
+                if ([self send:@[@"set",@"glsl-shader-opts",opt]] >= 0) {
+                    self->_lastShaderSplit = initialRatio;
+                }
+            } else {
+                [self send:@[@"set",@"glsl-shader-opts",@""]];
+            }
         }
     });
 }
@@ -1187,6 +1254,56 @@ static NSArray *sanitizedFilterList(id rawVF) {
         if(!self->_metrics){self->_resources=nil;self->_resourceTime=0;}
         self->_bitrates=nil;
     });
+}
+- (void)setLuminanceSamplingEnabled:(BOOL)enabled {
+    dispatch_async(_queue,^{
+        if(self->_luminanceSamplingEnabled==enabled)return;
+        self->_luminanceSamplingEnabled=enabled;
+        if(!enabled){self->_gpuNextLuminance=NAN;self->_lastLuminanceSampleTime=0;}
+    });
+}
+- (double)sampleGPUNextLuminance {
+    if(!_mpv)return NAN;
+    mpv_node args[3];
+    args[0].format=MPV_FORMAT_STRING;args[0].u.string="screenshot-raw";
+    args[1].format=MPV_FORMAT_STRING;args[1].u.string="scaled";
+    args[2].format=MPV_FORMAT_STRING;args[2].u.string="bgr0";
+    mpv_node_list list={.num=3,.values=args,.keys=NULL};
+    mpv_node cmd={.format=MPV_FORMAT_NODE_ARRAY,.u.list=&list};
+    mpv_node res={0};
+    if(mpv_command_node(_mpv,&cmd,&res)<0)return NAN;
+    double luma=NAN;
+    if(res.format==MPV_FORMAT_NODE_MAP&&res.u.list){
+        int64_t w=0,h=0,stride=0;
+        const uint8_t *bytes=NULL;size_t size=0;
+        for(int i=0;i<res.u.list->num;i++){
+            const char *k=res.u.list->keys[i];
+            mpv_node *v=&res.u.list->values[i];
+            if(!k)continue;
+            if(!strcmp(k,"w")&&v->format==MPV_FORMAT_INT64)w=v->u.int64;
+            else if(!strcmp(k,"h")&&v->format==MPV_FORMAT_INT64)h=v->u.int64;
+            else if(!strcmp(k,"stride")&&v->format==MPV_FORMAT_INT64)stride=v->u.int64;
+            else if(!strcmp(k,"data")&&v->format==MPV_FORMAT_BYTE_ARRAY&&v->u.ba){bytes=v->u.ba->data;size=v->u.ba->size;}
+        }
+        if(bytes&&w>0&&h>0&&stride>=w*4&&(size_t)stride*(size_t)h<=size){
+            double sum=0;int count=0;
+            const int gx=16,gy=9;
+            for(int j=0;j<gy;j++){
+                int64_t y=(int64_t)((0.10+0.80*(double)j/(double)(gy-1))*(double)(h-1));
+                const uint8_t *row=bytes+(size_t)y*(size_t)stride;
+                for(int i=0;i<gx;i++){
+                    int64_t x=(int64_t)((0.10+0.80*(double)i/(double)(gx-1))*(double)(w-1));
+                    const uint8_t *px=row+(size_t)x*4;
+                    double b=(double)px[0],g=(double)px[1],r=(double)px[2];
+                    sum+=(0.2126*r+0.7152*g+0.0722*b)/255.0;
+                    count++;
+                }
+            }
+            if(count>0)luma=sum/(double)count;
+        }
+    }
+    mpv_free_node_contents(&res);
+    return luma;
 }
 - (NSDictionary *)resourceSnapshot {
     if(!_detailedTelemetry && !_metrics)return @{};
@@ -1434,6 +1551,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
             }
             _fileLoaded=NO;_mediaStarted=NO;_mediaOpening=(e->event_id==MPV_EVENT_START_FILE);
             _requestedResumePosition=0;_confirmedResumePosition=0;
+            _gpuNextLuminance=NAN;_lastLuminanceSampleTime=0;
             if(_mediaOpening){
                 if(![[self property:@"path"] isEqual:_recoveryKey])[self cancelRemoteRecovery];
                 if(_switchTiming.epoch) {
@@ -1586,14 +1704,33 @@ static NSArray *sanitizedFilterList(id rawVF) {
         if([track[@"type"] isEqual:@"video"] && [track[@"selected"] boolValue] && track[@"dolby-vision-profile"])dovi=YES;
     NSDictionary *color=[s[@"video-params"] isKindOfClass:NSDictionary.class]?s[@"video-params"]:@{};
     dovi |= [color[@"colormatrix"] isEqual:@"dolbyvision"];
-    id passes=(_shader || dovi)?[self property:@"vo-passes"]:nil;
+    id passes=(_shaders.count > 0 || dovi)?[self property:@"vo-passes"]:nil;
     // Pass descriptions prove shader execution; omit large GPU sample histories.
     NSMutableArray *descriptions=[NSMutableArray array];
     if([passes isKindOfClass:NSDictionary.class])for(NSString *kind in @[@"fresh",@"redraw"])
         for(NSDictionary *pass in passes[kind])if(pass[@"desc"])[descriptions addObject:pass[@"desc"]];
     s[@"vo-passes"]=descriptions;
     NSSize viewport=[_view pixelSize];s[@"viewport-width"]=@(viewport.width);s[@"viewport-height"]=@(viewport.height);
-    double luminance=[_view presentationLuminance];s[@"presentation-luminance"]=isfinite(luminance)?@(luminance):NSNull.null;
+    BOOL isGPUNext = [_activeRendererBackend isEqualToString:@"gpu-next-metal"];
+    double luminance = NAN;
+    if (isGPUNext) {
+        BOOL isSeeking = [s[@"seeking"] isKindOfClass:NSNumber.class] && [s[@"seeking"] boolValue];
+        BOOL isPausedNow = [s[@"pause"] isKindOfClass:NSNumber.class] && [s[@"pause"] boolValue];
+        double sampleNow = NSProcessInfo.processInfo.systemUptime;
+        if (_luminanceSamplingEnabled && _fileLoaded && _mediaStarted && !isSeeking &&
+            (!isfinite(_gpuNextLuminance) || (!isPausedNow && sampleNow - _lastLuminanceSampleTime >= 2.0))) {
+            double sampled = [self sampleGPUNextLuminance];
+            if (isfinite(sampled)) {
+                _gpuNextLuminance = sampled;
+                _lastLuminanceSampleTime = sampleNow;
+            }
+        }
+        luminance = _luminanceSamplingEnabled ? _gpuNextLuminance : NAN;
+    } else {
+        luminance = [_view presentationLuminance];
+    }
+    s[@"presentation-luminance"]=isfinite(luminance)?@(luminance):NSNull.null;
+    s[@"shader-split-ratio"]=@(_lastShaderSplit >= 0.0 ? _lastShaderSplit : 0.0);
     double speed=[s[@"speed"] isKindOfClass:NSNumber.class]?[s[@"speed"] doubleValue]:1;
     if(speed!=_lastSpeed) {
         id filters=s[@"vf"];
@@ -1611,7 +1748,6 @@ static NSArray *sanitizedFilterList(id rawVF) {
     s[@"iive-filter-rebuild-seeks"]=@(_filterRebuildSeeks);
     s[@"metrics-schema"]=@2;
     if (_nativePlaybackMetrics) s[@"native-playback"]=_nativePlaybackMetrics;
-    BOOL isGPUNext = [_activeRendererBackend isEqualToString:@"gpu-next-metal"];
     s[@"active-renderer"] = _activeRendererBackend ?: @"opengl";
     s[@"render-callback-fps"] = isGPUNext ? (s[@"estimated-vf-fps"] ?: NSNull.null) : (_lastTime?@((renders-_lastRenders)/(now-_lastTime)):NSNull.null);
     s[@"monotonic_s"]=@(now);s[@"display-fps"]=isGPUNext?[self property:@"display-fps"]:NSNull.null;s[@"error"]=_error?:@"";

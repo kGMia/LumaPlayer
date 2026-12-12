@@ -402,6 +402,91 @@ done:
     return result;
 }
 
+- (nullable IIVELocalPreviewFrame *)readKeyframePath:(NSString *)path seconds:(double)seconds {
+    if (atomic_load(&_budget.canceled) || !isfinite(seconds) || seconds < 0 || seconds > 1e9 ||
+        ![path hasPrefix:@"/"] || ![supportedPreviewExtensions() containsObject:path.pathExtension.lowercaseString]) {
+        return nil;
+    }
+    struct stat stamp;
+    if (stat(path.fileSystemRepresentation, &stamp) || !S_ISREG(stamp.st_mode)) return nil;
+    _budget.deadline = av_gettime_relative() + 1500000;
+    if (![self openPath:path stamp:stamp]) return nil;
+
+    AVStream *stream = _format->streams[_stream];
+    double start = _format->start_time != AV_NOPTS_VALUE ? (double)_format->start_time / AV_TIME_BASE :
+        stream->start_time != AV_NOPTS_VALUE ? stream->start_time * av_q2d(stream->time_base) : 0;
+    double target = (seconds + start) / av_q2d(stream->time_base);
+    if (!isfinite(target) || target >= 0x1p63 || target <= -0x1p63) {
+        [self close];
+        return nil;
+    }
+    if (av_seek_frame(_format, _stream, (int64_t)floor(target), AVSEEK_FLAG_BACKWARD) < 0) {
+        [self close];
+        return nil;
+    }
+    enum AVDiscard prevDiscard = _decoder->skip_frame;
+    _decoder->skip_frame = AVDISCARD_NONKEY;
+    avcodec_flush_buffers(_decoder);
+
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    IIVELocalPreviewFrame *result = nil;
+    bool eof = false;
+    bool sentKeyframe = false;
+    if (!packet || !frame) goto done;
+
+    for (int count = 0; count < 512 && !interrupted(&_budget); count++) {
+        int status = avcodec_receive_frame(_decoder, frame);
+        if (status == 0) {
+            int64_t pts = frame->best_effort_timestamp;
+            double actual = pts == AV_NOPTS_VALUE ? seconds : (pts * av_q2d(stream->time_base) - start);
+            if (!isfinite(actual) || actual < 0) actual = seconds;
+            result = [self imageFromFrame:frame seconds:actual];
+            break;
+        }
+        if (status != AVERROR(EAGAIN) || eof) break;
+        if (sentKeyframe) {
+            eof = true;
+            avcodec_send_packet(_decoder, NULL);
+            continue;
+        }
+        int read = av_read_frame(_format, packet);
+        if (read < 0) {
+            eof = true;
+            if (read == AVERROR_EOF) {
+                avcodec_send_packet(_decoder, NULL);
+            } else {
+                break;
+            }
+        } else if (packet->stream_index == _stream) {
+            if ((packet->flags & AV_PKT_FLAG_KEY) != 0) {
+                if (avcodec_send_packet(_decoder, packet) < 0) {
+                    av_packet_unref(packet);
+                    break;
+                }
+                sentKeyframe = true;
+            }
+        }
+        av_packet_unref(packet);
+    }
+
+done:
+    if (_decoder) {
+        if (eof) {
+            avcodec_flush_buffers(_decoder);
+        }
+        _decoder->skip_frame = prevDiscard;
+    }
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    if (interrupted(&_budget)) {
+        [self close];
+        return nil;
+    }
+    if (!result) [self close];
+    return result;
+}
+
 + (BOOL)probeVideoDimensionsForPath:(NSString *)path width:(int32_t *)outWidth height:(int32_t *)outHeight {
     if (!path || ![path hasPrefix:@"/"] || !outWidth || !outHeight) return NO;
     *outWidth = 0;
@@ -443,5 +528,48 @@ done:
     avformat_close_input(&fmt);
     avio_closep(&io);
     return ok;
+}
+
++ (double)probeVideoDurationForPath:(NSString *)path {
+    if (!path || ![path hasPrefix:@"/"]) return 0;
+    struct LocalBudget budget = { .canceled = false, .deadline = av_gettime_relative() + 600000 };
+    AVFormatContext *fmt = avformat_alloc_context();
+    if (!fmt) return 0;
+    fmt->interrupt_callback = (AVIOInterruptCB){ interrupted, &budget };
+    fmt->io_open = blockNested;
+    fmt->probesize = 512 * 1024;
+    fmt->max_analyze_duration = AV_TIME_BASE / 2;
+    fmt->max_streams = 64;
+
+    AVIOContext *io = NULL;
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    int rc = avio_open2(&io, path.fileSystemRepresentation, AVIO_FLAG_READ, &fmt->interrupt_callback, &opts);
+    av_dict_free(&opts);
+    if (rc < 0) {
+        avformat_free_context(fmt);
+        return 0;
+    }
+    fmt->pb = io;
+    fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    double duration = 0;
+    if (avformat_open_input(&fmt, NULL, NULL, NULL) == 0 && avformat_find_stream_info(fmt, NULL) >= 0) {
+        if (fmt->duration != AV_NOPTS_VALUE && fmt->duration > 0) {
+            duration = (double)fmt->duration / (double)AV_TIME_BASE;
+        } else {
+            for (unsigned i = 0; i < fmt->nb_streams; i++) {
+                AVStream *s = fmt->streams[i];
+                if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    !(s->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+                    s->duration != AV_NOPTS_VALUE && s->duration > 0) {
+                    duration = (double)s->duration * av_q2d(s->time_base);
+                    break;
+                }
+            }
+        }
+    }
+    avformat_close_input(&fmt);
+    avio_closep(&io);
+    return (isfinite(duration) && duration > 0) ? duration : 0;
 }
 @end

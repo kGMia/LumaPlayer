@@ -18,12 +18,16 @@
 		51884C100DF3FADA159B3E90 /* native/Player/Modern/PlayerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6BF5CC668F606533FB14A64 /* native/Player/Modern/PlayerModel.swift */; };
 		01ED4CEEDD664DECB276F5D1 /* native/Player/Modern/PlayerModel+BackgroundTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 621DDFFAF4F549D08E866E8B /* native/Player/Modern/PlayerModel+BackgroundTasks.swift */; };
 		7502E9C474DF461780132F22 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9816C40BDC14EFD99111488 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift */; };
+		BBCB5B1482A4140E244D8875 /* native/Player/Modern/PlayerEnhancementPlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73777AD3CC395F4CC7965651 /* native/Player/Modern/PlayerEnhancementPlanner.swift */; };
 		51884C110DF3FADA159B3E90 /* native/Player/Modern/SubtitleAppearanceController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6BF5CC768F606533FB14A64 /* native/Player/Modern/SubtitleAppearanceController.swift */; };
 		51884C120DF3FADA159B3E90 /* native/Player/Modern/PlayerMetricsRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6BF5CC868F606533FB14A64 /* native/Player/Modern/PlayerMetricsRecorder.swift */; };
 		56B1EFC802D3F819DAE84731 /* native/Player/Modern/PlayerActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 385A47236B082713895832C6 /* native/Player/Modern/PlayerActions.swift */; };
 		5DEA813684223A6679FB6B7D /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 5125EB623B0CBE798809C250 /* AppIcon.icon */; };
 		97203CFE3080D7A600F8B35C /* FrameActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97203CFD3080D7A600F8B35C /* FrameActions.swift */; };
 		97203D003080D7DE00F8B35C /* ChapterTrack.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97203CFF3080D7DE00F8B35C /* ChapterTrack.swift */; };
+		A1B2C3D40000000200F8B35C /* ChapterIntroOutro.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000100F8B35C /* ChapterIntroOutro.swift */; };
+		A1B2C3D40000000400F8B35C /* ChapterTagRecommender.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000300F8B35C /* ChapterTagRecommender.swift */; };
+		A1B2C3D40000000600F8B35C /* MediaLibraryIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000500F8B35C /* MediaLibraryIndex.swift */; };
 		97203D023080F60C00F8B35C /* PlayerTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97203D013080F60C00F8B35C /* PlayerTimeline.swift */; };
 		97203D0430811BB900F8B35C /* FFmpegPreviewDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97203D0330811BB900F8B35C /* FFmpegPreviewDecoder.swift */; };
 		97203D0630811CFE00F8B35C /* TimelinePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97203D0530811CFE00F8B35C /* TimelinePreview.swift */; };
@@ -110,6 +114,9 @@
 		77714BB2E50B448C74A642AF /* native/AppleBackend/AppleBackend.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = native/AppleBackend/AppleBackend.m; sourceTree = SOURCE_ROOT; };
 		97203CFD3080D7A600F8B35C /* FrameActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameActions.swift; sourceTree = "<group>"; };
 		97203CFF3080D7DE00F8B35C /* ChapterTrack.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterTrack.swift; sourceTree = "<group>"; };
+		A1B2C3D40000000100F8B35C /* ChapterIntroOutro.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterIntroOutro.swift; sourceTree = "<group>"; };
+		A1B2C3D40000000300F8B35C /* ChapterTagRecommender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChapterTagRecommender.swift; sourceTree = "<group>"; };
+		A1B2C3D40000000500F8B35C /* MediaLibraryIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaLibraryIndex.swift; sourceTree = "<group>"; };
 		97203D013080F60C00F8B35C /* PlayerTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerTimeline.swift; sourceTree = "<group>"; };
 		97203D0330811BB900F8B35C /* FFmpegPreviewDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FFmpegPreviewDecoder.swift; sourceTree = "<group>"; };
 		97203D0530811CFE00F8B35C /* TimelinePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelinePreview.swift; sourceTree = "<group>"; };
@@ -135,6 +142,7 @@
 		B6BF5CC668F606533FB14A64 /* native/Player/Modern/PlayerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/PlayerModel.swift; sourceTree = SOURCE_ROOT; };
 		621DDFFAF4F549D08E866E8B /* native/Player/Modern/PlayerModel+BackgroundTasks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "native/Player/Modern/PlayerModel+BackgroundTasks.swift"; sourceTree = SOURCE_ROOT; };
 		C9816C40BDC14EFD99111488 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "native/Player/Modern/PlayerModel+MediaAnalysis.swift"; sourceTree = SOURCE_ROOT; };
+		73777AD3CC395F4CC7965651 /* native/Player/Modern/PlayerEnhancementPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/PlayerEnhancementPlanner.swift; sourceTree = SOURCE_ROOT; };
 		B6BF5CC768F606533FB14A64 /* native/Player/Modern/SubtitleAppearanceController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/SubtitleAppearanceController.swift; sourceTree = SOURCE_ROOT; };
 		B6BF5CC868F606533FB14A64 /* native/Player/Modern/PlayerMetricsRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = native/Player/Modern/PlayerMetricsRecorder.swift; sourceTree = SOURCE_ROOT; };
 		DC2B0DC8473F5AA5C36C22FC /* native/AppleBackend/IIVEApple.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = native/AppleBackend/IIVEApple.h; sourceTree = SOURCE_ROOT; };
@@ -208,6 +216,7 @@
 				B6BF5CC668F606533FB14A64 /* native/Player/Modern/PlayerModel.swift */,
 				621DDFFAF4F549D08E866E8B /* native/Player/Modern/PlayerModel+BackgroundTasks.swift */,
 				C9816C40BDC14EFD99111488 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift */,
+				73777AD3CC395F4CC7965651 /* native/Player/Modern/PlayerEnhancementPlanner.swift */,
 				B6BF5CC768F606533FB14A64 /* native/Player/Modern/SubtitleAppearanceController.swift */,
 				B6BF5CC868F606533FB14A64 /* native/Player/Modern/PlayerMetricsRecorder.swift */,
 				B2FB248D2E264EE3289F3C24 /* native/Player/Modern/PlayerView.swift */,
@@ -263,6 +272,9 @@
 				EF5240000000000000000001 /* PlaybackPreferences.swift */,
 				EF5230000000000000000051 /* PlaybackShortcutPolicy.swift */,
 				97203CFF3080D7DE00F8B35C /* ChapterTrack.swift */,
+				A1B2C3D40000000100F8B35C /* ChapterIntroOutro.swift */,
+				A1B2C3D40000000300F8B35C /* ChapterTagRecommender.swift */,
+				A1B2C3D40000000500F8B35C /* MediaLibraryIndex.swift */,
 				97203D013080F60C00F8B35C /* PlayerTimeline.swift */,
 				97203D0330811BB900F8B35C /* FFmpegPreviewDecoder.swift */,
 				97203D0530811CFE00F8B35C /* TimelinePreview.swift */,
@@ -446,6 +458,7 @@
 				51884C100DF3FADA159B3E90 /* native/Player/Modern/PlayerModel.swift in Sources */,
 				01ED4CEEDD664DECB276F5D1 /* native/Player/Modern/PlayerModel+BackgroundTasks.swift in Sources */,
 				7502E9C474DF461780132F22 /* native/Player/Modern/PlayerModel+MediaAnalysis.swift in Sources */,
+				BBCB5B1482A4140E244D8875 /* native/Player/Modern/PlayerEnhancementPlanner.swift in Sources */,
 				51884C110DF3FADA159B3E90 /* native/Player/Modern/SubtitleAppearanceController.swift in Sources */,
 				51884C120DF3FADA159B3E90 /* native/Player/Modern/PlayerMetricsRecorder.swift in Sources */,
 				BED47C832246A6EC50FAE9FD /* native/Player/Modern/PlayerView.swift in Sources */,
@@ -454,6 +467,9 @@
 				CA08A6277DD72FEC79E39DC5 /* native/Player/VideoView.m in Sources */,
 				F41C15439C2C95B1AC0713B2 /* native/Player/Experimental/IIVEEDRBridge.m in Sources */,
 				97203D003080D7DE00F8B35C /* ChapterTrack.swift in Sources */,
+				A1B2C3D40000000200F8B35C /* ChapterIntroOutro.swift in Sources */,
+				A1B2C3D40000000400F8B35C /* ChapterTagRecommender.swift in Sources */,
+				A1B2C3D40000000600F8B35C /* MediaLibraryIndex.swift in Sources */,
 			);
 		};
 /* End PBXSourcesBuildPhase section */
@@ -585,6 +601,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 0.4.0;
 				OTHER_LDFLAGS = (
+					"-lsqlite3",
 					"-lavformat",
 					"-lavcodec",
 					"-lavutil",
@@ -669,6 +686,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 0.4.0;
 				OTHER_LDFLAGS = (
+					"-lsqlite3",
 					"-lavformat",
 					"-lavcodec",
 					"-lavutil",
