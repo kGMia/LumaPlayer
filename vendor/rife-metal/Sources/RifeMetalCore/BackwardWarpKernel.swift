@@ -124,6 +124,7 @@ public final class BackwardWarpKernel {
 /// Compiles and exposes the BGRA↔RGB conversion kernels and supporting helpers.
 public final class ConversionKernels {
     public let accumulateFlowMask: MTLComputePipelineState
+    public let reprojectFlowMask: MTLComputePipelineState
     public let blendToNV12: MTLComputePipelineState
     public let blendToP010: MTLComputePipelineState
     public let finalWarpBlendToNV12: MTLComputePipelineState
@@ -185,6 +186,8 @@ public final class ConversionKernels {
         let finalNV12 = try loadMetalFunction("rifeFinalWarpBlendToNV12", source: "NV12Output", library: library, device: device, cache: &fallbackLibraries)
         let finalP010 = try loadMetalFunction("rifeFinalWarpBlendToP010", source: "NV12Output", library: library, device: device, cache: &fallbackLibraries)
         let finalBGRA = try loadMetalFunction("rifeFinalWarpBlendToBGRA", source: "BackwardWarp", library: library, device: device, cache: &fallbackLibraries)
+        let reproject = try loadMetalFunction("rifeReprojectFlowMask", source: "BackwardWarp", library: library, device: device, cache: &fallbackLibraries)
+        self.reprojectFlowMask = try device.makeComputePipelineState(function: reproject)
         self.blendToNV12 = try device.makeComputePipelineState(function: nv12Out)
         self.blendToP010 = try device.makeComputePipelineState(function: p010Out)
         self.finalWarpBlendToNV12 = try device.makeComputePipelineState(function: finalNV12)

@@ -53,6 +53,7 @@ enum PlayerEnhancementPlanner {
         let animeOverride: AnimeClassificationOverride
         var nfo: NFOAnimeSignals? = nil
         var visualAnimeScore: Double? = nil
+        var displayRefreshHz: Double = 0
     }
 
     struct AutoProfileRecommendation {
@@ -516,11 +517,12 @@ enum PlayerEnhancementPlanner {
         let lowBitrateDeband = input.activeRendererBackend == "gpu-next-metal" && is8BitSDR &&
             ((input.videoBitrate > 0 && input.videoBitrate < 4_500_000) || isAnime)
         let highBitrateAnime = isAnime && shortSide >= 900 && (input.videoBitrate == 0 || input.videoBitrate >= 2_200_000)
-        let key = "\(input.path)|\(Int(input.rawWidth.rounded()))x\(Int(input.rawHeight.rounded()))|\(Int((input.fps * 10).rounded()))|\(input.isHDR)|\(input.isDolbyVision)|\(input.isDolbyVisionProfile8)|\(input.bitDepth)|\(isAnime)|\(highBitrateAnime)|\(input.animeOverride.rawValue)"
+        let refreshBucket = input.displayRefreshHz >= 115.0 ? 120 : (input.displayRefreshHz >= 55.0 ? 60 : 0)
+        let key = "\(input.path)|\(Int(input.rawWidth.rounded()))x\(Int(input.rawHeight.rounded()))|\(Int((input.fps * 10).rounded()))|\(input.isHDR)|\(input.isDolbyVision)|\(input.isDolbyVisionProfile8)|\(input.bitDepth)|\(isAnime)|\(highBitrateAnime)|\(input.animeOverride.rawValue)|\(refreshBucket)"
 
         let targetSR: String
         let targetFI: String
-        let targetFactor = 2
+        let targetFactor = snapFactorForDisplay(sourceFPS: input.fps, requestedFactor: 2, displayRefreshHz: input.displayRefreshHz)
         let summary: String
         let canInterpolate = !input.isDolbyVision && input.fps > 0 && input.fps <= 30.5 && (input.sdr || input.appleFIHDRSupported) && input.appleFISupported
 
@@ -578,6 +580,20 @@ enum PlayerEnhancementPlanner {
             lowBitrateDeband: lowBitrateDeband,
             animeDetection: animeResult
         )
+    }
+
+    /// Clamps requested interpolation factor to an integer rhythm that fits the active display's
+    /// refresh ceiling (e.g. prevents wasteful 30fps x 4 = 120fps on a 60Hz panel while allowing
+    /// clean 24 -> 48/96fps cadence on 120Hz ProMotion displays).
+    static func snapFactorForDisplay(sourceFPS: Double, requestedFactor: Int, displayRefreshHz: Double) -> Int {
+        guard requestedFactor >= 4, sourceFPS > 0, displayRefreshHz >= 45.0 else {
+            return max(2, requestedFactor)
+        }
+        let projected = sourceFPS * Double(requestedFactor)
+        if projected > displayRefreshHz + 4.0 {
+            return 2
+        }
+        return requestedFactor
     }
 
     // MARK: - Dynamic MetalFX Scale Quantization & Formatting

@@ -546,11 +546,13 @@ struct EnhancementInspector: View {
                     let decimated = fiMeta["decimated_frames"] ?? "0"
                     row("FI temporal events", "Cuts \(cuts) · Flash \(flashes) · Mixed \(mixed) · Drop \(decimated)")
                     if let nf = fiMeta["noise_floor"] {
-                        if let grad = fiMeta["grad_orient_diff"] {
-                            row("FI noise floor", "\(nf) · Grad Δ \(grad)")
-                        } else {
-                            row("FI noise floor", nf)
-                        }
+                        let debandActive = model.mpvDebandEnabled || (model.lastAutoDebandValue ?? false)
+                        let parts = [
+                            nf,
+                            fiMeta["grad_orient_diff"].map { "Grad Δ \($0)" },
+                            debandActive ? "Deband \(model.currentDebandNoiseTierLabel)" : nil
+                        ].compactMap { $0 }.joined(separator: " · ")
+                        row("FI noise floor", parts)
                     }
                 }
                 if model.fi == "apple", let dupHolds = fiMeta["duplicate_holds"] {

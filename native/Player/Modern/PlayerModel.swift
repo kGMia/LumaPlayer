@@ -646,6 +646,14 @@ struct MediaTrack: Identifiable, Equatable {
     private var lastAutoProfileKey = ""
     var lastAutoDebandValue: Bool? = nil
     private var lastAppliedDebandAnimeState: Bool? = nil
+    var lastAppliedDebandNoiseTier: Int = 1
+    var currentDebandNoiseTierLabel: String {
+        switch lastAppliedDebandNoiseTier {
+        case 0: return "Clean"
+        case 2: return "Strong"
+        default: return "Balanced"
+        }
+    }
     @Published var srCompare = false {
         didSet {
             guard oldValue != srCompare else { return }
@@ -2311,6 +2319,7 @@ struct MediaTrack: Identifiable, Equatable {
         if nextPath != path || (loaded && value["media-loaded"] as? Bool != true) { frameActions.textSession.close(); savePosition(isStopping: true) }
         telemetry.update(value, visible: telemetryVisible)
         playbackPreferences.update(value)
+        if nextLoaded && !systemHDRActive { syncTemporalAdaptiveDeband(from: value) }
         if nextLoaded && !systemHDRActive {
             let rawDev = (value["audio-device"] as? String) ?? "auto"
             let devKey = normalizedAudioDeviceKey(rawDev)
@@ -2523,6 +2532,7 @@ struct MediaTrack: Identifiable, Equatable {
             lastAutoProfileKey = ""
             lastAutoDebandValue = nil
             lastAppliedDebandAnimeState = nil
+            lastAppliedDebandNoiseTier = 1
             contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil
             contentTypeAnalysisPath = ""
             contentTypeNFO = Self.makeNFOSignals(from: MediaNFOCache.shared.lookup(path).value)
@@ -2945,7 +2955,8 @@ struct MediaTrack: Identifiable, Equatable {
             bitDepth: sourceBitDepth,
             animeOverride: animeClassificationOverride,
             nfo: effectiveNFO,
-            visualAnimeScore: effectiveVisualScore
+            visualAnimeScore: effectiveVisualScore,
+            displayRefreshHz: currentDisplayRefreshHz()
         )
         guard let rec = PlayerEnhancementPlanner.recommendAutoProfile(input), rec.key != lastAutoProfileKey else { return }
         lastAutoProfileKey = rec.key

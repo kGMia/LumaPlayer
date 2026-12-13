@@ -25,24 +25,84 @@ extension PlayerModel {
     func applyDeband() {
         let activeDeband = mpvDebandEnabled || (lastAutoDebandValue ?? false)
         let isAnime = detectedAnimeResult.isAnime
+        let noiseTier = lastAppliedDebandNoiseTier // 0 = Clean, 1 = Normal, 2 = Noisy
         if isAnime {
-            // Edge-protected low-threshold debanding for 8-bit anime: clears sky/shadow banding
-            // without softening 1px ink lines or injecting heavy film grain on flat cel fills.
+            // Edge-protected low-threshold debanding for 8-bit anime, modulated by live temporal noise_floor:
+            // Clean sources preserve fine cel grain; noisy/low-bitrate sources step up threshold gently.
+            let threshold: String
+            let grain: String
+            let antiring: String
+            switch noiseTier {
+            case 0:  threshold = "26"; grain = "6";  antiring = "0.70"
+            case 2:  threshold = "44"; grain = "18"; antiring = "0.55"
+            default: threshold = "34"; grain = "12"; antiring = "0.65"
+            }
             command(["set", "deband-iterations", "2"])
-            command(["set", "deband-threshold", "34"])
+            command(["set", "deband-threshold", threshold])
             command(["set", "deband-range", "16"])
-            command(["set", "deband-grain", "12"])
-            command(["set", "scale-antiring", "0.65"])
+            command(["set", "deband-grain", grain])
+            command(["set", "scale-antiring", antiring])
             command(["set", "sigmoid-upscaling", sdr ? "yes" : "no"])
         } else {
+            let threshold: String
+            let grain: String
+            let antiring: String
+            switch noiseTier {
+            case 0:  threshold = "36"; grain = "16"; antiring = "0.55"
+            case 2:  threshold = "60"; grain = "36"; antiring = "0.42"
+            default: threshold = "48"; grain = "32"; antiring = "0.50"
+            }
             command(["set", "deband-iterations", "1"])
-            command(["set", "deband-threshold", "48"])
+            command(["set", "deband-threshold", threshold])
             command(["set", "deband-range", "16"])
-            command(["set", "deband-grain", "32"])
-            command(["set", "scale-antiring", "0.5"])
+            command(["set", "deband-grain", grain])
+            command(["set", "scale-antiring", antiring])
             command(["set", "sigmoid-upscaling", "no"])
         }
         command(["set", "deband", activeDeband ? "yes" : "no"])
+    }
+
+    /// Reads the active display's refresh rate (ProMotion / VRR ceiling) for integer cadence snapping.
+    func currentDisplayRefreshHz() -> Double {
+        if let screenHz = NSApp.keyWindow?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond,
+           screenHz > 0 {
+            return Double(screenHz)
+        }
+        if let measured = number("display-fps"), measured.isFinite, measured >= 24.0 {
+            return measured
+        }
+        return 0
+    }
+
+    /// Dynamically adapts mpv deband/antiring uniforms to live temporal noise_floor with +/-0.12 hysteresis.
+    /// Runs only when debanding is active and the quantized noise tier actually changes (zero filter rebuild).
+    func syncTemporalAdaptiveDeband(from snapshot: [String: Any]) {
+        let activeDeband = mpvDebandEnabled || (lastAutoDebandValue ?? false)
+        guard activeDeband, fi != "off" else { return }
+        let fiLabel = fi == "rife" ? "iive-rife" : "iive-fi"
+        guard let meta = snapshot[fiLabel] as? [String: Any],
+              let raw = meta["noise_floor"] as? String,
+              let nf = Double(raw), nf.isFinite, nf >= 0 else { return }
+
+        let current = lastAppliedDebandNoiseTier
+        let next: Int
+        switch current {
+        case 0:
+            if nf >= 1.27 { next = 2 }
+            else if nf >= 0.57 { next = 1 }
+            else { next = 0 }
+        case 2:
+            if nf < 0.33 { next = 0 }
+            else if nf < 1.03 { next = 1 }
+            else { next = 2 }
+        default:
+            if nf < 0.45 { next = 0 }
+            else if nf >= 1.15 { next = 2 }
+            else { next = 1 }
+        }
+        guard next != current else { return }
+        lastAppliedDebandNoiseTier = next
+        applyDeband()
     }
     func applyPictureSettings() {
         command(["set", "video-rotate", String(rotation)])

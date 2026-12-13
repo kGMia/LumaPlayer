@@ -638,3 +638,58 @@ kernel void rifeFinalWarpBlendToBGRA(
     }
     output.write(half4(half(blended.r), half(blended.g), half(blended.b), 1.0h), gid);
 }
+
+/// Phase 7: Reproject midpoint (tMid) bidirectional flow & occlusion mask to an arbitrary
+/// target timestep tTarget for fast multi-timestep (4x / Anime Decimate) interpolation.
+/// Exact for static regions and uniform translation; preserves strong occlusion commitments.
+kernel void rifeReprojectFlowMask(
+    device const half *midFlow    [[buffer(0)]],
+    device const half *midMask    [[buffer(1)]],
+    device half       *outFlow    [[buffer(2)]],
+    device half       *outMask    [[buffer(3)]],
+    constant uint2    &dim        [[buffer(4)]],
+    constant float2   &tParams    [[buffer(5)]], // (tMid, tTarget)
+    uint2 gid                     [[thread_position_in_grid]]
+) {
+    if (gid.x >= dim.x || gid.y >= dim.y) return;
+    float tMid = clamp(tParams.x, 0.15f, 0.85f);
+    float tTarget = clamp(tParams.y, 0.01f, 0.99f);
+
+    uint pix = gid.y * dim.x + gid.x;
+    uint fBase = pix * 4u;
+    float2 d0Local = float2(float(midFlow[fBase + 0]), float(midFlow[fBase + 1]));
+    float2 d1Local = float2(float(midFlow[fBase + 2]), float(midFlow[fBase + 3]));
+    float2 vLocal = d1Local - d0Local;
+
+    // One-step fixed-point lookup into midpoint coordinates.
+    float2 pMid = float2(gid) + (tMid - tTarget) * vLocal;
+    float4 flMid = sampleFlowScaledBGRA(pMid, midFlow, dim, dim, 1.0f);
+
+    // Bilinear mask sample at pMid.
+    int2 base = int2(floor(pMid));
+    float2 frac = pMid - float2(base);
+    int2 hi = int2(dim) - 1;
+    int2 p00 = clamp(base, int2(0), hi);
+    int2 p11 = clamp(base + 1, int2(0), hi);
+    float m00 = float(midMask[uint(p00.y * int(dim.x) + p00.x)]);
+    float m01 = float(midMask[uint(p00.y * int(dim.x) + p11.x)]);
+    float m10 = float(midMask[uint(p11.y * int(dim.x) + p00.x)]);
+    float m11 = float(midMask[uint(p11.y * int(dim.x) + p11.x)]);
+    float mMid = mix(mix(m00, m01, frac.x), mix(m10, m11, frac.x), frac.y);
+
+    float scale0 = tTarget / tMid;
+    float scale1 = (1.0f - tTarget) / (1.0f - tMid);
+    float2 d0Out = flMid.xy * scale0;
+    float2 d1Out = flMid.zw * scale1;
+
+    // Gentle temporal proximity bias on uncertain mask regions; preserve strong occlusions.
+    float distBias = clamp(log((1.0f - tTarget) / tTarget) * 0.35f, -0.6f, 0.6f);
+    float occlFade = clamp(1.0f - abs(mMid) / 3.0f, 0.0f, 1.0f);
+    float mOut = mMid + distBias * occlFade;
+
+    outFlow[fBase + 0] = half(d0Out.x);
+    outFlow[fBase + 1] = half(d0Out.y);
+    outFlow[fBase + 2] = half(d1Out.x);
+    outFlow[fBase + 3] = half(d1Out.y);
+    outMask[pix] = half(mOut);
+}
