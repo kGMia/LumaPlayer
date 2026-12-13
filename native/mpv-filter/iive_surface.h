@@ -16,11 +16,15 @@ struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *att
 // Returns +1 for an unchanged NV12 BT.709/BT.1886 limited-range, centered IOSurface.
 // Decoder attachments must already agree; incompatible inputs require real conversion.
 CVPixelBufferRef iive_surface_acquire(const struct mp_image *image);
+// Returns +1 for an unchanged NV12 BT.709/BT.1886 limited-range IOSurface with centered or left-sited chroma.
+CVPixelBufferRef iive_surface_acquire_rife_nv12(const struct mp_image *image, bool *out_left);
 // Retains a left-sited 420v VT frame for FSRCNNX's fused chroma output kernel.
 CVPixelBufferRef iive_surface_acquire_fsr_left(const struct mp_image *image);
 // Retains an 8-bit limited-range BT.709-matrix SDR 420v VT frame (centered or left chroma) for FSRCNNX Metal.
 CVPixelBufferRef iive_surface_acquire_fsr_nv12(const struct mp_image *image, bool *out_left);
-// Retains a 10-bit limited-range BT.709-matrix SDR x420 VT frame (centered or left chroma) for FSRCNNX direct 10-bit Metal input.
+// Returns true if the input is a limited-range BT.709-matrix SDR 10-bit P010 VT IOSurface.
+bool iive_surface_is_sdr_p010(const struct mp_image *image);
+// Retains a 10-bit limited-range BT.709-matrix SDR x420 VT frame (centered or left chroma) for direct 10-bit Metal input.
 CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *image, bool *out_left);
 // Retains a 10-bit limited-range HDR10 (PQ/HLG) x420 VT frame for zero-copy Apple FRC 10-bit interpolation.
 CVPixelBufferRef iive_surface_acquire_hdr_p010(const struct mp_image *image);

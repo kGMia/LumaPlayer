@@ -284,6 +284,144 @@ static void test_flash_and_fade_events(void) {
            (unsigned long long)1, (unsigned long long)st.fade_frames);
 }
 
+/* 9. Localized lip-flap / eye-blink micro-motion protected even on mildly noisy anime. */
+static void test_micro_motion_lip_flap_protection(void) {
+    struct iive_temporal_state st;
+    iive_temporal_reset_all(&st);
+
+    uint8_t base[384], frame[384];
+    fill_bg_pattern(base, 0, 0);
+    uint32_t rng = 0x9E3779B9u;
+
+    /* Warm up mild online noise floor (~0.7-1.0) with isotropic +/-1 grain. */
+    for (int f = 0; f < 10; f++) {
+        memcpy(frame, base, sizeof(frame));
+        for (int i = 0; i < 384; i++) {
+            int jitter = (int)(xorshift32(&rng) % 3u) - 1;
+            frame[i] = clamp_u8((int)frame[i] + jitter);
+        }
+        iive_temporal_analyze(&st, frame, 3, 1.0 / 24.0, 3);
+    }
+    assert(st.noise_floor > 0.2f);
+
+    /* Hold the background clean (copied from prev_sig) and apply a subtle 2x2
+     * connected lip-flap (+6 luma, below noisy px_thresh=8) inside a single core block. */
+    memcpy(frame, st.prev_sig, sizeof(frame));
+    for (int y = 5; y <= 6; y++) {
+        for (int x = 9; x <= 10; x++) {
+            set_px(frame, x, y, clamp_u8((int)iive_sig_at(st.prev_sig, x, y) + 6));
+        }
+    }
+    struct iive_temporal_result r = iive_temporal_analyze(&st, frame, 3, 1.0 / 24.0, 3);
+    assert(r.micro_local_motion);
+    assert(!r.is_duplicate);
+    printf("  [PASS] 9. Localized lip-flap/eye-blink micro-motion protection (nf=%.2f)\n",
+           st.noise_floor);
+}
+
+/* 10. Cadence-aware decimation: confident ONES protects subtle motion; exact static still dedups. */
+static void test_cadence_aware_decimation(void) {
+    struct iive_temporal_state st;
+    iive_temporal_reset_all(&st);
+
+    uint8_t base[384], sig[384];
+    fill_bg_pattern(base, 0, 0);
+
+    /* Establish confident ONES cadence (24fps sakuga). */
+    for (int f = 0; f < 8; f++) {
+        memcpy(sig, base, sizeof(sig));
+        int bar_x = 4 + (f % 6) * 2;
+        for (int y = 2; y < 10; y++) {
+            set_px(sig, bar_x, y, 25);
+            set_px(sig, bar_x + 1, y, 25);
+        }
+        iive_temporal_analyze(&st, sig, 3, 1.0 / 24.0, 3);
+    }
+    assert(st.cadence == IIVE_CADENCE_ONES);
+    assert(st.cadence_confidence >= 0.70f);
+
+    /* Subtle 1-level global cel shift (core_trimmed ~0.72, below base 0.85 but above 0.85*0.70=0.595)
+     * should be preserved during confident ONES, while an exact duplicate still deduplicates. */
+    memcpy(sig, st.prev_sig, sizeof(sig));
+    for (int y = 0; y < 12; y++) {
+        for (int x = 0; x < 24; x++) {
+            int d = ((x + y) % 4 == 0) ? 0 : (((x + y) & 1) ? 1 : -1);
+            set_px(sig, x, y, clamp_u8((int)iive_sig_at(st.prev_sig, x, y) + d));
+        }
+    }
+    struct iive_temporal_result r_subtle = iive_temporal_analyze(&st, sig, 3, 1.0 / 24.0, 3);
+    assert(!r_subtle.is_duplicate);
+
+    memcpy(sig, st.prev_sig, sizeof(sig));
+    struct iive_temporal_result r_exact = iive_temporal_analyze(&st, sig, 3, 1.0 / 24.0, 3);
+    assert(r_exact.is_duplicate);
+    printf("  [PASS] 10. Cadence-aware ONES sakuga protection & exact-hold dedup (trimmed=%.2f)\n",
+           r_subtle.core_trimmed_mad);
+}
+
+/* 11. Gap-length-aware anime_ghost_hold on 3s pose-snap + post-decimation DRBA taper. */
+static void test_gap_aware_anime_ghost_hold(void) {
+    struct iive_temporal_state st;
+    iive_temporal_reset_all(&st);
+
+    uint8_t base[384], snap[384];
+    fill_bg_pattern(base, 0, 0);
+
+    /* Frame 0 + 2 exact duplicates -> prev_dropped_streak == 2 (3s hold, ~125ms gap). */
+    iive_temporal_analyze(&st, base, 3, 1.0 / 24.0, 3);
+    struct iive_temporal_result d1 = iive_temporal_analyze(&st, base, 3, 1.0 / 24.0, 3);
+    struct iive_temporal_result d2 = iive_temporal_analyze(&st, base, 3, 2.0 / 24.0, 3);
+    assert(d1.is_duplicate && d2.is_duplicate);
+
+    /* Construct a large anime pose-snap across the core (core_trimmed ~24, zncc ~0.50-0.65,
+     * NOT a hard cut because global histogram stays similar) to verify gap-aware 3s ghost_hold. */
+    memcpy(snap, base, sizeof(snap));
+    for (int y = 0; y < 12; y++) {
+        for (int x = 0; x < 24; x++) {
+            int shifted = (int)iive_sig_at(base, (x + 5) % 24, (y + 3) % 12);
+            int cur = (int)iive_sig_at(base, x, y);
+            int v = (cur + shifted * 2) / 3;
+            set_px(snap, x, y, clamp_u8(v));
+        }
+    }
+    struct iive_temporal_result r_snap = iive_temporal_analyze(&st, snap, 3, 3.0 / 24.0, 3);
+    assert(r_snap.scene_event == IIVE_SCENE_NORMAL);
+    assert(!r_snap.is_duplicate);
+    assert(r_snap.prev_dropped_streak == 2);
+    assert(r_snap.anime_ghost_hold);
+    assert(r_snap.drba_scale == 0.0f);
+    assert(st.ghost_holds == 1);
+    printf("  [PASS] 11. Gap-aware 3s anime_ghost_hold (trimmed=%.1f zncc=%.2f ghost_holds=%llu)\n",
+           r_snap.core_trimmed_mad, r_snap.zncc, (unsigned long long)st.ghost_holds);
+}
+
+/* 12. Grainy 480p DVD/WebRip static warmup: noise_floor must converge without deadlocking
+ * on initial core_coherent_local spikes and deduplicate static frames cleanly. */
+static void test_heavy_480p_dvd_grain_convergence(void) {
+    struct iive_temporal_state st;
+    iive_temporal_reset_all(&st);
+
+    uint8_t base[384], noisy[384];
+    fill_bg_pattern(base, 0, 0);
+    uint32_t rng = 0xCAFEBABEu;
+    int dups = 0;
+
+    for (int f = 0; f < 24; f++) {
+        memcpy(noisy, base, sizeof(noisy));
+        /* +/-2..3 DVD mosquito grain (can hit ad>=7 on adjacent pixels before warmup). */
+        for (int i = 0; i < 384; i++) {
+            int jitter = (int)(xorshift32(&rng) % 5u) - 2;
+            noisy[i] = clamp_u8((int)noisy[i] + jitter);
+        }
+        struct iive_temporal_result r = iive_temporal_analyze(&st, noisy, 3, 1.0 / 24.0, 3);
+        if (f >= 6 && r.is_duplicate) dups++;
+    }
+    assert(st.noise_floor >= 0.8f);
+    assert(dups >= 6);
+    printf("  [PASS] 12. 480p DVD grain noise_floor convergence & dedup (nf=%.2f, dups=%d/18)\n",
+           st.noise_floor, dups);
+}
+
 int main(void) {
     printf("=== Luma Player Temporal Cadence & Scene Regression Suite ===\n");
     test_duplicate_vs_cel_line_art();
@@ -294,6 +432,10 @@ int main(void) {
     test_cadence_threes_lock();
     test_hard_cut_reset();
     test_flash_and_fade_events();
-    printf("=== All 8 temporal regression tests PASSED ===\n");
+    test_micro_motion_lip_flap_protection();
+    test_cadence_aware_decimation();
+    test_gap_aware_anime_ghost_hold();
+    test_heavy_480p_dvd_grain_convergence();
+    printf("=== All 12 temporal regression tests PASSED ===\n");
     return 0;
 }

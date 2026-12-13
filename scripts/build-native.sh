@@ -19,7 +19,13 @@ if xcrun --find metal >/dev/null 2>&1 && xcrun --find metallib >/dev/null 2>&1; 
   done
   xcrun metallib build/rife-shaders/BackwardWarp.air build/rife-shaders/NV12Input.air build/rife-shaders/NV12Output.air \
     -o vendor/rife-metal/Sources/RifeMetalCore/Shaders/default.metallib.prebuilt
+  mkdir -p build/fsrcnnx-shaders
+  xcrun metal -c -mmacos-version-min="$MACOSX_DEPLOYMENT_TARGET" -fmodules-cache-path="$CLANG_MODULE_CACHE_PATH" \
+    "native/FSRCNNXMetal/Sources/FSRCNNXMetal/Shaders/FSRCNNX.metal" -o "build/fsrcnnx-shaders/FSRCNNX.air"
+  xcrun metallib build/fsrcnnx-shaders/FSRCNNX.air \
+    -o native/FSRCNNXMetal/Sources/FSRCNNXMetal/Shaders/default.metallib.prebuilt
 fi
 xcrun swift build --package-path native/RIFEBackend -c release --disable-sandbox --cache-path "$PWD/.cache/swift"
 python3 scripts/export-fsrcnnx.py
 xcrun swift build --package-path native/FSRCNNXMetal -c release --disable-sandbox --cache-path "$PWD/.cache/swift"
+bash scripts/build-apple.sh

@@ -3799,6 +3799,22 @@
         }
       }
     },
+    "Anime Neural · 2× ANE (Quality)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "动画神经超分 · 2× ANE（高质量）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "動畫神經超分 · 2× ANE（高品質）"
+          }
+        }
+      }
+    },
     "Anime Restoration · 2× + CfL (SDR/HDR)" : {
       "localizations" : {
         "zh-Hans" : {
@@ -3811,6 +3827,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "動畫線條修復 · 2× + 色度重建 (SDR/HDR)"
+          }
+        }
+      }
+    },
+    "Anime SD · Neural 2× ANE" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "老番标清 · 神经超分 2× ANE"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "老番標清 · 神經超分 2× ANE"
+          }
+        }
+      }
+    },
+    "Anime SD · Neural 2× ANE + Apple FI 2×" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "老番标清 · 神经超分 2× ANE + Apple 插帧 2×"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "老番標清 · 神經超分 2× ANE + Apple 插幀 2×"
           }
         }
       }
@@ -3889,6 +3937,7 @@
       }
     },
     "Apple · Low Latency" : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
@@ -10697,6 +10746,9 @@
         }
       }
     },
+    "Display / EDR" : {
+
+    },
     "Display adjustments are non-destructive and saved. Looks replace these five adjustments. Rotation may bypass native enhancement on unsupported orientations." : {
       "localizations" : {
         "zh-Hans" : {
@@ -14524,6 +14576,7 @@
       }
     },
     "FSRCNNX GLSL · 8 (SDR/HDR)" : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
@@ -14569,6 +14622,7 @@
       }
     },
     "FSRCNNX GLSL · 16 (SDR/HDR)" : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {

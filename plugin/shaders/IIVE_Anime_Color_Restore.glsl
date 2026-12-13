@@ -5,6 +5,12 @@
 //!MAXIMUM 1.0
 0.0
 
+//!PARAM color_strength
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.5
+1.0
+
 //!DESC LumaPlayer Vintage Anime Color Restoration (Black-Level + Skin-Safe Vibrance)
 //!HOOK MAIN
 //!BIND HOOKED
@@ -28,8 +34,12 @@ vec4 hook() {
     // Smoothly deepen elevated dark gray haze (0.02..0.16) while leaving pure black (0.0) anchored
     float toeLift = smoothstep(0.0, 0.22, lumaClamped) * (1.0 - smoothstep(0.06, 0.35, lumaClamped));
     float sCurve = (lumaClamped - 0.5) * (1.0 - abs(lumaClamped - 0.5) * 2.0);
-    float targetLuma = clamp(lumaClamped - toeLift * 0.026 + sCurve * 0.045, 0.0, 1.0);
-    float lumaGain = (luma > 1e-4) ? (targetLuma / luma) : 1.0;
+    float targetLuma = clamp(lumaClamped - toeLift * (0.026 * color_strength) + sCurve * (0.045 * color_strength), 0.0, 1.0);
+    float rawGain = (luma > 1e-4) ? (targetLuma / luma) : 1.0;
+    // Headroom-aware gain cap prevents bright saturated cel colors from clipping one channel and shifting hue.
+    float maxSrc = max(rgb.r, max(rgb.g, rgb.b));
+    float headroomCap = (maxSrc > 1e-4) ? min(1.12, 1.0 / maxSrc) : 1.0;
+    float lumaGain = (rawGain > 1.0) ? min(rawGain, headroomCap) : rawGain;
     vec3 toned = rgb * mix(1.0, lumaGain, 0.85);
 
     // 2. Skin-tone protected adaptive vibrance
@@ -60,12 +70,18 @@ vec4 hook() {
     // near-black ink lines, bright specular highlights, and human skin tones.
     float midLumaMask = smoothstep(0.04, 0.16, targetLuma) * (1.0 - smoothstep(0.88, 0.99, targetLuma));
     float satRollOff = (1.0 - sat) * (1.0 - sat * 0.45);
-    float vibranceBoost = 0.18 * satRollOff * midLumaMask * (1.0 - 0.75 * skinProtect);
+    float vibranceBoost = (0.18 * color_strength) * satRollOff * midLumaMask * (1.0 - 0.75 * skinProtect);
 
     float tonedLuma = dot(toned, vec3(0.2126, 0.7152, 0.0722));
-    vec3 vibrant = mix(vec3(tonedLuma), toned, 1.0 + vibranceBoost);
+    vec3 chromaVec = toned - vec3(tonedLuma);
+    vec3 vibrant = vec3(tonedLuma) + chromaVec * (1.0 + vibranceBoost);
 
-    // 3. Soft gamut clamp to prevent channel clipping or chroma banding
-    vec3 outRGB = clamp(vibrant, vec3(0.0), vec3(1.0));
+    // 3. Hue-preserving gamut compression: scale chroma back toward tonedLuma instead of hard-clipping RGB channels.
+    float outMax = max(vibrant.r, max(vibrant.g, vibrant.b));
+    float outMin = min(vibrant.r, min(vibrant.g, vibrant.b));
+    float scaleHi = (outMax > 1.0 && outMax > tonedLuma + 1e-4) ? ((1.0 - tonedLuma) / (outMax - tonedLuma)) : 1.0;
+    float scaleLo = (outMin < 0.0 && tonedLuma > outMin + 1e-4) ? (tonedLuma / (tonedLuma - outMin)) : 1.0;
+    float chromaScale = clamp(min(scaleHi, scaleLo), 0.0, 1.0);
+    vec3 outRGB = clamp(vec3(tonedLuma) + (vibrant - vec3(tonedLuma)) * chromaScale, vec3(0.0), vec3(1.0));
     return vec4(outRGB, src.a);
 }

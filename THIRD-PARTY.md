@@ -94,3 +94,13 @@ Audited [official SPAN](https://github.com/hongyuanyu/SPAN) at `c77a5917759f09e6
 
 Source: https://developer.themoviedb.org/ and https://www.themoviedb.org/about/logos-attribution (reviewed 2026-11-08).
 Uses user-supplied API Read Access Token. TMDB data and the official unmodified logo are subject to TMDB API/branding terms, not this repository's source-code license. Logo asset: `Assets.xcassets/TMDBLogo.imageset/tmdb.svg`, downloaded from the official attribution page. Non-commercial API use requires attribution; commercial licensing is separate. Settings include a Credits section with the official notice and logo.
+
+### Anime Neural 2× ANE (`2x_AniSD_AC_G6i2b_SPAN_190K`)
+
+- Model: `2x_AniSD_AC_G6i2b_SPAN_190K.pth` (AniSD Suite, SPAN 48ch 6-block 2× vintage anime restoration & super-resolution).
+- Author & License: Sirosky, **CC-BY-NC-4.0** (non-commercial attribution required).
+- Official Release: https://github.com/Sirosky/Upscale-Hub/releases/download/AniSD/2x_AniSD_AC_G6i2b_SPAN_190K.pth
+- OpenModelDB Mirror: https://huggingface.co/nuriyoo/openmodeldb-mirror/commit/8c6f4842c321bd862302f16c8ac9f9d9e984ab88
+- Verified SHA-256: `8d4223495eb8c87d31c24a030370432d612708e4cac11e833a48563a71fa7f36`
+- Converted locally via `scripts/export-animesr-span.py` (FP64 Conv3XC re-fusion + FP16 parity verification) to `build/models/animesr-span-x2.mlpackage` and precompiled into `Contents/Resources/Models/animesr-span-x2.mlmodelc` when present during app bundling.
+

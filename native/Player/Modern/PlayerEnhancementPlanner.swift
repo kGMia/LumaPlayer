@@ -98,6 +98,8 @@ enum PlayerEnhancementPlanner {
         var isAnimeSource: Bool = false
         var autoEnhancementProfile: Bool = false
         var rifeDRBAMode: String = "auto"
+        var videoBitrate: Double = 0
+        var sourceBitDepth: Int = 8
         let autoDownsampleLowEffectiveSource: Bool
         let effectiveSourceProfile: EffectiveSourceProfile?
         let deinterlaceMode: String
@@ -153,12 +155,22 @@ enum PlayerEnhancementPlanner {
     // MARK: - Mode Normalization & Shader Resolution
 
     static func normalizedSRMode(_ mode: String) -> String {
-        mode == "anime_lineart" ? "anime_restoration" : mode
+        switch mode {
+        case "anime_lineart": return "anime_restoration"
+        case "apple": return "metalfx"
+        case "fsrcnnx8": return "fsrcnnx_metal8"
+        case "fsrcnnx16": return "fsrcnnx_metal16"
+        default: return mode
+        }
     }
 
     static func isAnimeSRMode(_ mode: String) -> Bool {
         let normalized = normalizedSRMode(mode)
         return normalized == "anime_fidelity" || normalized == "anime_restoration"
+    }
+
+    static func isAnyAnimeSRMode(_ mode: String) -> Bool {
+        isAnimeSRMode(mode) || normalizedSRMode(mode) == "anime_neural"
     }
 
     static func resolveShaderPath(named resourceName: String) -> String? {
@@ -535,8 +547,12 @@ enum PlayerEnhancementPlanner {
                 targetFI = "off"
                 summary = input.isHDR ? String(localized: "4K HDR · Native Passthrough") : String(localized: "4K · Native Passthrough")
             }
-        } else if isAnime && !input.isDolbyVision && shortSide >= 480 {
-            if highBitrateAnime {
+        } else if isAnime && !input.isDolbyVision && shortSide >= 240 {
+            if shortSide <= 576 {
+                targetSR = "anime_neural"
+                targetFI = canInterpolate ? "apple" : "off"
+                summary = canInterpolate ? String(localized: "Anime SD · Neural 2× ANE + Apple FI 2×") : String(localized: "Anime SD · Neural 2× ANE")
+            } else if highBitrateAnime {
                 targetSR = "anime_fidelity"
                 targetFI = canInterpolate ? "apple" : "off"
                 summary = canInterpolate ? String(localized: "Anime · Fidelity 2× + Apple FI 2×") : String(localized: "Anime · Fidelity 2×")
@@ -676,7 +692,7 @@ enum PlayerEnhancementPlanner {
         let allowRIFEHDRFI = !input.sdr && input.fi == "rife" && input.appleFIHDRSupported
         let isGLSLSR = srMode == "fsrcnnx8" || srMode == "fsrcnnx16" || isAnimeSRMode(srMode)
         let glslSRColorAllowed = isGLSLSR && (!input.isDolbyVision || input.isDolbyVisionProfile8)
-        let allowHDRSR = !input.sdr && (((srMode == "metalfx" || srMode.hasPrefix("fsrcnnx_metal")) && input.hdrSRColorSupported) || glslSRColorAllowed)
+        let allowHDRSR = !input.sdr && (((srMode == "metalfx" || srMode == "anime_neural" || srMode.hasPrefix("fsrcnnx_metal")) && input.hdrSRColorSupported) || glslSRColorAllowed)
         let base = disabled ? (input.fallback ? "Degraded · Retry to restore" : "Off") : !input.loaded ? "Waiting for video" : !input.hasMotionVideo ? "Not applicable · no video" : (!input.sdr && !allowAppleHDRFI && !allowRIFEHDRFI && !allowHDRSR) ? "Bypassed · HDR or unknown color metadata" : nil
 
         var nextFiStatus = input.fi == "off" ? "Off" : (!input.sdr && !allowAppleHDRFI && !allowRIFEHDRFI ? "Bypassed · HDR or unknown color metadata" : (base ?? "Warming"))
@@ -716,7 +732,7 @@ enum PlayerEnhancementPlanner {
             // Zero-copy native pre-decimation inside vf_iive_apple / vf_iive_rife supports both 8-bit SDR and 10-bit HDR10 P010.
             let is24pAnimeAdaptive = (matchedProfile?.fpsMode == .adaptiveDecimate && containerFPS >= 23.0 && containerFPS <= 25.5)
             let preFPSExpr: String? = (input.fi != "off" && input.deinterlaceMode == "no" && !is24pAnimeAdaptive) ? matchedProfile?.fpsFilterExpression : nil
-            let autoAnimeDecimate = input.isAnimeSource && (input.autoEnhancementProfile || isAnimeSRMode(srMode))
+            let autoAnimeDecimate = isAnyAnimeSRMode(srMode) || (input.isAnimeSource && input.autoEnhancementProfile)
             let useAnimeAdaptiveDecimation = input.fi != "off" && input.deinterlaceMode == "no" && containerFPS > 0 && containerFPS <= 31.0 &&
                 (input.animeAdaptiveDecimation || is24pAnimeAdaptive || (preFPSExpr == nil && autoAnimeDecimate))
             let preDecimateMode: Int = (preFPSExpr != nil) ? ((matchedProfile?.hasLargeOverlayMotion == true) ? 2 : 1) : (useAnimeAdaptiveDecimation ? 3 : 0)
@@ -775,7 +791,7 @@ enum PlayerEnhancementPlanner {
                 fiScheduled = true
                 let effectiveTier = input.effectiveRifeTier
                 let rifeFactorArg: String = {
-                    if useAnimeAdaptiveDecimation { return "auto" }
+                    if useAnimeAdaptiveDecimation { return "cadence" }
                     if input.targetFPS == 4 { return effectiveRifeFactor == 4 ? "4x" : "2x" }
                     if input.targetFPS == 0 || preFPSExpr != nil { return "2x" }
                     return "auto"
@@ -784,7 +800,7 @@ enum PlayerEnhancementPlanner {
                     switch input.rifeDRBAMode {
                     case "on": return true
                     case "off": return false
-                    default: return input.isAnimeSource && (input.autoEnhancementProfile || isAnimeSRMode(srMode) || useAnimeAdaptiveDecimation)
+                    default: return isAnyAnimeSRMode(srMode) || (input.isAnimeSource && (input.autoEnhancementProfile || useAnimeAdaptiveDecimation))
                     }
                 }()
                 nextRifeDRBAStrength = useRifeDRBA ? 0.85 : 0.0
@@ -853,12 +869,12 @@ enum PlayerEnhancementPlanner {
             let minimumScale = srMode.hasPrefix("fsrcnnx") && !srMode.contains("metal") ? max(1.3, input.srMinimumScale) : input.srMinimumScale
             // Anime SR (CfL chroma + Pass 1 edge AA/line restoration) improves 720p/1080p even at 1:1;
             // Pass 2 2x upscale self-gates via shader //!WHEN whenever OUTPUT > LUMA.
-            nextSRScaleEligible = isAnimeSRMode(srMode) || (input.srCompare && input.supportsSRComparison) || preScaleDims != nil || (scale > (nextSRScaleEligible ? max(srMode.hasPrefix("fsrcnnx") && !srMode.contains("metal") ? 1.3 : 1.01, minimumScale - 0.1) : minimumScale))
+            nextSRScaleEligible = isAnyAnimeSRMode(srMode) || (input.srCompare && input.supportsSRComparison) || preScaleDims != nil || (scale > (nextSRScaleEligible ? max(srMode.hasPrefix("fsrcnnx") && !srMode.contains("metal") ? 1.3 : 1.01, minimumScale - 0.1) : minimumScale))
             let srWithinLimits = input.srMaximumHeight == 0 || sourceHeight <= input.srMaximumHeight
             var srScheduled = false
             var srFilterToInsert: String? = nil
             var usesInternalFSRPreScale = false
-            let isHDRCapableSR = ((srMode == "metalfx" || srMode.hasPrefix("fsrcnnx_metal")) && input.hdrSRColorSupported) || glslSRColorAllowed
+            let isHDRCapableSR = ((srMode == "metalfx" || srMode == "anime_neural" || srMode.hasPrefix("fsrcnnx_metal")) && input.hdrSRColorSupported) || glslSRColorAllowed
             let dv8Arg = input.isDolbyVisionProfile8 ? ":dv8=yes" : ""
 
             if srMode != "off" && !input.sdr && !isHDRCapableSR {
@@ -922,6 +938,17 @@ enum PlayerEnhancementPlanner {
                 let hdrTag = input.isDolbyVisionProfile8 ? " · DV8 P010" : (input.appleFIHDRSupported ? " · HDR10 P010" : "")
                 let splitTag = input.srCompare ? " · Split Compare" : ""
                 nextSrStatus = describeFilterState(input.srMeta, paused: input.paused) + " · MetalFX \(formatScaleFactor(scaleRes.scale))\(hdrTag)\(splitTag)"
+            } else if srMode == "anime_neural" {
+                srScheduled = true
+                let initialSplit = input.srCompare ? String(format: "%.3f", input.srSplitRatio) : "0.0"
+                srFilterToInsert = "@iive-sr:iive-apple=mode=animesr:split=\(initialSplit)\(dv8Arg):fallback=\(fallbackOption)"
+                let hdrTag = input.isDolbyVisionProfile8 ? " · DV8 P010" : (input.appleFIHDRSupported ? " · HDR10 P010" : "")
+                let splitTag = input.srCompare ? " · Split Compare" : ""
+                let backend = input.srMeta["backend"] ?? ""
+                let baseStatus = ["apple-animesr-ane", "apple-animesr-ane-hdr"].contains(backend)
+                    ? describeFilterState(input.srMeta, paused: input.paused) + " · Anime Neural 2× ANE\(hdrTag)"
+                    : "Warming Anime Neural ANE"
+                nextSrStatus = baseStatus + splitTag
             } else if srMode == "anime_fidelity" {
                 let cfl = resolveShaderPath(named: "IIVE_CfL_Chroma")
                 let luma = resolveShaderPath(named: "IIVE_Anime_Fidelity_x2")
@@ -934,17 +961,23 @@ enum PlayerEnhancementPlanner {
                 nextSrStatus = luma == nil ? "Error · Anime Fidelity shader missing" : "Active · Anime Fidelity 2×\(cflTag)\(hdrTag)\(splitTag)"
             } else if srMode == "anime_restoration" {
                 let cfl = resolveShaderPath(named: "IIVE_CfL_Chroma")
+                let needsAnimeDeblock = (sourceHeight > 0 && sourceHeight <= 576)
+                    || (input.videoBitrate > 0 && input.videoBitrate < 4_500_000)
+                    || (input.sourceBitDepth < 10 && sourceHeight > 0 && sourceHeight <= 720)
+                let deblock = needsAnimeDeblock ? resolveShaderPath(named: "IIVE_Anime_Deblock") : nil
                 let luma = resolveShaderPath(named: "IIVE_Anime_LineArt_x2")
                 let color = !input.isHDRSource ? resolveShaderPath(named: "IIVE_Anime_Color_Restore") : nil
                 if let cfl { shaders.append(cfl) }
+                if let deblock { shaders.append(deblock) }
                 if let luma { shaders.append(luma) }
                 if let color { shaders.append(color) }
                 srScheduled = luma != nil
                 let hdrTag = input.isHDRSource ? " · 16-bit HDR" : ""
                 let cflTag = cfl != nil ? " + CfL" : ""
+                let deblockTag = deblock != nil ? " + Deblock" : ""
                 let colorTag = color != nil ? " + Color" : ""
                 let splitTag = input.srCompare ? " · Split Compare" : ""
-                nextSrStatus = luma == nil ? "Error · Anime Restoration shader missing" : "Active · Anime Restoration 2×\(cflTag)\(colorTag)\(hdrTag)\(splitTag)"
+                nextSrStatus = luma == nil ? "Error · Anime Restoration shader missing" : "Active · Anime Restoration 2×\(cflTag)\(deblockTag)\(colorTag)\(hdrTag)\(splitTag)"
             } else if srMode.hasPrefix("fsrcnnx") {
                 if srMode.contains("metal") {
                     nextSrStatus = "Bypassed · no upscaling needed"
@@ -1014,11 +1047,20 @@ enum PlayerEnhancementPlanner {
                 let splitTag = input.srCompare ? " · Split Compare" : ""
                 nextSrStatus = fusedState + (fusedSRArg == "metalfx" ? " · Fused MetalFX \(formatScaleFactor(fusedScale))\(hdrTag)\(splitTag)" : " · Fused MPSGraph 2×\(hdrTag)\(splitTag)")
             } else {
-                if let fiFilterToInsert {
-                    let fiSplitSuffix = (!srScheduled && input.srCompare) ? ":split=\(String(format: "%.3f", input.srSplitRatio))" : ""
-                    filters.append(fiFilterToInsert + fiSplitSuffix)
+                if srMode == "anime_neural", let srFilterToInsert {
+                    // Run ANE neural SR at native source FPS (24/30fps) BEFORE frame interpolation
+                    // so ANE never processes 2x/4x interpolated frames and pipelines in parallel with GPU FI.
+                    filters.append(srFilterToInsert)
+                    if let fiFilterToInsert {
+                        filters.append(fiFilterToInsert)
+                    }
+                } else {
+                    if let fiFilterToInsert {
+                        let fiSplitSuffix = (!srScheduled && input.srCompare) ? ":split=\(String(format: "%.3f", input.srSplitRatio))" : ""
+                        filters.append(fiFilterToInsert + fiSplitSuffix)
+                    }
+                    if let srFilterToInsert { filters.append(srFilterToInsert) }
                 }
-                if let srFilterToInsert { filters.append(srFilterToInsert) }
             }
         }
 

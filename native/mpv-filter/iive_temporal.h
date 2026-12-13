@@ -109,6 +109,7 @@ struct iive_temporal_state {
     uint64_t flash_events;
     uint64_t fade_frames;
     uint64_t mixed_frames;
+    uint64_t ghost_holds;
 };
 
 struct iive_temporal_result {
@@ -116,6 +117,8 @@ struct iive_temporal_result {
     enum iive_cadence_state cadence;
     bool is_duplicate;
     bool skip_interpolation;
+    bool large_motion;
+    bool anime_ghost_hold;
     float scene_confidence;
     float cadence_confidence;
     float drba_scale;
@@ -130,10 +133,12 @@ struct iive_temporal_result {
     double pan_gain;
     int pan_dx;
     int pan_dy;
+    int prev_dropped_streak;
     float mixed_block_ratio;
     bool global_pan;
     bool regional_mixed;
     bool coherent_local_motion;
+    bool micro_local_motion;
 };
 
 static inline void iive_temporal_reset(struct iive_temporal_state *st) {
@@ -142,11 +147,13 @@ static inline void iive_temporal_reset(struct iive_temporal_state *st) {
     uint64_t flashes = st->flash_events;
     uint64_t fades = st->fade_frames;
     uint64_t mixed = st->mixed_frames;
+    uint64_t ghosts = st->ghost_holds;
     memset(st, 0, sizeof(*st));
     st->scene_cuts = cuts;
     st->flash_events = flashes;
     st->fade_frames = fades;
     st->mixed_frames = mixed;
+    st->ghost_holds = ghosts;
 }
 
 static inline void iive_temporal_reset_all(struct iive_temporal_state *st) {
@@ -437,9 +444,12 @@ static inline bool iive_estimate_global_motion(const uint8_t cur[384],
     if (out_dx) *out_dx = cand_dx;
     if (out_dy) *out_dy = cand_dy;
     if (out_pan_gain) *out_pan_gain = effective_gain;
-    return (gain2d >= 0.24) ||
-           (proj_gain >= 0.30 && gain2d >= 0.14) ||
-           (inlier_blocks >= 5 && inlier_gain >= 0.35);
+    /* Require >=6 core inlier blocks (~33% of scene) so a single walking anime
+     * character on a static background cannot masquerade as a global camera pan. */
+    return (inlier_blocks >= 6) &&
+           ((gain2d >= 0.24) ||
+            (proj_gain >= 0.30 && gain2d >= 0.14) ||
+            (inlier_gain >= 0.35));
 }
 
 /*
@@ -550,6 +560,10 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         st->run_count = 0;
         st->run_head = 0;
         st->hist_frames = 0;
+        st->noise_count = 0;
+        st->noise_head = 0;
+        st->noise_floor = 0.0f;
+        memset(st->block_noise, 0, sizeof(st->block_noise));
         memset(st->block_active_hist, 0, sizeof(st->block_active_hist));
         memset(st->block_cadence_map, 0, sizeof(st->block_cadence_map));
         memset(st->block_motion_conf, 0, sizeof(st->block_motion_conf));
@@ -601,6 +615,9 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     int core_pos_shift_blocks = 0, core_neg_shift_blocks = 0;
     int core_census_diff = 0;
     int gmc_bg_match_blocks = 0, gmc_fg_residual_blocks = 0;
+    double core_bmad[IIVE_CORE_BLOCKS] = {0};
+    float core_local_nf[IIVE_CORE_BLOCKS] = {0};
+    int core_sig_conn[IIVE_CORE_BLOCKS] = {0};
 
     float cur_nf = st->noise_floor;
     int census_tol = (int)lround(fmax(3.0, 2.5 + 1.8 * (double)cur_nf));
@@ -619,13 +636,14 @@ static inline struct iive_temporal_result iive_temporal_analyze(
 
         int sum_abs = 0, sum_signed = 0, sig_px = 0, blk_max_px = 0;
         uint8_t active_mask[16] = {0};
+        uint8_t sig_mask[16] = {0};
 
         for (int i = 0; i < 16; i++) {
             int d = (int)curr[base + i] - (int)st->prev_sig[base + i];
             int ad = abs(d);
             sum_abs += ad;
             sum_signed += d;
-            if (ad >= sig_thresh) sig_px++;
+            if (ad >= sig_thresh) { sig_px++; sig_mask[i] = 1; }
             if (ad >= px_thresh) active_mask[i] = 1;
             if (ad > blk_max_px) blk_max_px = ad;
         }
@@ -641,16 +659,23 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         }
         double bnorm_mad = norm_abs / 16.0;
 
-        /* 4-connected spatial coherence inside the 4x4 block. */
+        /* 4-connected spatial coherence inside the 4x4 block (strong + sub-threshold micro-motion). */
         bool has_connected_pair = false;
         int active_cnt = 0;
+        int sig_conn_cnt = 0;
         for (int sy = 0; sy < 4; sy++) {
             for (int sx = 0; sx < 4; sx++) {
                 int idx = (sy << 2) + sx;
-                if (!active_mask[idx]) continue;
-                active_cnt++;
-                if ((sx < 3 && active_mask[idx + 1]) || (sy < 3 && active_mask[idx + 4])) {
-                    has_connected_pair = true;
+                if (active_mask[idx]) {
+                    active_cnt++;
+                    if ((sx < 3 && active_mask[idx + 1]) || (sy < 3 && active_mask[idx + 4])) {
+                        has_connected_pair = true;
+                    }
+                }
+                if (sig_mask[idx]) {
+                    bool conn = (sx > 0 && sig_mask[idx - 1]) || (sx < 3 && sig_mask[idx + 1]) ||
+                                (sy > 0 && sig_mask[idx - 4]) || (sy < 3 && sig_mask[idx + 4]);
+                    if (conn) sig_conn_cnt++;
                 }
             }
         }
@@ -720,6 +745,9 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         if (bmad < 1.2) quiet_blocks++;
 
         if (is_core) {
+            core_bmad[blk] = bmad;
+            core_local_nf[blk] = local_nf;
+            core_sig_conn[blk] = sig_conn_cnt;
             core_mad += bmad;
             core_norm_mad += bnorm_mad;
             if (bmad > core_max1) core_max1 = bmad;
@@ -739,17 +767,35 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     double core_norm_mean = core_norm_mad / 18.0;
     double census_ratio = (double)core_census_diff / (72.0 * 4.0);
 
+    /* Localized 1-block micro-motion guard (lip-flap / eye-blink / subtle cel shift):
+     * detects a single block whose MAD spikes cleanly above the frame's trimmed median
+     * with >=3 4-connected pixels exceeding sig_thresh, while staying immune to isotropic grain. */
+    bool core_micro_motion = false;
+    for (int blk = 0; blk < IIVE_CORE_BLOCKS; blk++) {
+        double outlier_margin = 1.15 + 0.45 * (double)core_local_nf[blk];
+        if (core_sig_conn[blk] >= 3 && (core_bmad[blk] - core_trimmed) >= outlier_margin) {
+            core_micro_motion = true;
+            break;
+        }
+    }
+
     int grad_flips = 0;
     double grad_orient_diff = is_fade ? 0.0
         : iive_core_grad_orient_diff(curr, st->prev_sig, cur_nf, &grad_flips);
     out.grad_orient_diff = grad_orient_diff;
 
-    /* Update online noise floor on non-fade, non-cut frames. */
-    float noise_floor = is_fade ? st->noise_floor
-                                : iive_temporal_update_noise_floor(st, (float)core_trimmed);
+    /* Update online noise floor on non-fade, non-pan, low-edge-change frames so
+     * sustained 24fps sakuga motion cannot inflate the static grain noise floor,
+     * while avoiding circular dependence on core_coherent_local (which depends on noise_floor)
+     * so grainy 480p DVD/WebRip sources converge cleanly. */
+    bool quiet_for_noise = !is_fade && !proj_pan && (grad_orient_diff < 0.14) && (core_trimmed < 3.5);
+    float noise_floor = quiet_for_noise
+        ? iive_temporal_update_noise_floor(st, (float)core_trimmed)
+        : st->noise_floor;
     out.core_trimmed_mad = core_trimmed;
     out.noise_floor = noise_floor;
     out.coherent_local_motion = (core_coherent_local > 0);
+    out.micro_local_motion = core_micro_motion;
 
     /* 5. Global Pan & Regional Mixed-Cadence detection. */
     bool coherent_shift_pan =
@@ -820,7 +866,9 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         st->mixed_hold--;
     }
 
-    /* 6. Precision-first adaptive duplicate decision. */
+    /* 6. Precision-first cadence-aware adaptive duplicate decision. */
+    int prev_dropped_streak = st->dropped_streak;
+    out.prev_dropped_streak = prev_dropped_streak;
     bool allow_dup = (pre_decimate > 0) && !is_fade && (st->flash_cooldown == 0) &&
                      !global_pan && !regional_mixed && (st->mixed_hold == 0) &&
                      (pair_dt > 0.0 && pair_dt < 0.25) &&
@@ -834,16 +882,30 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         bool grad_ok = (grad_orient_diff < grad_lim) && (grad_flips <= grad_flip_lim);
 
         if (pre_decimate == 3) {
-            /* Anime-core mode: precision-first with adaptive noise pad + Census +
-             * gradient orientation + spatial-coherence local motion protection. */
-            double trimmed_lim = 0.85 + noise_pad;
-            double max1_lim = 1.85 + noise_pad * 1.25;
-            double norm_lim = 0.90 + noise_pad * 0.95;
-            double census_lim = 0.065 + (double)noise_floor * 0.085;
-            double max_bshift_lim = 0.72 + (double)noise_floor * 0.40;
-            bool isolated_grain_ok = (core_coherent_local == 0);
+            /* Cadence-aware feedback:
+             *  - Confident ONES (24fps sakuga): tighten tolerance to protect subtle true motion.
+             *  - Confident TWOS (12fps) about to drop a 2nd consecutive frame: tighten to avoid 2-2-3-1 wobble.
+             *  - Already 2+ frames dropped: require strong static evidence before extending gap to 4 frames. */
+            double cadence_tighten = 1.0;
+            if (st->cadence == IIVE_CADENCE_ONES && st->cadence_confidence >= 0.75f && st->run_count >= 5 && st->dropped_streak == 0) {
+                cadence_tighten = 0.72;
+            } else if (st->cadence == IIVE_CADENCE_TWOS && st->cadence_confidence >= 0.70f && st->dropped_streak >= 1) {
+                cadence_tighten = 0.75;
+            } else if (st->dropped_streak >= 2) {
+                cadence_tighten = 0.80;
+            }
+
+            double trimmed_lim = (0.85 + noise_pad) * cadence_tighten;
+            double max1_lim = (1.85 + noise_pad * 1.25) * cadence_tighten;
+            double norm_lim = (0.90 + noise_pad * 0.95) * cadence_tighten;
+            double census_lim = (0.065 + (double)noise_floor * 0.085) * cadence_tighten;
+            double max_bshift_lim = (0.72 + (double)noise_floor * 0.40) * cadence_tighten;
+            int anime_flip_lim = (int)lround((double)grad_flip_lim * cadence_tighten);
+            if (anime_flip_lim < 3) anime_flip_lim = 3;
+            bool anime_grad_ok = (grad_orient_diff < grad_lim * cadence_tighten) && (grad_flips <= anime_flip_lim);
+            bool isolated_grain_ok = (core_coherent_local == 0) && !core_micro_motion;
             bool px_ok = (core_max_px < (int)lround(10.0 + (double)noise_floor * 3.0));
-            is_dup = isolated_grain_ok && px_ok && grad_ok &&
+            is_dup = isolated_grain_ok && px_ok && anime_grad_ok &&
                      (core_trimmed < trimmed_lim) &&
                      (core_max1 < max1_lim) &&
                      (core_norm_mean < norm_lim) &&
@@ -882,8 +944,30 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     out.cadence = st->cadence;
     out.cadence_confidence = st->cadence_confidence;
 
-    /* 7. CadenceConfidence x SceneConfidence DRBA scaling. */
-    if (is_fade) {
+    /* 7. Gap-length-aware large-motion ghost-hold protection for anime decimation. */
+    bool large_motion = false;
+    if (!is_dup && !out.skip_interpolation) {
+        if (prev_dropped_streak >= 2) {
+            /* 3s+ gap (~125ms+, 5-7 synthesized frames): stricter guard against multi-frame morphing. */
+            large_motion = (core_trimmed > 18.0 && zncc < 0.74) ||
+                           (core_trimmed > 14.0 && zncc < 0.58 && grad_orient_diff > 0.35);
+        } else {
+            /* 2s gap (~83ms) or 1s gap: guard extreme pose snaps / whip-pans. */
+            large_motion = (core_trimmed > 24.0 && zncc < 0.68) ||
+                           (core_trimmed > 18.0 && zncc < 0.52 && grad_orient_diff > 0.42);
+        }
+    }
+    out.large_motion = large_motion;
+    if (pre_decimate == 3 && !is_dup && !out.skip_interpolation &&
+        prev_dropped_streak > 0 && large_motion) {
+        out.anime_ghost_hold = true;
+        st->ghost_holds++;
+    }
+
+    /* 8. CadenceConfidence x SceneConfidence DRBA scaling (with post-decimation motion taper). */
+    if (out.anime_ghost_hold) {
+        out.drba_scale = 0.0f;
+    } else if (is_fade) {
         out.drba_scale = 0.45f;
     } else if (st->cadence == IIVE_CADENCE_MIXED || global_pan || regional_mixed) {
         out.drba_scale = 0.55f;
@@ -893,6 +977,10 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         out.drba_scale = 0.75f + 0.25f * st->cadence_confidence;
     } else {
         out.drba_scale = 0.85f;
+    }
+    if (!out.anime_ghost_hold && pre_decimate == 3 && prev_dropped_streak > 0 &&
+        core_trimmed > 12.0 && zncc < 0.80) {
+        out.drba_scale *= 0.70f;
     }
     return out;
 }

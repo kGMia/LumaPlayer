@@ -16,15 +16,39 @@ for channels in (8, 16):
         shader = shader_path.read_text()
         shader = shader.replace('//!DESC ', f'//!DESC IIVE FSRCNNX {channels} / ')
         (shaders_dir / name).write_text(shader)
-for shader_name in ('IIVE_Anime_LineArt_x2.glsl', 'IIVE_Anime_Fidelity_x2.glsl', 'IIVE_CfL_Chroma.glsl', 'IIVE_Anime_Color_Restore.glsl'):
+for shader_name in ('IIVE_Anime_LineArt_x2.glsl', 'IIVE_Anime_Fidelity_x2.glsl', 'IIVE_Anime_Deblock.glsl', 'IIVE_CfL_Chroma.glsl', 'IIVE_Anime_Color_Restore.glsl'):
     shader_src = root / 'plugin/shaders' / shader_name
     if shader_src.exists():
         shutil.copy2(shader_src, shaders_dir / shader_src.name)
 
-# These earlier experimental files are not valid trained model exports.
-# Remove stale copies on incremental builds; retain unrelated resources.
+# 2. Core ML models (Vintage Anime Neural 2x ANE)
+models_dir = app_resources / 'Models'
+models_dir.mkdir(parents=True, exist_ok=True)
 for name in ('fsrcnnx8_fp16.bin', 'fsrcnnx16_fp16.bin', 'weights_manifest.json'):
-    (app_resources / 'Models' / name).unlink(missing_ok=True)
+    (models_dir / name).unlink(missing_ok=True)
+
+animesr_src = root / 'build/models/animesr-span-x2.mlpackage'
+if animesr_src.is_dir():
+    dst_mlmodelc = models_dir / 'animesr-span-x2.mlmodelc'
+    dst_mlpackage = models_dir / 'animesr-span-x2.mlpackage'
+    compiled_ok = False
+    try:
+        if dst_mlmodelc.exists():
+            shutil.rmtree(dst_mlmodelc)
+        res = subprocess.run(
+            ['xcrun', 'coremlcompiler', 'compile', str(animesr_src), str(models_dir)],
+            capture_output=True, text=True, check=False
+        )
+        compiled_ok = (res.returncode == 0 and dst_mlmodelc.is_dir())
+    except Exception:
+        compiled_ok = False
+    if compiled_ok:
+        if dst_mlpackage.exists():
+            shutil.rmtree(dst_mlpackage)
+    else:
+        if dst_mlpackage.exists():
+            shutil.rmtree(dst_mlpackage)
+        shutil.copytree(animesr_src, dst_mlpackage)
 
 # 3. Licenses
 for name in ('LICENSE', 'THIRD-PARTY.md', 'LittleCMS-LICENSE', 'MSAL-LICENSE'):

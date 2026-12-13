@@ -25,21 +25,36 @@ extension PlayerModel {
     func applyDeband() {
         let activeDeband = mpvDebandEnabled || (lastAutoDebandValue ?? false)
         let isAnime = detectedAnimeResult.isAnime
+        let is10Bit = sourceBitDepth >= 10
         let noiseTier = lastAppliedDebandNoiseTier // 0 = Clean, 1 = Normal, 2 = Noisy
         if isAnime {
-            // Edge-protected low-threshold debanding for 8-bit anime, modulated by live temporal noise_floor:
-            // Clean sources preserve fine cel grain; noisy/low-bitrate sources step up threshold gently.
+            // Bit-depth & noise-floor adaptive debanding for anime:
+            // - 10-bit anime uses ultra-light 1-pass dark-band smoothing to protect native cel gradients.
+            // - 8-bit anime uses 2-pass edge-protected debanding modulated by live temporal noise_floor.
+            let iterations: String
             let threshold: String
+            let range: String
             let grain: String
             let antiring: String
-            switch noiseTier {
-            case 0:  threshold = "26"; grain = "6";  antiring = "0.70"
-            case 2:  threshold = "44"; grain = "18"; antiring = "0.55"
-            default: threshold = "34"; grain = "12"; antiring = "0.65"
+            if is10Bit {
+                iterations = "1"
+                range = "12"
+                switch noiseTier {
+                case 0:  threshold = "16"; grain = "4";  antiring = "0.72"
+                case 2:  threshold = "28"; grain = "10"; antiring = "0.60"
+                default: threshold = "22"; grain = "6";  antiring = "0.68"
+                }
+            } else {
+                iterations = "2"
+                switch noiseTier {
+                case 0:  threshold = "26"; range = "14"; grain = "6";  antiring = "0.70"
+                case 2:  threshold = "44"; range = "18"; grain = "18"; antiring = "0.55"
+                default: threshold = "34"; range = "16"; grain = "12"; antiring = "0.65"
+                }
             }
-            command(["set", "deband-iterations", "2"])
+            command(["set", "deband-iterations", iterations])
             command(["set", "deband-threshold", threshold])
-            command(["set", "deband-range", "16"])
+            command(["set", "deband-range", range])
             command(["set", "deband-grain", grain])
             command(["set", "scale-antiring", antiring])
             command(["set", "sigmoid-upscaling", sdr ? "yes" : "no"])
@@ -60,12 +75,78 @@ extension PlayerModel {
             command(["set", "sigmoid-upscaling", "no"])
         }
         command(["set", "deband", activeDeband ? "yes" : "no"])
+        syncAdaptiveAnimeShaderParams()
+    }
+
+    /// Computes resolution-, bitrate-, bit-depth-, and noise-adaptive strengths for Anime GLSL shaders
+    /// (`line_strength`, `color_strength`, `deblock_strength`) and pushes them atomically via
+    /// `glsl-shader-opts` (zero shader rebuild, preserves live `split_ratio`).
+    func syncAdaptiveAnimeShaderParams() {
+        guard let session else { return }
+        let srcH = (source["h"] as? NSNumber)?.intValue ?? 0
+        let bitrate = number("video-bitrate") ?? 0
+        let is10Bit = sourceBitDepth >= 10
+        let noiseTier = lastAppliedDebandNoiseTier
+
+        var lineStrength: Double
+        var colorStrength: Double
+        var deblockStrength: Double
+        if srcH > 0 && srcH <= 576 {
+            lineStrength = 1.15
+            colorStrength = 1.15
+            deblockStrength = 1.15
+        } else if srcH >= 1080 {
+            lineStrength = 0.85
+            colorStrength = 0.80
+            deblockStrength = 0.65
+        } else {
+            lineStrength = 1.00
+            colorStrength = 1.00
+            deblockStrength = 0.90
+        }
+
+        if bitrate > 0 && bitrate < 2_000_000 {
+            deblockStrength *= 1.15
+        } else if bitrate > 0 && bitrate < 4_500_000 {
+            deblockStrength *= 1.05
+        }
+
+        if is10Bit {
+            lineStrength *= 0.92
+            colorStrength *= 0.85
+            deblockStrength *= 0.70
+        }
+        switch noiseTier {
+        case 0:
+            lineStrength *= 1.05
+            deblockStrength *= 0.80
+        case 2:
+            lineStrength *= 0.72
+            colorStrength *= 0.85
+            deblockStrength *= 1.25
+        default:
+            break
+        }
+
+        // Quantize to 0.05 steps so minor telemetry fluctuations never spam shader opts.
+        lineStrength = (min(1.30, max(0.55, lineStrength)) * 20.0).rounded() / 20.0
+        colorStrength = (min(1.25, max(0.55, colorStrength)) * 20.0).rounded() / 20.0
+        deblockStrength = (min(1.35, max(0.35, deblockStrength)) * 20.0).rounded() / 20.0
+
+        let key = String(format: "%.2f|%.2f|%.2f", lineStrength, colorStrength, deblockStrength)
+        guard key != lastAppliedShaderAdaptiveKey else { return }
+        lastAppliedShaderAdaptiveKey = key
+        session.setShaderAdaptiveParams([
+            "line_strength": NSNumber(value: lineStrength),
+            "color_strength": NSNumber(value: colorStrength),
+            "deblock_strength": NSNumber(value: deblockStrength)
+        ])
     }
 
     /// Reads the active display's refresh rate (ProMotion / VRR ceiling) for integer cadence snapping.
     func currentDisplayRefreshHz() -> Double {
-        if let screenHz = NSApp.keyWindow?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond,
-           screenHz > 0 {
+        let screen = videoView?.window?.screen ?? window?.screen ?? NSApp.keyWindow?.screen ?? NSScreen.main
+        if let screenHz = screen?.maximumFramesPerSecond, screenHz > 0 {
             return Double(screenHz)
         }
         if let measured = number("display-fps"), measured.isFinite, measured >= 24.0 {
@@ -74,11 +155,23 @@ extension PlayerModel {
         return 0
     }
 
-    /// Dynamically adapts mpv deband/antiring uniforms to live temporal noise_floor with +/-0.12 hysteresis.
-    /// Runs only when debanding is active and the quantized noise tier actually changes (zero filter rebuild).
+    /// Quantizes dynamic EDR peak luminance to 25-nit steps with a +/-20-nit hysteresis deadband
+    /// so XDR ambient-light brightness shifts or thermal headroom drift never oscillate target-peak.
+    func quantizedEDRPeakNits(effectiveHeadroom: Double, previousPeakNits: Int?) -> Int {
+        let raw = min(1600.0, max(250.0, effectiveHeadroom * 203.0))
+        if let prev = previousPeakNits, prev >= 250, abs(raw - Double(prev)) < 20.0 {
+            return prev
+        }
+        let stepped = Int((raw / 25.0).rounded()) * 25
+        return min(1600, max(250, stepped))
+    }
+
+    /// Dynamically adapts mpv deband/antiring uniforms and anime GLSL strengths to live temporal
+    /// noise_floor with +/-0.12 hysteresis (zero filter/shader rebuild).
     func syncTemporalAdaptiveDeband(from snapshot: [String: Any]) {
         let activeDeband = mpvDebandEnabled || (lastAutoDebandValue ?? false)
-        guard activeDeband, fi != "off" else { return }
+        let usesAdaptiveAnimeShader = (sr == "anime_fidelity" || sr == "anime_restoration")
+        guard (activeDeband || usesAdaptiveAnimeShader), fi != "off" else { return }
         let fiLabel = fi == "rife" ? "iive-rife" : "iive-fi"
         guard let meta = snapshot[fiLabel] as? [String: Any],
               let raw = meta["noise_floor"] as? String,
@@ -102,7 +195,11 @@ extension PlayerModel {
         }
         guard next != current else { return }
         lastAppliedDebandNoiseTier = next
-        applyDeband()
+        if activeDeband {
+            applyDeband()
+        } else {
+            syncAdaptiveAnimeShaderParams()
+        }
     }
     func applyPictureSettings() {
         command(["set", "video-rotate", String(rotation)])
@@ -141,14 +238,24 @@ extension PlayerModel {
                     UserDefaults.standard.set(data, forKey: "customICCData")
                     UserDefaults.standard.set(url.lastPathComponent, forKey: "customICCName")
                     self.lastAppliedColorSignature = ""
+                    self.lastAppliedBaseColorSignature = ""
                     self.colorProfile = "custom"
                 }
             }
         }
     }
 
+    private static func iccFingerprint(_ data: Data?) -> String {
+        guard let data, !data.isEmpty else { return "none" }
+        var hash: UInt64 = 14695981039346656037
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(format: "%016llx-%d", hash, data.count)
+    }
+
     func applyColorProfile() {
-        colorProfileTask?.cancel()
         guard let view = videoView, let session else { return }
         let mode = colorProfile
         let screen = view.window?.screen ?? window?.screen ?? NSScreen.main
@@ -160,12 +267,42 @@ extension PlayerModel {
         let validGamuts = isMetalGPUNext ? ["perceptual", "desaturate", "clip"] : ["desaturate", "clip"]
         let gamutMap = validGamuts.contains(mpvGamutMapping) ? mpvGamutMapping : (isMetalGPUNext ? "perceptual" : "desaturate")
         let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && (isMetalGPUNext || view.supportsExtendedDynamicRangeSurface())
-        let peakNitsForSig = wantsEDR ? Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded()))) : 203
-        let colorSig = "\(isMetalGPUNext)|\(wantsEDR)|\(peakNitsForSig)|\(toneMap)|\(gamutMap)|\(mode)|\(screen?.localizedName ?? "")"
+        let activeICCData: Data? = {
+            switch mode {
+            case "display": return screen?.colorSpace?.iccProfileData
+            case "custom": return UserDefaults.standard.data(forKey: "customICCData")
+            default: return nil
+            }
+        }()
+        let iccSig = (mode == "display" || mode == "custom") ? Self.iccFingerprint(activeICCData) : ""
+        let baseColorSig = "\(isMetalGPUNext)|\(wantsEDR)|\(toneMap)|\(gamutMap)|\(mode)|\(screen?.localizedName ?? "")|\(iccSig)"
+        let previousPeak: Int? = (wantsEDR && mpvEDRActive && baseColorSig == lastAppliedBaseColorSignature) ? mpvEDRPeakNits : nil
+        let peakNits = wantsEDR ? quantizedEDRPeakNits(effectiveHeadroom: effectiveHeadroom, previousPeakNits: previousPeak) : 203
+        let colorSig = "\(baseColorSig)|\(peakNits)"
         if colorSig == lastAppliedColorSignature { return }
+
+        // Fast-path: EDR is already active on the same display/tone-map/gamut and only
+        // dynamic headroom shifted past the hysteresis deadband (e.g., XDR brightness slider
+        // or thermal drift). Update target-peak directly without rebuilding the color pipeline.
+        if wantsEDR && mpvEDRActive && baseColorSig == lastAppliedBaseColorSignature && colorProfileTask == nil {
+            lastAppliedColorSignature = colorSig
+            if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
+            if !isMetalGPUNext {
+                view.setEDRHeadroom(effectiveHeadroom, targetPeakNits: Double(peakNits))
+            }
+            command(["set", "target-peak", String(peakNits)])
+            let transferRaw = (source["gamma"] as? String ?? "").lowercased()
+            let hdrTag = isDolbyVision ? "Dolby Vision" : (["hlg", "arib-std-b67"].contains(transferRaw) ? "HLG" : "HDR10")
+            colorProfileStatus = isMetalGPUNext
+                ? String(format: "Metal gpu-next HDR (%@) · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+                : String(format: "Metal EDR (%@) · Display P3 Linear · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+            return
+        }
+
+        colorProfileTask?.cancel()
         lastAppliedColorSignature = colorSig
+        lastAppliedBaseColorSignature = baseColorSig
         if wantsEDR {
-            let peakNits = Int(min(1600.0, max(250.0, (effectiveHeadroom * 203.0).rounded())))
             let transferRaw = (source["gamma"] as? String ?? "").lowercased()
             let hdrTag = isDolbyVision ? "Dolby Vision" : (["hlg", "arib-std-b67"].contains(transferRaw) ? "HLG" : "HDR10")
             if isMetalGPUNext {
@@ -174,6 +311,7 @@ extension PlayerModel {
                 if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
                 colorProfileStatus = "Configuring Metal gpu-next HDR output…"
                 colorProfileTask = Task { [weak self, weak view, weak session] in
+                    defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
                     guard let self, let view, let session, !Task.isCancelled else { return }
                     let commands = [
                         ["set", "icc-profile-auto", "no"],
@@ -192,6 +330,7 @@ extension PlayerModel {
                     guard accepted else {
                         self.mpvEDRActive = false
                         self.mpvEDRPeakNits = 203
+                        self.lastAppliedBaseColorSignature = ""
                         self.colorProfileStatus = "Unable to configure Metal gpu-next HDR · falling back to SDR tone mapping"
                         return
                     }
@@ -205,6 +344,7 @@ extension PlayerModel {
             if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
             colorProfileStatus = "Configuring Metal EDR output…"
             colorProfileTask = Task { [weak self, weak view, weak session] in
+                defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
                 guard let self, let view, let session, !Task.isCancelled else { return }
                 let iccAccepted = await view.setICCProfileData(nil)
                 guard !Task.isCancelled, self.videoView === view else { return }
@@ -223,6 +363,7 @@ extension PlayerModel {
                     view.setExtendedDynamicRangeEnabled(false)
                     self.mpvEDRActive = false
                     self.mpvEDRPeakNits = 203
+                    self.lastAppliedBaseColorSignature = ""
                     self.colorProfileStatus = "Unable to configure Metal EDR · falling back to SDR tone mapping"
                     return
                 }
@@ -235,25 +376,47 @@ extension PlayerModel {
         if mpvEDRActive { mpvEDRActive = false }
         if mpvEDRPeakNits != 203 { mpvEDRPeakNits = 203 }
 
+        // Separate native parametric gamut/transfer targets (zero double ColorSync on macOS)
+        // from ICC 3DLUT targets (Current Display ICC & Custom RGB ICC).
+        let targetPrim: String
+        let targetTRC: String
+        let useICC: Bool
         let data: Data?
         let label: String
         switch mode {
-        case "display": data = screen?.colorSpace?.iccProfileData; label = "Current Display ICC"
-        case "srgb": data = NSColorSpace.sRGB.iccProfileData; label = "sRGB ICC"
-        case "p3": data = NSColorSpace.displayP3.iccProfileData; label = "Display P3 ICC"
-        case "custom": data = UserDefaults.standard.data(forKey: "customICCData"); label = UserDefaults.standard.string(forKey: "customICCName") ?? "Custom ICC"
-        default: data = nil; label = "Automatic · source metadata"
+        case "display":
+            targetPrim = "auto"; targetTRC = "auto"; useICC = true
+            data = activeICCData; label = "Current Display ICC"
+        case "bt709":
+            targetPrim = "bt.709"; targetTRC = "bt.1886"; useICC = false
+            data = nil; label = "Rec. 709 (BT.1886)"
+        case "srgb":
+            targetPrim = "bt.709"; targetTRC = "srgb"; useICC = false
+            data = nil; label = "sRGB"
+        case "p3":
+            targetPrim = "display-p3"; targetTRC = "srgb"; useICC = false
+            data = nil; label = "Display P3"
+        case "bt2020":
+            targetPrim = "bt.2020"; targetTRC = "bt.1886"; useICC = false
+            data = nil; label = "BT.2020 (SDR)"
+        case "custom":
+            targetPrim = "auto"; targetTRC = "auto"; useICC = true
+            data = activeICCData; label = UserDefaults.standard.string(forKey: "customICCName") ?? "Custom ICC"
+        default:
+            targetPrim = "auto"; targetTRC = "auto"; useICC = false
+            data = nil; label = "Automatic · source metadata"
         }
-        let missingProfile = mode != "auto" && data == nil
+        let missingProfile = useICC && data == nil
         colorProfileStatus = "Configuring output color…"
         colorProfileTask = Task { [weak self, weak view, weak session] in
+            defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
             guard let self, let view, let session, !Task.isCancelled else { return }
-            let iccAccepted = await view.setICCProfileData(data)
+            let iccAccepted = await view.setICCProfileData(useICC ? data : nil)
             guard !Task.isCancelled, self.videoView === view else { return }
             var commands = [
-                ["set", "icc-profile-auto", (data != nil && !isMetalGPUNext) ? "yes" : "no"],
-                ["set", "target-prim", "auto"],
-                ["set", "target-trc", "auto"],
+                ["set", "icc-profile-auto", (useICC && data != nil && !isMetalGPUNext) ? "yes" : "no"],
+                ["set", "target-prim", targetPrim],
+                ["set", "target-trc", targetTRC],
                 ["set", "target-peak", "auto"],
                 ["set", "tone-mapping", toneMap],
                 ["set", "hdr-compute-peak", isMetalGPUNext ? "yes" : "no"],
@@ -261,14 +424,31 @@ extension PlayerModel {
             ]
             if isMetalGPUNext {
                 var iccPath = ""
-                if let data {
-                    let iccURL = FileManager.default.temporaryDirectory.appendingPathComponent("luma-gpu-next-icc.icc")
-                    if (try? data.write(to: iccURL, options: .atomic)) != nil {
+                // Use a content-fingerprinted filename so switching between Display ICC and
+                // Custom ICC (or moving across monitors) always forces mpv/libplacebo to reload.
+                if useICC, let data {
+                    let tempDir = FileManager.default.temporaryDirectory
+                    let fileName = "luma-gpu-next-icc-\(iccSig).icc"
+                    let iccURL = tempDir.appendingPathComponent(fileName)
+                    if !FileManager.default.fileExists(atPath: iccURL.path) {
+                        _ = try? data.write(to: iccURL, options: .atomic)
+                    }
+                    if FileManager.default.fileExists(atPath: iccURL.path) {
                         iccPath = iccURL.path
                     }
+                    // Clean up stale ICC temp files from earlier switches.
+                    if let entries = try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) {
+                        for entry in entries where entry.lastPathComponent.hasPrefix("luma-gpu-next-icc") && entry.lastPathComponent != fileName {
+                            try? FileManager.default.removeItem(at: entry)
+                        }
+                    }
                 }
+                // Keep target-colorspace-hint=yes for Auto and parametric gamut modes so macOS
+                // ColorSync tags CAMetalLayer accurately without double conversion; disable it
+                // only when libplacebo directly targets an ICC profile.
+                let colorspaceHint = iccPath.isEmpty ? "yes" : "no"
                 commands.insert(["set", "icc-profile", iccPath], at: 1)
-                commands.insert(["set", "target-colorspace-hint", "no"], at: 2)
+                commands.insert(["set", "target-colorspace-hint", colorspaceHint], at: 2)
             }
             let accepted = await session.configureColorOutput(commands)
             guard !Task.isCancelled, self.videoView === view else { return }
@@ -277,7 +457,7 @@ extension PlayerModel {
                 return
             }
             self.colorProfileStatus = missingProfile ? "Unavailable ICC · using automatic source metadata"
-                : mode == "auto" ? label : "Configured · \(label)"
+                : mode == "auto" ? (isMetalGPUNext ? "Automatic · ColorSync matched" : label) : "Configured · \(label)"
         }
     }
     var processCPU: String {
@@ -357,9 +537,11 @@ struct PictureSettings: View {
         Text("Display adjustments are non-destructive and saved. Looks replace these five adjustments. Rotation may bypass native enhancement on unsupported orientations.").font(.caption).foregroundStyle(.secondary)
         Picker("Output Color Profile", selection: $model.colorProfile) {
             Text("Automatic · Source Metadata").tag("auto")
+            Text("Rec. 709 (BT.1886)").tag("bt709")
+            Text("sRGB").tag("srgb")
+            Text("Display P3").tag("p3")
+            Text("BT.2020 (SDR)").tag("bt2020")
             Text("Current Display ICC").tag("display")
-            Text("sRGB ICC").tag("srgb")
-            Text("Display P3 ICC").tag("p3")
             if UserDefaults.standard.data(forKey: "customICCData") != nil { Text("Custom ICC").tag("custom") }
         }
         Button("Load RGB ICC Profile…", systemImage: "doc.badge.plus") { model.chooseColorProfile() }
@@ -409,7 +591,7 @@ struct PictureSettings: View {
         Text("Supported local HDR MP4 and MOV files play in this window using AVKit. Other HDR containers (such as MKV/WebM) use mpv 16-bit float EDR output on HDR displays with dynamic peak matching.")
             .font(.caption).foregroundStyle(.secondary)
         Text(model.colorProfileStatus).font(.caption).foregroundStyle(.secondary)
-        Text("ICC describes the output display, not the source. Choose a profile matching your display; sRGB/P3 are manual overrides, not HDR upgrades. Existing HDR enhancement restrictions still apply.").font(.caption).foregroundStyle(.secondary)
+        Text("Automatic uses native macOS ColorSync tagging without double conversion. Rec. 709, sRGB, Display P3, and BT.2020 switch the parametric output gamut/transfer directly; Display ICC and Custom ICC apply a 3DLUT profile.").font(.caption).foregroundStyle(.secondary)
     }
     private func adjustment(_ title: LocalizedStringKey, _ symbol: String, _ value: Binding<Double>) -> some View {
         LabeledContent { HStack {

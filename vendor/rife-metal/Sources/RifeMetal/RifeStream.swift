@@ -126,7 +126,7 @@ public final class RifeStream: @unchecked Sendable {
             for _ in timesteps {
                 let outBuf: CVPixelBuffer
                 if useYUVOut, let pool = nv12OutputPool {
-                    outBuf = try NV12Output.allocate(pool, is10Bit: isP010)
+                    outBuf = try NV12Output.allocate(pool, is10Bit: isP010, source: frame)
                 } else {
                     outBuf = try PixelBufferConvert.makeOutputPixelBuffer(width: paddedW, height: paddedH)
                 }

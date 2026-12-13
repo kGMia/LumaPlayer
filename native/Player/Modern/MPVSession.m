@@ -103,6 +103,8 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     double _seekQueueMS, _seekCommandMS;
     dispatch_source_t _interactionTimer;
     NSString *_scrubPath, *_splitPath;
+    NSDictionary<NSString *, NSNumber *> *_shaderAdaptiveParams;
+    NSString *_lastShaderOpts;
     BOOL _scrubResume, _scrubDirty, _splitDirty, _interactionWaiting;
     double _scrubTarget, _splitTarget, _lastShaderSplit, _rifeDRBATarget, _interactionIssuedAt, _interactionLastDispatch;
     double _splitUpdatedAt, _splitPendingSince;
@@ -478,11 +480,10 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     // Pass 1b: GLSL SR shader chain split (e.g. Anime Fidelity / Restoration + CfL on vo=gpu-next and vo=gpu)
     if (iiveShadersSupportSplit(_shaders)) {
         if (fabs(_lastShaderSplit - _splitTarget) < 0.0005) return NO;
-        NSString *opt = _splitTarget > 0.0005
-            ? [NSString stringWithFormat:@"split_ratio=%.4f", _splitTarget]
-            : @"split_ratio=0.0";
+        NSString *opt = iiveBuildShaderOpts(_splitTarget, _shaderAdaptiveParams);
         if ([self send:@[@"set", @"glsl-shader-opts", opt]] >= 0) {
             _lastShaderSplit = _splitTarget;
+            _lastShaderOpts = opt;
             // Both vo=gpu-next and vo=gpu redraw immediately on glsl-shader-opts changes without a paused exact seek.
             return NO;
         }
@@ -1128,12 +1129,44 @@ static BOOL iiveShadersSupportSplit(NSArray<NSString *> *shaders) {
     for (NSString *path in shaders) {
         if ([path containsString:@"IIVE_Anime_LineArt"] ||
             [path containsString:@"IIVE_Anime_Fidelity"] ||
+            [path containsString:@"IIVE_Anime_Deblock"] ||
             [path containsString:@"IIVE_CfL_Chroma"] ||
             [path containsString:@"IIVE_Anime_Color_Restore"]) {
             return YES;
         }
     }
     return NO;
+}
+static NSString *iiveBuildShaderOpts(double splitRatio, NSDictionary<NSString *, NSNumber *> *adaptiveParams) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:1 + adaptiveParams.count];
+    [parts addObject:(splitRatio > 0.0005
+        ? [NSString stringWithFormat:@"split_ratio=%.4f", splitRatio]
+        : @"split_ratio=0.0")];
+    if (adaptiveParams.count) {
+        NSArray<NSString *> *keys = [adaptiveParams.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) {
+            double v = [adaptiveParams[k] doubleValue];
+            if (isfinite(v)) {
+                [parts addObject:[NSString stringWithFormat:@"%@=%.3f", k, v]];
+            }
+        }
+    }
+    return [parts componentsJoinedByString:@","];
+}
+- (void)setShaderAdaptiveParams:(NSDictionary<NSString *, NSNumber *> *)params {
+    if (_closed) return;
+    NSDictionary<NSString *, NSNumber *> *copy = [params copy] ?: @{};
+    dispatch_async(_queue, ^{
+        if (self->_closed) return;
+        self->_shaderAdaptiveParams = copy;
+        if (!iiveShadersSupportSplit(self->_shaders)) return;
+        double activeSplit = self->_lastShaderSplit >= 0.0 ? self->_lastShaderSplit : 0.0;
+        NSString *opt = iiveBuildShaderOpts(activeSplit, self->_shaderAdaptiveParams);
+        if ([self->_lastShaderOpts isEqualToString:opt]) return;
+        if ([self send:@[@"set", @"glsl-shader-opts", opt]] >= 0) {
+            self->_lastShaderOpts = opt;
+        }
+    });
 }
 - (void)applyFilters:(NSArray<NSString *> *)filters shader:(NSString *)shader {
     [self applyFilters:filters shaders:(shader.length ? @[shader] : @[]) expectedEpoch:0];
@@ -1217,14 +1250,14 @@ static BOOL iiveShadersSupportSplit(NSArray<NSString *> *shaders) {
             [self send:@[@"set",@"glsl-shaders",joinedShaders]];
             self->_shaders=shaderList;
             self->_lastShaderSplit=-1.0;
+            self->_lastShaderOpts=nil;
             if(iiveShadersSupportSplit(shaderList)) {
                 BOOL sameSplitPath = self->_splitPath.length && [[self property:@"path"] isEqual:self->_splitPath];
                 double initialRatio = (sameSplitPath && self->_splitTarget > 0.0005) ? self->_splitTarget : 0.0;
-                NSString *opt = initialRatio > 0.0005
-                    ? [NSString stringWithFormat:@"split_ratio=%.4f", initialRatio]
-                    : @"split_ratio=0.0";
+                NSString *opt = iiveBuildShaderOpts(initialRatio, self->_shaderAdaptiveParams);
                 if ([self send:@[@"set",@"glsl-shader-opts",opt]] >= 0) {
                     self->_lastShaderSplit = initialRatio;
+                    self->_lastShaderOpts = opt;
                 }
             } else {
                 [self send:@[@"set",@"glsl-shader-opts",@""]];
@@ -2056,6 +2089,18 @@ static NSArray *sanitizedFilterList(id rawVF) {
     });
     if (fn) {
         fn((int32_t)width, (int32_t)height, tier == 16 ? 16 : 8);
+    }
+}
+- (void)prewarmAnimeSRWithWidth:(int)width height:(int)height is10Bit:(BOOL)is10Bit {
+    if (_closed) return;
+    typedef void (*PrewarmAnimeSRFn)(int, int, int, const char *);
+    static PrewarmAnimeSRFn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fn = (PrewarmAnimeSRFn)dlsym(RTLD_DEFAULT, "iive_animesr_prewarm");
+    });
+    if (fn) {
+        fn(width, height, is10Bit ? 1 : 0, NULL);
     }
 }
 - (void)prewarmRIFEWithWidth:(int)width height:(int)height tier:(NSString *)tier {

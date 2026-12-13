@@ -138,12 +138,13 @@ import AVFoundation
     }
 
     /// Resource-gated background prewarm for the next local playlist item (all containers via AVURLAsset/libavformat)
-    /// when its resolution differs from the current video: prewarms Apple FI, RIFE, and/or FSRCNNXMetal (.mpsgraphpackage).
+    /// when its resolution differs from the current video: prewarms Apple FI, RIFE, FSRCNNXMetal, and/or AnimeSR ANE.
     func prewarmNextPlaylistAppleFIIfNeeded() {
         let wantsAppleFI = (fi == "apple")
         let wantsRIFE = (fi == "rife")
         let wantsFSR = sr.hasPrefix("fsrcnnx_metal")
-        guard (wantsAppleFI || wantsRIFE || wantsFSR), master, !fallback, loaded, hasMotionVideo, !systemHDRActive,
+        let wantsAnimeNeural = (sr == "anime_neural")
+        guard (wantsAppleFI || wantsRIFE || wantsFSR || wantsAnimeNeural), master, !fallback, loaded, hasMotionVideo, !systemHDRActive,
               !paused, !windowTransition, !liveResizing, !enhancementWarming,
               scrubPath == nil, timeline.pendingSeek == nil,
               duration.isFinite, duration >= 10.0 else { return }
@@ -170,7 +171,8 @@ import AVFoundation
         let rifeTier = rifePerformance.effectiveTier(tier)
         let fsrTier: Int32 = (sr == "fsrcnnx_metal16") ? 16 : 8
         let fiKeyPart = wantsAppleFI ? "apple-\(factor)-\(quality)" : (wantsRIFE ? "rife-\(rifeTier)" : "no-fi")
-        let key = "\(nextPath)|\(fiKeyPart)|\(wantsFSR ? "fsr\(fsrTier)" : "no-sr")"
+        let srKeyPart = wantsAnimeNeural ? "animesr" : (wantsFSR ? "fsr\(fsrTier)" : "no-sr")
+        let key = "\(nextPath)|\(fiKeyPart)|\(srKeyPart)"
         guard key != nextPrewarmKey else { return }
         nextPrewarmKey = key
         nextPrewarmTask?.cancel()
@@ -195,13 +197,20 @@ import AVFoundation
             guard nw >= 64, nh >= 64, (nw & 1) == 0, (nh & 1) == 0, nw <= 3840, nh <= 2160,
                   (nw != curW || nh != curH) else { return }
             let finalW = Int32(nw), finalH = Int32(nh)
+            let canPrewarmAnimeSR = wantsAnimeNeural && finalW <= 1920 && finalH <= 1080
+            // AnimeSR runs before FI at native FPS, so downstream FI receives 2x dimensions.
+            let fiW: Int32 = canPrewarmAnimeSR ? min(3840, finalW * 2) : finalW
+            let fiH: Int32 = canPrewarmAnimeSR ? min(2160, finalH * 2) : finalH
             await MainActor.run {
                 guard let self, !self.paused, self.nextPrewarmKey == key else { return }
+                if canPrewarmAnimeSR && self.sr == "anime_neural" {
+                    self.session?.prewarmAnimeSR(withWidth: finalW, height: finalH, is10Bit: self.appleFIHDRSupported)
+                }
                 if wantsAppleFI && self.fi == "apple" {
-                    self.session?.prewarmAppleFI(withWidth: finalW, height: finalH, factor: Int32(factor), quality: quality, is10Bit: self.appleFIHDRSupported)
+                    self.session?.prewarmAppleFI(withWidth: fiW, height: fiH, factor: Int32(factor), quality: quality, is10Bit: self.appleFIHDRSupported)
                 }
                 if wantsRIFE && self.fi == "rife" {
-                    self.session?.prewarmRIFE(withWidth: finalW, height: finalH, tier: rifeTier)
+                    self.session?.prewarmRIFE(withWidth: fiW, height: fiH, tier: rifeTier)
                 }
                 if wantsFSR && self.sr.hasPrefix("fsrcnnx_metal") && finalW <= 2560 && finalH <= 1440 {
                     self.session?.prewarmFSRCNNX(withWidth: finalW, height: finalH, tier: fsrTier)
@@ -210,15 +219,17 @@ import AVFoundation
         }
     }
 
-    /// Background MPSGraph prewarm for FSRCNNXMetal so enabling SR or toggling tiers avoids first-frame stalls.
+    /// Background prewarm for FSRCNNXMetal (MPSGraph) or AnimeSR (Core ML ANE) so enabling SR or toggling tiers avoids first-frame stalls.
     func prewarmFSRCNNXIfNeeded() {
         guard loaded, hasMotionVideo, !systemHDRActive, (metalSRColorSupported || appleFIHDRSupported),
               !windowTransition, !liveResizing, !enhancementWarming else { return }
         let rawW = (source["w"] as? NSNumber)?.intValue ?? 0
         let rawH = (source["h"] as? NSNumber)?.intValue ?? 0
         guard rawW >= 64, rawH >= 64, rawW <= 2560, rawH <= 1440, (rawW & 1) == 0, (rawH & 1) == 0 else { return }
+        let wantsAnimeNeural = (rawW <= 1920 && rawH <= 1080) && ((sr == "anime_neural") || (detectedAnimeResult.isAnime && min(rawW, rawH) <= 576))
+        let use10Bit = isHDRSource || sourceBitDepth >= 10
         let targetTier: Int32 = (sr == "fsrcnnx_metal16") ? 16 : 8
-        let key = "\(rawW)x\(rawH)|\(targetTier)"
+        let key = wantsAnimeNeural ? "animesr|\(rawW)x\(rawH)|\(use10Bit ? 1 : 0)" : "fsr|\(rawW)x\(rawH)|\(targetTier)"
         guard key != fsrPrewarmKey else { return }
         fsrPrewarmKey = key
         fsrPrewarmTask?.cancel()
@@ -227,7 +238,11 @@ import AVFoundation
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.loaded, self.fsrPrewarmKey == key else { return }
-                self.session?.prewarmFSRCNNX(withWidth: Int32(rawW), height: Int32(rawH), tier: targetTier)
+                if wantsAnimeNeural {
+                    self.session?.prewarmAnimeSR(withWidth: Int32(rawW), height: Int32(rawH), is10Bit: use10Bit)
+                } else {
+                    self.session?.prewarmFSRCNNX(withWidth: Int32(rawW), height: Int32(rawH), tier: targetTier)
+                }
             }
         }
     }

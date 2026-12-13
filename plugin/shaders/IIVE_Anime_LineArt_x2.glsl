@@ -4,6 +4,12 @@
 //!MAXIMUM 1.0
 0.0
 
+//!PARAM line_strength
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.5
+1.0
+
 //!DESC LumaPlayer Anime Line-Art 2x (Pass 1: Edge Thinning + Anti-Ringing)
 //!HOOK LUMA
 //!BIND HOOKED
@@ -38,7 +44,8 @@ vec4 hook() {
     float localRange = lmax - lmin;
     // Normalized Sobel coherence distinguishes true 2D ink strokes from isolated film grain.
     float coherence = (grad * 0.25) / (localRange + 0.015);
-    float noiseGate = smoothstep(0.24, 0.58, coherence);
+    float gateLo = mix(0.32, 0.24, clamp(line_strength, 0.0, 1.0));
+    float noiseGate = smoothstep(gateLo, gateLo + 0.34, coherence);
     // Converge sharpening on already razor-sharp native BD edges to prevent white halos.
     float sharpGuard = 1.0 - 0.45 * smoothstep(0.45, 0.85, localRange);
 
@@ -46,8 +53,8 @@ vec4 hook() {
     float avg = (n + s + w + e) * 0.25;
     float detail = c - avg;
     float edgeMask = smoothstep(0.03, 0.15, grad) * noiseGate;
-    float thinStrength = (c < avg) ? 0.42 : 0.22;
-    float baseGain = 0.34 * smoothstep(0.02, 0.09, grad) * noiseGate;
+    float thinStrength = ((c < avg) ? 0.42 : 0.22) * line_strength;
+    float baseGain = 0.34 * line_strength * smoothstep(0.02, 0.09, grad) * noiseGate;
     float enhanced = c + detail * (baseGain + thinStrength * edgeMask) * sharpGuard;
 
     // Clamp tightly within local neighborhood to prevent haloing or HDR overshoot.

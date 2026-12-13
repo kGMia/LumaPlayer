@@ -1018,7 +1018,7 @@ extension PlayerModel {
         }
         // Offline mpv --o encoding does not execute vo_gpu GLSL user shaders; map active GLSL SR/Anime shaders
         // to their native Metal SR equivalent (and SDR old-anime color restore) so export matches preview.
-        let hasNativeSR = result.contains { $0.contains("iive-fsrcnnx") || $0.contains("mode=sr") || $0.contains("mode=metalfx") || $0.contains(":sr=") }
+        let hasNativeSR = result.contains { $0.contains("iive-fsrcnnx") || $0.contains("mode=sr") || $0.contains("mode=metalfx") || $0.contains("mode=animesr") || $0.contains(":sr=") }
         let normSR = PlayerEnhancementPlanner.normalizedSRMode(sr)
         if master && !activeAppliedShaders.isEmpty && !hasNativeSR {
             let dv8Arg = isDolbyVisionProfile8 ? ":dv8=yes" : ""
@@ -1065,6 +1065,7 @@ extension PlayerModel {
                 case "fsrcnnx_metal16": parts.append("FSRCNNX 16 Metal 2×")
                 case "apple": parts.append("Apple SR")
                 case "metalfx": parts.append("MetalFX Spatial")
+                case "anime_neural": parts.append("Anime Neural 2× ANE")
                 case "anime_fidelity": parts.append("Anime Fidelity → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
                 case "anime_restoration": parts.append("Anime Restore → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
                 case "anime_lineart": parts.append("Anime LineArt → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))

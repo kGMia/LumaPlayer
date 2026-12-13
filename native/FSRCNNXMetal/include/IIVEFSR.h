@@ -21,6 +21,9 @@ CVPixelBufferRef iive_fsr_process_split(void *handle, CVPixelBufferRef input, in
 CVPixelBufferRef iive_fsr_process_split_orig(void *handle, CVPixelBufferRef input, CVPixelBufferRef orig_source, int32_t left, int32_t orig_left, float split_ratio);
 // Double-buffered async batch SR: overlaps GPU execution across count frames, returning count +1 outputs.
 int32_t iive_fsr_process_batch(void *handle, const CVPixelBufferRef *inputs, int32_t count, int32_t left, float split_ratio, CVPixelBufferRef *outputs);
+// Same as iive_fsr_process_batch, with optional per-frame original surfaces (orig_sources[i] may be NULL
+// to sample inputs[i] on the left of split_ratio; used for fused FI+FSRCNNX split comparison).
+int32_t iive_fsr_process_batch_orig(void *handle, const CVPixelBufferRef *inputs, const CVPixelBufferRef *orig_sources, int32_t count, int32_t left, int32_t orig_left, float split_ratio, CVPixelBufferRef *outputs);
 void iive_fsr_destroy(void *handle);
 // Serial worker, after inference: reclaim idle surfaces without recompiling.
 void iive_fsr_trim(void *handle);

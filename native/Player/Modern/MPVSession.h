@@ -27,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)previewScrubTo:(double)seconds expectedPath:(NSString *)path NS_SWIFT_NAME(previewScrub(to:expectedPath:));
 - (void)cancelScrubForPath:(NSString *)path NS_SWIFT_NAME(cancelScrub(forPath:));
 - (void)updateSplit:(double)ratio expectedPath:(NSString *)path NS_SWIFT_NAME(updateSplit(_:expectedPath:));
+- (void)setShaderAdaptiveParams:(NSDictionary<NSString *, NSNumber *> *)params NS_SWIFT_NAME(setShaderAdaptiveParams(_:));
 - (void)setRifeDRBA:(double)strength NS_SWIFT_NAME(setRifeDRBA(_:));
 - (void)saveFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveSourceFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
@@ -39,6 +40,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality;
 - (void)prewarmAppleFIWithWidth:(int)width height:(int)height factor:(int)factor quality:(NSString *)quality is10Bit:(BOOL)is10Bit;
 - (void)prewarmFSRCNNXWithWidth:(int)width height:(int)height tier:(int)tier;
+- (void)prewarmAnimeSRWithWidth:(int)width height:(int)height is10Bit:(BOOL)is10Bit;
 - (void)prewarmRIFEWithWidth:(int)width height:(int)height tier:(NSString *)tier;
 - (void)setRIFEPerformanceState:(NSDictionary<NSString *, NSString *> *)state;
 // Display-only sampling. Playback safety and diagnostic recording stay at 4 Hz.

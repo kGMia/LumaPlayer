@@ -240,21 +240,25 @@ kernel void rifeFinalWarpBlendToP010(texture2d<half, access::sample> src0 [[text
                                      constant float &valueScale [[buffer(4)]],
                                      constant uint &splitX [[buffer(5)]],
                                      constant float2 &drbaParams [[buffer(6)]],
+                                     constant uint &useBT709 [[buffer(7)]],
                                      uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= uvPlane.get_width() || gid.y >= uvPlane.get_height()) return;
     constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
+    float3 yCoeff = (useBT709 != 0u) ? float3(0.2126f, 0.7152f, 0.0722f) : float3(0.2627f, 0.6780f, 0.0593f);
+    float cbDiv = (useBT709 != 0u) ? 1.8556f : 1.8814f;
+    float crDiv = (useBT709 != 0u) ? 1.5748f : 1.4746f;
     float3 average = 0;
     for (uint y = 0; y < 2; y++) for (uint x = 0; x < 2; x++) {
         uint2 p = gid * 2 + uint2(x, y);
         float3 rgb = (splitX > 0u && p.x < splitX)
             ? clamp(float3(src0.sample(nearestSampler, float2(p) + 0.5f).rgb), 0.0f, 1.0f)
             : finalWarpedBlendedRGB(p, src0, src1, flow, mask, fullDim, intDim, valueScale, drbaParams);
-        float luma = dot(rgb, float3(0.2627f, 0.6780f, 0.0593f));
+        float luma = dot(rgb, yCoeff);
         yPlane.write(float4(clamp((4096.0f + 56064.0f * luma) / 65535.0f, 4096.0f / 65535.0f, 60160.0f / 65535.0f), 0, 0, 1), p);
         average += rgb * 0.25f;
     }
-    float luma = dot(average, float3(0.2627f, 0.6780f, 0.0593f));
-    float2 chroma = float2((average.b - luma) / 1.8814f, (average.r - luma) / 1.4746f);
+    float luma = dot(average, yCoeff);
+    float2 chroma = float2((average.b - luma) / cbDiv, (average.r - luma) / crDiv);
     float2 uvOut = clamp((float2(32768.0f) + 57344.0f * chroma) / 65535.0f, float2(4096.0f / 65535.0f), float2(61440.0f / 65535.0f));
     uvPlane.write(float4(uvOut, 0, 1), gid);
 }

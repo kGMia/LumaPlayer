@@ -266,6 +266,7 @@ private struct VideoHUDTechnicalCard: View {
             case "fsrcnnx16": return "FSR16"
             case "anime_fidelity": return "AFid"
             case "anime_restoration": return "ARes"
+            case "anime_neural": return "ANE"
             default: return "SR"
             }
         }()

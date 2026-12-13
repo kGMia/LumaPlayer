@@ -322,6 +322,7 @@ struct MediaTrack: Identifiable, Equatable {
     @Published var mpvEDRPeakNits = 203
     var lastEDRConfigKey = ""
     var lastAppliedColorSignature = ""
+    var lastAppliedBaseColorSignature = ""
     var lastAppliedSubtitlePlan: SubtitleAppearanceCommandPlan? = nil
     var startupQuietUntil = 0.0
     private var systemHDRAttempt = ""
@@ -337,6 +338,28 @@ struct MediaTrack: Identifiable, Equatable {
         let screen = videoView?.window?.screen ?? window?.screen ?? NSScreen.main
         let val = Double(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
         return val.isFinite ? max(1.0, val) : 1.0
+    }
+    var displayPotentialEDRHeadroom: Double {
+        let screen = videoView?.window?.screen ?? window?.screen ?? NSScreen.main
+        let val = Double(screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0)
+        return val.isFinite ? max(1.0, val) : 1.0
+    }
+    var displayEDRInspectorSummary: String {
+        let hz = currentDisplayRefreshHz()
+        let hzText = hz >= 24.0 ? String(format: "%.0f Hz", hz.rounded()) : nil
+        let cur = displayEDRHeadroom
+        let pot = max(cur, displayPotentialEDRHeadroom)
+        let edrText: String
+        if systemHDRActive {
+            edrText = cur > 1.05 ? String(format: "System HDR · EDR %.1f×/%.1f×", cur, pot) : "System HDR"
+        } else if mpvEDRActive {
+            edrText = String(format: "EDR %.1f×/%.1f× · %d nits", cur, pot, mpvEDRPeakNits)
+        } else if cur > 1.05 {
+            edrText = String(format: "SDR · Cap %.1f×/%.1f×", cur, pot)
+        } else {
+            edrText = "SDR · 203 nits"
+        }
+        return [hzText, edrText].compactMap { $0 }.joined(separator: " · ")
     }
     var systemHDRHUDOutputDescription: String {
         let headroom = displayEDRHeadroom
@@ -617,9 +640,17 @@ struct MediaTrack: Identifiable, Equatable {
             }
         }
     }
+    private var fiManualSelectionPinned = UserDefaults.standard.bool(forKey: "fiManualSelectionPinned")
     @Published var fi: String {
         didSet {
             if preferencesReady {
+                if !isApplyingSyncedSettings && oldValue != fi {
+                    fiManualSelectionPinned = true
+                    defaults.set(true, forKey: "fiManualSelectionPinned")
+                    if autoEnhancementProfile {
+                        lastAutoProfileKey = ""
+                    }
+                }
                 if !supportsSplitComparison && srCompare { srCompare = false }
                 configure()
             }
@@ -627,7 +658,20 @@ struct MediaTrack: Identifiable, Equatable {
     }
     @Published var tier: String { didSet { if preferencesReady { configure() } } }
     @Published var targetFPS: Int { didSet { if preferencesReady { configure() } } }
-    @Published var appleFIFactor: Int { didSet { if preferencesReady { configure() } } }
+    @Published var appleFIFactor: Int {
+        didSet {
+            if preferencesReady {
+                if !isApplyingSyncedSettings && oldValue != appleFIFactor {
+                    fiManualSelectionPinned = true
+                    defaults.set(true, forKey: "fiManualSelectionPinned")
+                    if autoEnhancementProfile {
+                        lastAutoProfileKey = ""
+                    }
+                }
+                configure()
+            }
+        }
+    }
     @Published var appleFIQuality: String { didSet { if preferencesReady { configure() } } }
     @Published var automatic: Bool { didSet { if preferencesReady { configure() } } }
     @Published var autoEnhancementProfile = UserDefaults.standard.bool(forKey: "autoEnhancementProfile") {
@@ -647,6 +691,7 @@ struct MediaTrack: Identifiable, Equatable {
     var lastAutoDebandValue: Bool? = nil
     private var lastAppliedDebandAnimeState: Bool? = nil
     var lastAppliedDebandNoiseTier: Int = 1
+    var lastAppliedShaderAdaptiveKey: String = ""
     var currentDebandNoiseTierLabel: String {
         switch lastAppliedDebandNoiseTier {
         case 0: return "Clean"
@@ -679,7 +724,7 @@ struct MediaTrack: Identifiable, Equatable {
         }
     }
     var supportsSRComparison: Bool {
-        ["fsrcnnx_metal8", "fsrcnnx_metal16", "metalfx", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(sr)
+        ["fsrcnnx_metal8", "fsrcnnx_metal16", "metalfx", "anime_neural", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(sr)
     }
     var supportsFIComparison: Bool { fi == "apple" || fi == "rife" }
     var supportsSplitComparison: Bool { supportsSRComparison || supportsFIComparison }
@@ -692,9 +737,10 @@ struct MediaTrack: Identifiable, Equatable {
         let isFused = fiMeta["fused_sr"] == "yes"
         let metadata = isFused ? fiMeta : meta("iive-sr")
         let reportedBackend = (isFused ? metadata["sr_backend"] : metadata["backend"]) ?? ""
-        let colorOK = (sr == "metalfx" || sr.hasPrefix("fsrcnnx_metal")) ? (sdr || hdrSRColorSupported) : metalSRColorSupported
+        let colorOK = (sr == "metalfx" || sr == "anime_neural" || sr.hasPrefix("fsrcnnx_metal")) ? (sdr || hdrSRColorSupported) : metalSRColorSupported
         let backendOK: Bool = {
             if sr == "metalfx" { return ["apple-metalfx", "apple-metalfx-hdr"].contains(reportedBackend) }
+            if sr == "anime_neural" { return ["apple-animesr-ane", "apple-animesr-ane-hdr"].contains(reportedBackend) }
             let expected = sr == "fsrcnnx_metal16" ? "fsrcnnx16-mpsgraph" : "fsrcnnx8-mpsgraph"
             return reportedBackend == expected
         }()
@@ -869,6 +915,7 @@ struct MediaTrack: Identifiable, Equatable {
             case "apple": stages.append("Apple SR")
             case "metalfx": stages.append(activeMetalFXDisplayLabel)
             case "fsrcnnx8", "fsrcnnx16": stages.append("FSRCNNX GLSL")
+            case "anime_neural": stages.append("Anime Neural 2× ANE")
             case "anime_fidelity": stages.append("Anime Fidelity 2×")
             case "anime_restoration", "anime_lineart": stages.append("Anime Restoration 2×")
             default: break
@@ -1294,12 +1341,13 @@ struct MediaTrack: Identifiable, Equatable {
         }()
         if appleFIFactor != nextAppleFactor { appleFIFactor = nextAppleFactor; enhancementChanged = true }
         let nextAppleQuality: String = {
-            let v = defaults.string(forKey: "appleFIQuality") ?? "low_latency"
-            return ["low_latency", "normal", "quality"].contains(v) ? v : "low_latency"
+            let v = defaults.string(forKey: "appleFIQuality") ?? "normal"
+            return ["normal", "quality"].contains(v) ? v : "normal"
         }()
         if appleFIQuality != nextAppleQuality { appleFIQuality = nextAppleQuality; enhancementChanged = true }
         let nextAutomatic = defaults.object(forKey: "automatic") as? Bool ?? true
         if automatic != nextAutomatic { automatic = nextAutomatic; enhancementChanged = true }
+        fiManualSelectionPinned = defaults.bool(forKey: "fiManualSelectionPinned")
         let nextAutoProfile = defaults.bool(forKey: "autoEnhancementProfile")
         if autoEnhancementProfile != nextAutoProfile { autoEnhancementProfile = nextAutoProfile }
         let nextSRScale = preference("srMinimumScale", default: 1.3, range: 1.05...2.0)
@@ -1502,8 +1550,9 @@ struct MediaTrack: Identifiable, Equatable {
             let savedFactor = defaults.integer(forKey: "appleFIFactor")
             appleFIFactor = [2, 4].contains(savedFactor) ? savedFactor : 2
         }
-        let savedAppleQuality = defaults.string(forKey: "appleFIQuality") ?? "low_latency"
-        appleFIQuality = ["low_latency", "normal", "quality"].contains(savedAppleQuality) ? savedAppleQuality : "low_latency"
+        let savedAppleQuality = defaults.string(forKey: "appleFIQuality") ?? "normal"
+        appleFIQuality = ["normal", "quality"].contains(savedAppleQuality) ? savedAppleQuality : "normal"
+        if savedAppleQuality != appleFIQuality { defaults.set(appleFIQuality, forKey: "appleFIQuality") }
         automatic = defaults.object(forKey: "automatic") as? Bool ?? true
         recent = (defaults.stringArray(forKey: "recent") ?? []).filter { $0.hasPrefix("/") }
         defaults.set(recent, forKey: "recent")
@@ -1520,12 +1569,14 @@ struct MediaTrack: Identifiable, Equatable {
             if lower == "4" || lower == "4x" { appleFIFactor = 4 }
             else if lower == "2" || lower == "2x" { appleFIFactor = 2 }
         }
-        if let value = argument("--apple-fi-quality"), ["low_latency", "normal", "quality"].contains(value.lowercased()) {
-            appleFIQuality = value.lowercased()
+        if let value = argument("--apple-fi-quality") {
+            let lower = value.lowercased()
+            if lower == "quality" { appleFIQuality = "quality" }
+            else if lower == "normal" || lower == "low_latency" { appleFIQuality = "normal" }
         }
         if let value = argument("--tier"), ["fast", "balanced", "hq"].contains(value) { tier = value }
-        if let value = argument("--sr"), ["off", "fsrcnnx8", "fsrcnnx16", "fsrcnnx_metal8", "fsrcnnx_metal16", "apple", "metalfx", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(value) { sr = PlayerEnhancementPlanner.normalizedSRMode(value) }
-        if let value = argument("--fi"), ["off", "rife", "apple"].contains(value) { fi = value }
+        if let value = argument("--sr"), ["off", "fsrcnnx8", "fsrcnnx16", "fsrcnnx_metal8", "fsrcnnx_metal16", "apple", "metalfx", "anime_neural", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(value) { sr = PlayerEnhancementPlanner.normalizedSRMode(value) }
+        if let value = argument("--fi"), ["off", "rife", "apple"].contains(value) { fi = value; fiManualSelectionPinned = true }
         if let value = argument("--renderer"), ["opengl", "gpu-next-metal"].contains(value) { videoRendererBackend = value }
         preferencesReady = true
         menuState.sync(from: self)
@@ -1557,6 +1608,16 @@ struct MediaTrack: Identifiable, Equatable {
                     let matchesVideo = self.videoView?.window.map { ObjectIdentifier($0) == senderID } ?? false
                     guard matchesMain || matchesVideo else { return }
                     self.handleDisplayOrWakeChange(reason: "window-screen")
+                }
+            },
+            center.addObserver(forName: NSWindow.didChangeBackingPropertiesNotification, object: nil, queue: .main) { [weak self] note in
+                let senderID = note.object.map { ObjectIdentifier($0 as AnyObject) }
+                MainActor.assumeIsolated {
+                    guard let self, let senderID else { return }
+                    let matchesMain = self.window.map { ObjectIdentifier($0) == senderID } ?? false
+                    let matchesVideo = self.videoView?.window.map { ObjectIdentifier($0) == senderID } ?? false
+                    guard matchesMain || matchesVideo else { return }
+                    self.handleDisplayOrWakeChange(reason: "backing-props")
                 }
             }
         ]
@@ -1603,11 +1664,15 @@ struct MediaTrack: Identifiable, Equatable {
         // across monitor switches or sleep/wake transitions without tripping AI fallback.
         lastEDRConfigKey = ""
         lastAppliedColorSignature = ""
+        lastAppliedBaseColorSignature = ""
+        lastAutoProfileKey = ""
         rifePerformance.suspend()
         settledSamples = 0
         badSamples = 0
         applyColorProfile()
         if loaded && hasMotionVideo && !systemHDRActive {
+            applyAutoEnhancementProfileIfNeeded()
+            apply()
             let effectiveFPS: Double = {
                 if let vf = number("estimated-vf-fps"), vf.isFinite, vf >= 10.0, vf <= 240.0 { return vf }
                 if let cf = number("container-fps"), cf.isFinite, cf >= 10.0, cf <= 240.0 { return cf * max(0.25, speed) }
@@ -1765,6 +1830,7 @@ struct MediaTrack: Identifiable, Equatable {
         fileEpoch = ""
         lastEDRConfigKey = ""
         lastAppliedColorSignature = ""
+        lastAppliedBaseColorSignature = ""
         lastAppliedSubtitlePlan = nil
         cachedPlaylist = nil
         cachedChapters = nil
@@ -2533,6 +2599,7 @@ struct MediaTrack: Identifiable, Equatable {
             lastAutoDebandValue = nil
             lastAppliedDebandAnimeState = nil
             lastAppliedDebandNoiseTier = 1
+            lastAppliedShaderAdaptiveKey = ""
             contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil
             contentTypeAnalysisPath = ""
             contentTypeNFO = Self.makeNFOSignals(from: MediaNFOCache.shared.lookup(path).value)
@@ -2742,13 +2809,15 @@ struct MediaTrack: Identifiable, Equatable {
         if now - lastSave > 10 { savePosition() }
         let hdrKey = "\(path)|\((value["media-epoch"] as? NSNumber)?.uint64Value ?? 0)"
         let transfer = (source["gamma"] as? String ?? "").lowercased()
-        // Key only on effective color/EDR output parameters (never path/epoch), so switching
-        // between same-colorspace videos avoids redundant gpu-next swapchain/shader rebuilds.
-        let edrSyncKey = "\(isHDRSource)|\(isDolbyVision)|\(transfer)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(colorProfile)|\(Int((displayEDRHeadroom * 10).rounded()))"
+        // Key base color/EDR config separately from live headroom so XDR brightness shifts
+        // take the zero-rebuild target-peak fast-path without re-applying subtitle configs.
+        let edrSyncKey = "\(isHDRSource)|\(isDolbyVision)|\(transfer)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(colorProfile)"
         if loaded && edrSyncKey != lastEDRConfigKey {
             lastEDRConfigKey = edrSyncKey
             applyColorProfile()
             applySubtitleAppearance()
+        } else if loaded && isHDRSource && mpvEDREnabled && !systemHDRActive {
+            applyColorProfile()
         }
         if automaticSystemHDR, !systemHDRActive, loaded, hasMotionVideo,
            path.hasPrefix("/"), ["mp4", "mov", "m4v"].contains(URL(fileURLWithPath: path).pathExtension.lowercased()),
@@ -2962,6 +3031,17 @@ struct MediaTrack: Identifiable, Equatable {
         lastAutoProfileKey = rec.key
 
         var summary = rec.summary
+        if fiManualSelectionPinned {
+            summary = summary
+                .replacingOccurrences(of: " + Apple FI 2×", with: "")
+                .replacingOccurrences(of: " + Apple FI 4×", with: "")
+            switch fi {
+            case "rife": summary += " · RIFE"
+            case "apple": summary += " · Apple FI \(appleFIFactor)×"
+            case "off": summary += " · FI Off"
+            default: break
+            }
+        }
         let animeDebandMode = rec.animeDetection.isAnime
         let needDebandSync = (lastAutoDebandValue != rec.lowBitrateDeband) || (lastAppliedDebandAnimeState != animeDebandMode)
         if needDebandSync {
@@ -2974,20 +3054,24 @@ struct MediaTrack: Identifiable, Equatable {
         }
 
         if autoProfileSummary != summary { autoProfileSummary = summary }
-        let changed = (sr != rec.targetSR) || (fi != rec.targetFI) || (rec.targetFI == "apple" && appleFIFactor != rec.targetFactor)
+        let targetFI = fiManualSelectionPinned ? fi : rec.targetFI
+        let targetFactor = fiManualSelectionPinned ? appleFIFactor : rec.targetFactor
+        let changed = (sr != rec.targetSR) || (fi != targetFI) || (targetFI == "apple" && appleFIFactor != targetFactor)
         if changed {
             let prevReady = preferencesReady
             preferencesReady = false
             sr = rec.targetSR
-            fi = rec.targetFI
-            if rec.targetFI == "apple" { appleFIFactor = rec.targetFactor }
+            fi = targetFI
+            if targetFI == "apple" { appleFIFactor = targetFactor }
             if !supportsSplitComparison && srCompare { srCompare = false }
             preferencesReady = prevReady
             // Commit synchronously so the immediately following apply() builds the final filter chain in a single pass.
             rifePerformance.reset()
             defaults.set(sr, forKey: "sr")
-            defaults.set(fi, forKey: "fi")
-            defaults.set(appleFIFactor, forKey: "appleFIFactor")
+            if !fiManualSelectionPinned {
+                defaults.set(fi, forKey: "fi")
+                defaults.set(appleFIFactor, forKey: "appleFIFactor")
+            }
             srScaleEligible = false
             shaderFailed = false; unverifiedSamples = 0; badSamples = 0; settledSamples = 0
             if fallback { fallback = false }
@@ -3062,6 +3146,8 @@ struct MediaTrack: Identifiable, Equatable {
             isAnimeSource: detectedAnimeResult.isAnime,
             autoEnhancementProfile: autoEnhancementProfile,
             rifeDRBAMode: rifeDRBAMode,
+            videoBitrate: number("video-bitrate") ?? 0,
+            sourceBitDepth: sourceBitDepth,
             autoDownsampleLowEffectiveSource: autoDownsampleLowEffectiveSource,
             effectiveSourceProfile: effectiveSourceProfile,
             deinterlaceMode: deinterlaceMode,
@@ -3111,10 +3197,12 @@ struct MediaTrack: Identifiable, Equatable {
             let currentEpoch = (telemetry.raw["media-epoch"] as? NSNumber)?.uint64Value ?? 0
             session?.applyFilters(output.filters, shaders: output.shaders, expectedEpoch: currentEpoch); lastPlan = plan; settledSamples = 0
             lastAppliedRifeDRBA = -1.0
+            lastAppliedShaderAdaptiveKey = ""
             if srCompare && supportsSplitComparison {
                 session?.updateSplit(srSplitRatio, expectedPath: path)
             }
         }
+        syncAdaptiveAnimeShaderParams()
         if abs(output.rifeDRBAStrength - lastAppliedRifeDRBA) > 1e-4 {
             session?.setRifeDRBA(output.rifeDRBAStrength)
             lastAppliedRifeDRBA = output.rifeDRBAStrength

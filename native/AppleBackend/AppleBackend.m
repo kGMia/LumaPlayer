@@ -17,11 +17,12 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "    uint _pad;\n"
 "};\n"
 "\n"
-"// Fused 2x2-block NV12/P010 -> RGBA16F.\n"
-"// Each thread reads chroma once and writes 4 luma-aligned RGBA16F pixels (4x fewer UV reads).\n"
+"// Fused 2x2-block NV12/P010 -> RGBA16F with hardware subpixel chroma reconstruction.\n"
+"// Uses exact center-sited / MPEG-2 left-sited phase alignment per luma pixel via GPU TMU,\n"
+"// eliminating 2x2 chroma blocking on MetalFX SR and Apple FRC/HDR without extra passes.\n"
 "kernel void nv12ToRGBA16FFused(\n"
 "    texture2d<float, access::read> yTex [[texture(0)]],\n"
-"    texture2d<float, access::read> uvTex [[texture(1)]],\n"
+"    texture2d<float, access::sample> uvTex [[texture(1)]],\n"
 "    texture2d<half, access::write> outTex [[texture(2)]],\n"
 "    constant FRCConvertParams &params [[buffer(0)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
@@ -29,41 +30,39 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "    uint outW = outTex.get_width();\n"
 "    uint outH = outTex.get_height();\n"
 "    if (base.x >= outW || base.y >= outH) return;\n"
+"    constexpr sampler uvLin(coord::pixel, address::clamp_to_edge, filter::linear);\n"
 "    float yBias = params.is10Bit ? (4096.0f / 65535.0f) : (16.0f / 255.0f);\n"
 "    float yInvSpan = params.is10Bit ? (65535.0f / 56064.0f) : (255.0f / 219.0f);\n"
 "    float uvMid = params.is10Bit ? (32768.0f / 65535.0f) : (128.0f / 255.0f);\n"
 "    float uvInvSpan = params.is10Bit ? (65535.0f / 57344.0f) : (255.0f / 224.0f);\n"
-"    float2 uvSample = uvTex.read(gid).rg;\n"
-"    if (params.leftChroma != 0u) {\n"
-"        uint uvW = uvTex.get_width();\n"
-"        float2 uvRight = uvTex.read(uint2(min(gid.x + 1u, uvW - 1u), gid.y)).rg;\n"
-"        uvSample = mix(uvSample, uvRight, 0.25f);\n"
-"    }\n"
-"    float cb = (uvSample.x - uvMid) * uvInvSpan;\n"
-"    float cr = (uvSample.y - uvMid) * uvInvSpan;\n"
-"    float dr, dg, db;\n"
-"    if (params.matrixCode == 1u) {\n"
-"        dr =  1.402000f * cr;\n"
-"        dg = -0.344136f * cb - 0.714136f * cr;\n"
-"        db =  1.772000f * cb;\n"
-"    } else if (params.matrixCode == 2u) {\n"
-"        dr =  1.474600f * cr;\n"
-"        dg = -0.164553f * cb - 0.571353f * cr;\n"
-"        db =  1.881400f * cb;\n"
-"    } else {\n"
-"        dr =  1.574800f * cr;\n"
-"        dg = -0.187324f * cb - 0.468124f * cr;\n"
-"        db =  1.855600f * cb;\n"
-"    }\n"
+"    float uvXOffset = (params.leftChroma != 0u) ? 1.0f : 0.5f;\n"
+"    float lo = params.is10Bit ? -0.25f : 0.0f;\n"
+"    float hi = params.is10Bit ?  1.25f : 1.0f;\n"
 "    for (uint dy = 0; dy < 2; dy++) {\n"
 "        uint py = base.y + dy;\n"
 "        if (py >= outH) continue;\n"
+"        float uvY = (float(py) + 0.5f) * 0.5f;\n"
 "        for (uint dx = 0; dx < 2; dx++) {\n"
 "            uint px = base.x + dx;\n"
 "            if (px >= outW) continue;\n"
+"            float2 uvSample = uvTex.sample(uvLin, float2((float(px) + uvXOffset) * 0.5f, uvY)).rg;\n"
+"            float cb = (uvSample.x - uvMid) * uvInvSpan;\n"
+"            float cr = (uvSample.y - uvMid) * uvInvSpan;\n"
+"            float dr, dg, db;\n"
+"            if (params.matrixCode == 1u) {\n"
+"                dr =  1.402000f * cr;\n"
+"                dg = -0.344136f * cb - 0.714136f * cr;\n"
+"                db =  1.772000f * cb;\n"
+"            } else if (params.matrixCode == 2u) {\n"
+"                dr =  1.474600f * cr;\n"
+"                dg = -0.164553f * cb - 0.571353f * cr;\n"
+"                db =  1.881400f * cb;\n"
+"            } else {\n"
+"                dr =  1.574800f * cr;\n"
+"                dg = -0.187324f * cb - 0.468124f * cr;\n"
+"                db =  1.855600f * cb;\n"
+"            }\n"
 "            float y = (yTex.read(uint2(px, py)).r - yBias) * yInvSpan;\n"
-"            float lo = params.is10Bit ? -0.25f : 0.0f;\n"
-"            float hi = params.is10Bit ?  1.25f : 1.0f;\n"
 "            outTex.write(half4(half(clamp(y + dr, lo, hi)),\n"
 "                               half(clamp(y + dg, lo, hi)),\n"
 "                               half(clamp(y + db, lo, hi)),\n"
@@ -263,6 +262,75 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "        uint uvMaxY = srcUV.get_height() - 1u;\n"
 "        dstUV.write(srcUV.read(uint2(min(gid.x, uvMaxX), min(gid.y, uvMaxY))), gid);\n"
 "    }\n"
+"}\n"
+"\n"
+"struct FRCSubGuardParams {\n"
+"    float phase;\n"
+"    uint is10Bit;\n"
+"    uint topBandH;\n"
+"    uint botBandY;\n"
+"};\n"
+"\n"
+"// Subtitle / credits / static-UI anti-ghosting guard for Apple FRC RGBA16F output.\n"
+"// Dispatched only over the top (14%) and bottom (22%) subtitle/UI bands in-place.\n"
+"// Zero-perturbation on stationary identical frames (returns early when dMin <= 0.12).\n"
+"kernel void rgba16FSubtitleGuard(\n"
+"    texture2d<half, access::read> prevTex [[texture(0)]],\n"
+"    texture2d<half, access::read> currTex [[texture(1)]],\n"
+"    texture2d<half, access::read_write> interpTex [[texture(2)]],\n"
+"    constant FRCSubGuardParams &params [[buffer(0)]],\n"
+"    uint2 gid [[thread_position_in_grid]]) {\n"
+"    uint w = interpTex.get_width();\n"
+"    uint h = interpTex.get_height();\n"
+"    uint y = (gid.y < params.topBandH) ? gid.y : (params.botBandY + (gid.y - params.topBandH));\n"
+"    if (gid.x >= w || y >= h) return;\n"
+"    uint2 pos = uint2(gid.x, y);\n"
+"    float3 prev = float3(prevTex.read(pos).rgb);\n"
+"    float3 curr = float3(currTex.read(pos).rgb);\n"
+"    float3 interp = float3(interpTex.read(pos).rgb);\n"
+"    float3 dIPv = abs(interp - prev);\n"
+"    float3 dICv = abs(interp - curr);\n"
+"    float dIP = dIPv.r + dIPv.g + dIPv.b;\n"
+"    float dIC = dICv.r + dICv.g + dICv.b;\n"
+"    float dMin = min(dIP, dIC);\n"
+"    if (dMin <= 0.12f) return;\n"
+"    float3 dPCv = abs(prev - curr);\n"
+"    float dPC = dPCv.r + dPCv.g + dPCv.b;\n"
+"    const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);\n"
+"    float prevL = dot(prev, lumaW);\n"
+"    float currL = dot(curr, lumaW);\n"
+"    float hiLuma = max(prevL, currL);\n"
+"    float wStatic = 0.0f;\n"
+"    if (dPC < 0.12f && dMin > 0.14f) {\n"
+"        bool isBrightOrOutline = (hiLuma > 0.58f);\n"
+"        if (!isBrightOrOutline) {\n"
+"            uint xL = (gid.x >= 2u) ? (gid.x - 2u) : 0u;\n"
+"            uint xR = min(gid.x + 2u, w - 1u);\n"
+"            uint yU = (y >= 2u) ? (y - 2u) : 0u;\n"
+"            uint yD = min(y + 2u, h - 1u);\n"
+"            float nL = max(\n"
+"                max(dot(float3(prevTex.read(uint2(xL, y)).rgb), lumaW),\n"
+"                    dot(float3(prevTex.read(uint2(xR, y)).rgb), lumaW)),\n"
+"                max(dot(float3(prevTex.read(uint2(gid.x, yU)).rgb), lumaW),\n"
+"                    dot(float3(prevTex.read(uint2(gid.x, yD)).rgb), lumaW)));\n"
+"            isBrightOrOutline = (nL > 0.65f);\n"
+"        }\n"
+"        if (isBrightOrOutline) {\n"
+"            wStatic = smoothstep(0.14f, 0.34f, dMin) * (1.0f - smoothstep(0.04f, 0.12f, dPC));\n"
+"        }\n"
+"    }\n"
+"    float wSwitch = 0.0f;\n"
+"    if (dPC > 0.65f && hiLuma > 0.65f) {\n"
+"        wSwitch = smoothstep(0.12f, 0.32f, dMin) * smoothstep(0.65f, 0.90f, dPC);\n"
+"    }\n"
+"    if (wStatic > 0.001f) {\n"
+"        float3 outRGB = mix(interp, 0.5f * (prev + curr), wStatic);\n"
+"        interpTex.write(half4(half3(outRGB), half(1.0)), pos);\n"
+"    } else if (wSwitch > 0.001f) {\n"
+"        float3 snap = (params.phase < 0.5f) ? prev : curr;\n"
+"        float3 outRGB = mix(interp, snap, wSwitch);\n"
+"        interpTex.write(half4(half3(outRGB), half(1.0)), pos);\n"
+"    }\n"
 "}\n";
 
 @interface AppleMetalBridge : NSObject
@@ -273,6 +341,7 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 @property (nonatomic, strong) id<MTLComputePipelineState> rgbaSplitToNV12;
 @property (nonatomic, strong) id<MTLComputePipelineState> nv12SplitCopy;
 @property (nonatomic, strong) id<MTLComputePipelineState> nv12PadCopy;
+@property (nonatomic, strong) id<MTLComputePipelineState> rgbaSubtitleGuard;
 @end
 
 @implementation AppleMetalBridge
@@ -293,14 +362,16 @@ static NSString *const kFRCConvertShaderSource = @"\n"
         id<MTLFunction> f3 = [lib newFunctionWithName:@"rgba16FSplitToNV12Fused"];
         id<MTLFunction> f4 = [lib newFunctionWithName:@"nv12SplitCopy"];
         id<MTLFunction> f5 = [lib newFunctionWithName:@"nv12PadCopy"];
-        if (!f1 || !f2 || !f3 || !f4 || !f5) return;
+        id<MTLFunction> f6 = [lib newFunctionWithName:@"rgba16FSubtitleGuard"];
+        if (!f1 || !f2 || !f3 || !f4 || !f5 || !f6) return;
         id<MTLComputePipelineState> p1 = [dev newComputePipelineStateWithFunction:f1 error:&err];
         id<MTLComputePipelineState> p2 = [dev newComputePipelineStateWithFunction:f2 error:&err];
         id<MTLComputePipelineState> p3 = [dev newComputePipelineStateWithFunction:f3 error:&err];
         id<MTLComputePipelineState> p4 = [dev newComputePipelineStateWithFunction:f4 error:&err];
         id<MTLComputePipelineState> p5 = [dev newComputePipelineStateWithFunction:f5 error:&err];
+        id<MTLComputePipelineState> p6 = [dev newComputePipelineStateWithFunction:f6 error:&err];
         id<MTLCommandQueue> q = [dev newCommandQueue];
-        if (!p1 || !p2 || !p3 || !p4 || !p5 || !q) {
+        if (!p1 || !p2 || !p3 || !p4 || !p5 || !p6 || !q) {
             NSLog(@"IIVE Apple Metal pipeline creation failed: %@", err);
             return;
         }
@@ -312,6 +383,7 @@ static NSString *const kFRCConvertShaderSource = @"\n"
         b.rgbaSplitToNV12 = p3;
         b.nv12SplitCopy = p4;
         b.nv12PadCopy = p5;
+        b.rgbaSubtitleGuard = p6;
         instance = b;
     });
     return instance;
@@ -333,6 +405,7 @@ static void iive_apple_prewarm_metal(void) {
 @property (nonatomic, strong) id<MTLFXSpatialScaler> spatialScaler;
 @property (nonatomic, strong) id<MTLTexture> mfxInTex;
 @property (nonatomic, strong) id<MTLTexture> mfxOutTex;
+@property (nonatomic, strong) id<MTLTexture> mfxOrigTex;
 @property NSUInteger mfxInWidth;
 @property NSUInteger mfxInHeight;
 @property NSUInteger mfxOutWidth;
@@ -480,6 +553,13 @@ typedef struct {
     uint32_t _pad;
 } FRCSplitParamsHost;
 
+typedef struct {
+    float phase;
+    uint32_t is10Bit;
+    uint32_t topBandH;
+    uint32_t botBandY;
+} FRCSubGuardParamsHost;
+
 static NSDictionary *makePoolPolicy(double maxAgeSeconds) {
     return @{
         (NSString *)kCVPixelBufferPoolMinimumBufferCountKey: @0,
@@ -518,6 +598,16 @@ static id<MTLTexture> ensureMetalFXOutTex(AppleMetalBridge *bridge, AppleEngine 
     outDesc.usage = mfx.spatialScaler.outputTextureUsage | MTLTextureUsageShaderRead;
     mfx.mfxOutTex = [bridge.device newTextureWithDescriptor:outDesc];
     return mfx.mfxOutTex;
+}
+
+static id<MTLTexture> ensureMetalFXOrigTex(AppleMetalBridge *bridge, AppleEngine *mfx) {
+    if (mfx.mfxOrigTex) return mfx.mfxOrigTex;
+    if (!bridge || !mfx.spatialScaler || !mfx.mfxInWidth || !mfx.mfxInHeight) return nil;
+    MTLTextureDescriptor *origDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:mfx.mfxInWidth height:mfx.mfxInHeight mipmapped:NO];
+    origDesc.storageMode = MTLStorageModePrivate;
+    origDesc.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+    mfx.mfxOrigTex = [bridge.device newTextureWithDescriptor:origDesc];
+    return mfx.mfxOrigTex;
 }
 
 static CVPixelBufferPoolRef ensureInputPool(AppleEngine *engine) {
@@ -851,6 +941,45 @@ static BOOL encodeNV12PadCopy(AppleMetalBridge *bridge,
     if (sUV) CFRelease(sUV);
     if (dY) CFRelease(dY);
     if (dUV) CFRelease(dUV);
+    return ok;
+}
+
+static BOOL encodeRGBA16FSubtitleGuard(AppleMetalBridge *bridge,
+                                       CVMetalTextureCacheRef cache,
+                                       id<MTLCommandBuffer> cmd,
+                                       CVPixelBufferRef prevRGBA,
+                                       CVPixelBufferRef currRGBA,
+                                       CVPixelBufferRef interpRGBA,
+                                       float phase,
+                                       BOOL is10Bit) {
+    if (!bridge || !bridge.rgbaSubtitleGuard || !cache || !cmd || !prevRGBA || !currRGBA || !interpRGBA) return NO;
+    size_t w = CVPixelBufferGetWidth(interpRGBA);
+    size_t h = CVPixelBufferGetHeight(interpRGBA);
+    if (w < 16 || h < 16) return YES;
+    uint32_t topBandH = (uint32_t)lroundf((float)h * 0.14f);
+    uint32_t botBandY = (uint32_t)lroundf((float)h * 0.78f);
+    if (botBandY < topBandH) botBandY = topBandH;
+    if (botBandY > (uint32_t)h) botBandY = (uint32_t)h;
+    uint32_t bandRows = topBandH + ((uint32_t)h - botBandY);
+    if (bandRows == 0u) return YES;
+    CVMetalTextureRef prevRef = NULL, currRef = NULL, interpRef = NULL;
+    BOOL ok = (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, prevRGBA, NULL, MTLPixelFormatRGBA16Float, w, h, 0, &prevRef) == kCVReturnSuccess &&
+               CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, currRGBA, NULL, MTLPixelFormatRGBA16Float, w, h, 0, &currRef) == kCVReturnSuccess &&
+               CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, interpRGBA, NULL, MTLPixelFormatRGBA16Float, w, h, 0, &interpRef) == kCVReturnSuccess);
+    if (ok) {
+        FRCSubGuardParamsHost params = { phase, is10Bit ? 1u : 0u, topBandH, botBandY };
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:bridge.rgbaSubtitleGuard];
+        [enc setTexture:CVMetalTextureGetTexture(prevRef) atIndex:0];
+        [enc setTexture:CVMetalTextureGetTexture(currRef) atIndex:1];
+        [enc setTexture:CVMetalTextureGetTexture(interpRef) atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(w, bandRows, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        [enc endEncoding];
+    }
+    if (prevRef) CFRelease(prevRef);
+    if (currRef) CFRelease(currRef);
+    if (interpRef) CFRelease(interpRef);
     return ok;
 }
 
@@ -1341,6 +1470,9 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
         }
         uint32_t splitX = wantSplit ? (((uint32_t)lroundf((float)CVPixelBufferGetWidth(current) * clampedSplit)) & ~1u) : 0u;
         for (int i = 0; i < reqCount && ok; i++) {
+            float subPhase = (float)(selIdx[i] + 1) / (float)phaseDenom;
+            ok = encodeRGBA16FSubtitleGuard(bridge, engine.textureCache, cmd, procPrev, procCurr, bufs[selIdx[i]], subPhase, engine.is10Bit);
+            if (!ok) break;
             if (CVPixelBufferPoolCreatePixelBuffer(NULL, outPool, &nv12Outs[i]) != kCVReturnSuccess || !nv12Outs[i]) {
                 ok = NO;
                 break;
@@ -1485,6 +1617,7 @@ static BOOL encodeMetalFXFromRGBA16FBuffer(AppleMetalBridge *bridge,
                                            AppleEngine *mfx,
                                            id<MTLCommandBuffer> cmd,
                                            CVPixelBufferRef srcRGBA,
+                                           CVPixelBufferRef origRGBA,
                                            CVPixelBufferRef dstYUV,
                                            uint32_t matrixCode,
                                            float split) {
@@ -1502,10 +1635,26 @@ static BOOL encodeMetalFXFromRGBA16FBuffer(AppleMetalBridge *bridge,
         mfx.spatialScaler.colorTexture = inTex;
         mfx.spatialScaler.outputTexture = outTex;
         [mfx.spatialScaler encodeToCommandBuffer:cmd];
-        if (split > 0.001f) {
-            size_t outW = CVPixelBufferGetWidth(dstYUV);
-            uint32_t splitX = (uint32_t)lroundf((float)outW * fminf(1.0f, fmaxf(0.0f, split)));
-            ok = encodeSplitTextureToYUV(bridge, mfx.textureCache, cmd, outTex, inTex, dstYUV, matrixCode, splitX);
+        uint32_t splitX = (split > 0.001f)
+            ? (((uint32_t)lroundf((float)CVPixelBufferGetWidth(dstYUV) * fminf(1.0f, fmaxf(0.0f, split)))) & ~1u)
+            : 0u;
+        if (splitX > 0u) {
+            CVMetalTextureRef origRef = NULL;
+            id<MTLTexture> origTex = inTex;
+            if (origRGBA && origRGBA != srcRGBA) {
+                size_t origW = CVPixelBufferGetWidth(origRGBA);
+                size_t origH = CVPixelBufferGetHeight(origRGBA);
+                if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, mfx.textureCache, origRGBA, NULL,
+                                                              MTLPixelFormatRGBA16Float, origW, origH, 0, &origRef) == kCVReturnSuccess && origRef) {
+                    origTex = CVMetalTextureGetTexture(origRef);
+                } else {
+                    ok = NO;
+                }
+            }
+            if (ok) {
+                ok = encodeSplitTextureToYUV(bridge, mfx.textureCache, cmd, outTex, origTex, dstYUV, matrixCode, splitX);
+            }
+            if (origRef) CFRelease(origRef);
         } else {
             ok = encodeTextureToYUV(bridge, mfx.textureCache, cmd, outTex, dstYUV, matrixCode);
         }
@@ -1518,6 +1667,7 @@ static BOOL encodeMetalFXFromYUVBuffer(AppleMetalBridge *bridge,
                                        AppleEngine *mfx,
                                        id<MTLCommandBuffer> cmd,
                                        CVPixelBufferRef srcYUV,
+                                       CVPixelBufferRef origYUV,
                                        CVPixelBufferRef dstYUV,
                                        uint32_t matrixCode,
                                        float split) {
@@ -1528,10 +1678,18 @@ static BOOL encodeMetalFXFromYUVBuffer(AppleMetalBridge *bridge,
     mfx.spatialScaler.colorTexture = inTex;
     mfx.spatialScaler.outputTexture = outTex;
     [mfx.spatialScaler encodeToCommandBuffer:cmd];
-    if (split > 0.001f) {
-        size_t outW = CVPixelBufferGetWidth(dstYUV);
-        uint32_t splitX = (uint32_t)lroundf((float)outW * fminf(1.0f, fmaxf(0.0f, split)));
-        return encodeSplitTextureToYUV(bridge, mfx.textureCache, cmd, outTex, inTex, dstYUV, matrixCode, splitX);
+    uint32_t splitX = (split > 0.001f)
+        ? (((uint32_t)lroundf((float)CVPixelBufferGetWidth(dstYUV) * fminf(1.0f, fmaxf(0.0f, split)))) & ~1u)
+        : 0u;
+    if (splitX > 0u) {
+        id<MTLTexture> origTex = inTex;
+        if (origYUV && origYUV != srcYUV) {
+            origTex = ensureMetalFXOrigTex(bridge, mfx);
+            if (!origTex || !encodeYUVToTexture(bridge, mfx.textureCache, cmd, origYUV, origTex, detectYCbCrMatrixCode(origYUV))) {
+                return NO;
+            }
+        }
+        return encodeSplitTextureToYUV(bridge, mfx.textureCache, cmd, outTex, origTex, dstYUV, matrixCode, splitX);
     }
     return encodeTextureToYUV(bridge, mfx.textureCache, cmd, outTex, dstYUV, matrixCode);
 }
@@ -1708,18 +1866,22 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
             break;
         }
         if (engine.usesRGBA16F) {
-            ok = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, cmd, bufs[selIdx[i]], srOuts[i], matrixCode, split);
+            float subPhase = (float)(selIdx[i] + 1) / (float)phaseDenom;
+            ok = encodeRGBA16FSubtitleGuard(bridge, engine.textureCache, cmd, procPrev, procCurr, bufs[selIdx[i]], subPhase, engine.is10Bit);
+            if (ok) {
+                ok = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, cmd, bufs[selIdx[i]], procPrev, srOuts[i], matrixCode, split);
+            }
         } else {
-            ok = encodeMetalFXFromYUVBuffer(bridge, mfx, cmd, bufs[selIdx[i]], srOuts[i], matrixCode, split);
+            ok = encodeMetalFXFromYUVBuffer(bridge, mfx, cmd, bufs[selIdx[i]], previous, srOuts[i], matrixCode, split);
         }
     }
     if (ok && include_curr && out_curr) {
         if (CVPixelBufferPoolCreatePixelBuffer(NULL, mfx.outputs, &currOut) != kCVReturnSuccess || !currOut) {
             ok = NO;
         } else if (engine.usesRGBA16F) {
-            ok = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, cmd, procCurr, currOut, matrixCode, split);
+            ok = encodeMetalFXFromRGBA16FBuffer(bridge, mfx, cmd, procCurr, NULL, currOut, matrixCode, split);
         } else {
-            ok = encodeMetalFXFromYUVBuffer(bridge, mfx, cmd, current, currOut, matrixCode, split);
+            ok = encodeMetalFXFromYUVBuffer(bridge, mfx, cmd, current, NULL, currOut, matrixCode, split);
         }
     }
 
@@ -1813,9 +1975,10 @@ CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current
         engine.spatialScaler.colorTexture = inTex;
         engine.spatialScaler.outputTexture = outTex;
         [engine.spatialScaler encodeToCommandBuffer:cmd];
-        if (split > 0.001f) {
-            size_t outW = CVPixelBufferGetWidth(output);
-            uint32_t splitX = (uint32_t)lroundf((float)outW * fminf(1.0f, fmaxf(0.0f, split)));
+        uint32_t splitX = (split > 0.001f)
+            ? (((uint32_t)lroundf((float)CVPixelBufferGetWidth(output) * fminf(1.0f, fmaxf(0.0f, split)))) & ~1u)
+            : 0u;
+        if (splitX > 0u) {
             ok = encodeSplitTextureToYUV(bridge, engine.textureCache, cmd, outTex, inTex, output, matrixCode, splitX);
         } else {
             ok = encodeTextureToYUV(bridge, engine.textureCache, cmd, outTex, output, matrixCode);
@@ -1891,6 +2054,7 @@ void iive_apple_trim(void *handle) {
     engine.hasSubmitted = NO;
     engine.mfxInTex = nil;
     engine.mfxOutTex = nil;
+    engine.mfxOrigTex = nil;
     if (engine.cachedNV12) { CFRelease(engine.cachedNV12); engine.cachedNV12 = NULL; }
     if (engine.cachedRGBA) { CFRelease(engine.cachedRGBA); engine.cachedRGBA = NULL; }
     if (engine.cachedPaddedNV12) { CFRelease(engine.cachedPaddedNV12); engine.cachedPaddedNV12 = NULL; }

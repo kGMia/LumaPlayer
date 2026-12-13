@@ -394,6 +394,20 @@ private struct PlaybackOptionsMenu: View {
                 } label: {
                     Label("Video Looks", systemImage: "camera.filters")
                 }
+                Picker(selection: $model.colorProfile) {
+                    Text("Automatic · Source Metadata").tag("auto")
+                    Text("Rec. 709 (BT.1886)").tag("bt709")
+                    Text("sRGB").tag("srgb")
+                    Text("Display P3").tag("p3")
+                    Text("BT.2020 (SDR)").tag("bt2020")
+                    Text("Current Display ICC").tag("display")
+                    if UserDefaults.standard.data(forKey: "customICCData") != nil {
+                        Text("Custom ICC").tag("custom")
+                    }
+                } label: {
+                    Label("Output Color Gamut", systemImage: "paintpalette")
+                }
+                .disabled(model.systemHDRActive)
             } label: {
                 Label("Picture", systemImage: "aspectratio")
             }
@@ -1067,12 +1081,10 @@ struct EnhancementControls: View {
                 Text("Off").tag("off")
                 Text("FSRCNNX Metal · Fast").tag("fsrcnnx_metal8")
                 Text("FSRCNNX Metal · Quality").tag("fsrcnnx_metal16")
-                Text("Apple · Low Latency").tag("apple")
                 Text("Apple MetalFX · 2× (SDR/HDR)").tag("metalfx")
+                Text("Anime Neural · 2× ANE (Quality)").tag("anime_neural")
                 Text("Anime Fidelity · 2× + CfL (SDR/HDR)").tag("anime_fidelity")
                 Text("Anime Restoration · 2× + CfL (SDR/HDR)").tag("anime_restoration")
-                Text("FSRCNNX GLSL · 8 (SDR/HDR)").tag("fsrcnnx8")
-                Text("FSRCNNX GLSL · 16 (SDR/HDR)").tag("fsrcnnx16")
             }
             if model.sr != "off" {
                 Toggle("Split-Screen SR Compare", isOn: $model.srCompare)
@@ -1109,7 +1121,6 @@ struct EnhancementControls: View {
                 }.pickerStyle(.segmented)
             } else if model.fi == "apple" {
                 Picker("Quality", selection: $model.appleFIQuality) {
-                    Text("Low Latency").tag("low_latency")
                     Text("Normal · FRC").tag("normal")
                     Text("Quality · FRC").tag("quality")
                 }

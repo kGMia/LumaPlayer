@@ -73,10 +73,15 @@ with tempfile.TemporaryDirectory(prefix='player-package-', dir=root / 'build') a
                  'Shaders/FSRCNNX_x2_8-0-4-1.glsl', 'Shaders/FSRCNNX_x2_16-0-4-1.glsl',
                  'Shaders/IIVE_Anime_LineArt_x2.glsl',
                  'Shaders/IIVE_Anime_Fidelity_x2.glsl',
+                 'Shaders/IIVE_Anime_Deblock.glsl',
                  'Shaders/IIVE_CfL_Chroma.glsl',
                  'Shaders/IIVE_Anime_Color_Restore.glsl'):
         if not (staged / 'Contents/Resources' / name).is_file():
             raise SystemExit(f'Missing resource: {name}')
+    animesr_compiled = staged / 'Contents/Resources/Models/animesr-span-x2.mlmodelc'
+    animesr_package = staged / 'Contents/Resources/Models/animesr-span-x2.mlpackage'
+    if not (animesr_compiled.is_dir() or animesr_package.is_dir()):
+        raise SystemExit('Missing resource: Models/animesr-span-x2.mlmodelc (or .mlpackage)')
     linkage = Path(temporary) / 'linkage.json'
     subprocess.run([sys.executable, str(root / 'scripts/check-app-linkage.py'), str(staged), '--standalone', '--manifest', str(linkage)], check=True)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(staged)], check=True)

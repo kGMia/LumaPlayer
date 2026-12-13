@@ -89,7 +89,7 @@ struct priv {
     uint64_t tier_switches;
     double tier_switch_ms;
     uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, preroll_bypassed, decimated_frames;
-    uint64_t scene_cuts, flash_events, fade_frames, mixed_frames;
+    uint64_t scene_cuts, flash_events, fade_frames, mixed_frames, ghost_holds;
     enum iive_cadence_state cadence;
     enum iive_scene_event scene_event;
     float noise_floor;
@@ -160,9 +160,13 @@ static CVPixelBufferRef convert_input(struct engine *p, struct mp_image *img)
     if(p->is_10bit) {
         CVPixelBufferRef shared=iive_surface_acquire_hdr_p010(img);
         if(shared){p->shared_inputs++;p->input_surface="shared-hdr-p010";return shared;}
+        bool is_left=false;
+        shared=iive_surface_acquire_fsr_p010(img,&is_left);
+        if(shared){p->shared_inputs++;p->input_surface=is_left?"shared-p010-left":"shared-p010-iosurface";return shared;}
     } else if(p->nv12) {
-        CVPixelBufferRef shared=iive_surface_acquire(img);
-        if(shared){p->shared_inputs++;p->input_surface="shared-iosurface";return shared;}
+        bool is_left=false;
+        CVPixelBufferRef shared=iive_surface_acquire_rife_nv12(img,&is_left);
+        if(shared){p->shared_inputs++;p->input_surface=is_left?"shared-iosurface-left":"shared-iosurface";return shared;}
     }
     if(!p->input_pool) {
         int w=img->w,h=img->h;
@@ -193,7 +197,7 @@ static CVPixelBufferRef convert_input(struct engine *p, struct mp_image *img)
         for(int i=0;i<2;i++){view.planes[i]=CVPixelBufferGetBaseAddressOfPlane(buffer,i);view.stride[i]=CVPixelBufferGetBytesPerRowOfPlane(buffer,i);}
         CFStringRef cvMat=(img->params.repr.sys==PL_COLOR_SYSTEM_BT_709)?kCVImageBufferYCbCrMatrix_ITU_R_709_2:kCVImageBufferYCbCrMatrix_ITU_R_2020;
         CFStringRef cvPrim=(img->params.color.primaries==PL_COLOR_PRIM_DISPLAY_P3)?kCVImageBufferColorPrimaries_P3_D65:(img->params.color.primaries==PL_COLOR_PRIM_BT_709?kCVImageBufferColorPrimaries_ITU_R_709_2:kCVImageBufferColorPrimaries_ITU_R_2020);
-        CFStringRef cvTrc=(img->params.color.transfer==PL_COLOR_TRC_HLG)?kCVImageBufferTransferFunction_ITU_R_2100_HLG:kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
+        CFStringRef cvTrc=(img->params.color.transfer==PL_COLOR_TRC_HLG)?kCVImageBufferTransferFunction_ITU_R_2100_HLG:(img->params.color.transfer==PL_COLOR_TRC_PQ?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:(img->params.color.transfer==PL_COLOR_TRC_SRGB?kCVImageBufferTransferFunction_sRGB:kCVImageBufferTransferFunction_ITU_R_709_2));
         CVBufferSetAttachment(buffer,kCVImageBufferYCbCrMatrixKey,cvMat,kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(buffer,kCVImageBufferColorPrimariesKey,cvPrim,kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(buffer,kCVImageBufferTransferFunctionKey,cvTrc,kCVAttachmentMode_ShouldPropagate);
@@ -348,9 +352,10 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
     int32_t error=0;const char *error_stage=NULL;
     if(!e->stream){
         e->width=img->w;e->height=img->h;
-        e->is_10bit=!(img->w%2) && !(img->h%2) &&
-            (img->params.color.transfer==PL_COLOR_TRC_PQ ||
-             img->params.color.transfer==PL_COLOR_TRC_HLG);
+        bool is_hdr_trc=(img->params.color.transfer==PL_COLOR_TRC_PQ ||
+                         img->params.color.transfer==PL_COLOR_TRC_HLG);
+        bool is_sdr_10bit=!is_hdr_trc && iive_surface_is_sdr_p010(img);
+        e->is_10bit=!(img->w%2) && !(img->h%2) && (is_hdr_trc || is_sdr_10bit);
         e->nv12=e->is_10bit || (!(img->w%2) && !(img->h%2) &&
             (img->params.repr.sys==PL_COLOR_SYSTEM_BT_709 ||
              img->params.repr.sys==PL_COLOR_SYSTEM_BT_601) &&
@@ -405,7 +410,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
                 mp_frame_unref(&frame);
                 return;
             }
-            if (e->previous && tr.skip_interpolation) {
+            if (e->previous && (tr.skip_interpolation || tr.anime_ghost_hold)) {
                 skip_scene_ai = true;
             }
             effective_drba = drba * tr.drba_scale;
@@ -570,6 +575,7 @@ static void *worker(void *arg)
             p->flash_events=e.temporal.flash_events;
             p->fade_frames=e.temporal.fade_frames;
             p->mixed_frames=e.temporal.mixed_frames;
+            p->ghost_holds=e.temporal.ghost_holds;
             p->cadence=e.last_cadence;
             p->scene_event=e.last_scene_event;
             p->noise_floor=e.last_noise_floor;
@@ -735,6 +741,7 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
     mp_tags_set_str(tags,"flash_events",mp_tprintf(32,"%llu",(unsigned long long)p->flash_events));
     mp_tags_set_str(tags,"fade_frames",mp_tprintf(32,"%llu",(unsigned long long)p->fade_frames));
     mp_tags_set_str(tags,"mixed_frames",mp_tprintf(32,"%llu",(unsigned long long)p->mixed_frames));
+    mp_tags_set_str(tags,"ghost_holds",mp_tprintf(32,"%llu",(unsigned long long)p->ghost_holds));
     mp_tags_set_str(tags,"regional_mixed",p->regional_mixed?"yes":"no");
     mp_tags_set_str(tags,"grad_orient_diff",mp_tprintf(32,"%.3f",p->grad_orient_diff));
     mp_tags_set_str(tags,"noise_floor",mp_tprintf(32,"%.2f",p->noise_floor));
@@ -836,7 +843,7 @@ static struct mp_filter *create(struct mp_filter *parent, void *options)
 #define OPT_BASE_STRUCT struct opts
 static const struct m_option options[]={
     {"fps",OPT_INT(fps),M_RANGE(16,120)},
-    {"factor",OPT_CHOICE(factor,{"auto",0},{"2x",2},{"4x",4})},
+    {"factor",OPT_CHOICE(factor,{"auto",0},{"cadence",1},{"2x",2},{"4x",4})},
     {"tier",OPT_CHOICE(tier,{"fast",0},{"balanced",1},{"hq",2})},
     {"pre_decimate",OPT_INT(pre_decimate),M_RANGE(0,3)},
     {"max_drop",OPT_INT(max_drop),M_RANGE(1,14)},

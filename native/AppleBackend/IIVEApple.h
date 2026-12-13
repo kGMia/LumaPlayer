@@ -50,3 +50,12 @@ bool iive_nv12_normalize_matrix(void *handle, CVPixelBufferRef source, CVPixelBu
 bool iive_nv12_normalize_matrix_and_sig(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix, uint8_t out_sig[384]);
 bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[384]);
 void iive_nv12_destroy(void *handle);
+// Quality-first Vintage Anime 2x Neural Super-Resolution & Restoration (Core ML / ANE, SPAN FP16).
+void *iive_animesr_create(int width, int height, int is_10bit, const char *model_path);
+void *iive_animesr_try_acquire(int width, int height, int is_10bit, const char *model_path, int *out_state);
+bool iive_animesr_accepts_left_chroma(void *handle);
+CVPixelBufferRef iive_animesr_input(void *handle);
+CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef current, float split);
+int iive_animesr_timing(void *handle, double *gpu_ms, double *wait_ms);
+void iive_animesr_trim(void *handle);
+void iive_animesr_destroy(void *handle);

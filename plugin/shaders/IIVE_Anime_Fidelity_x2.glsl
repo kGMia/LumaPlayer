@@ -5,6 +5,12 @@
 //!MAXIMUM 1.0
 0.0
 
+//!PARAM line_strength
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.5
+1.0
+
 //!DESC LumaPlayer Anime Fidelity 2x (Pass 1: Structure-Tensor Edge Anti-Aliasing)
 //!HOOK LUMA
 //!BIND HOOKED
@@ -50,16 +56,17 @@ vec4 hook() {
     float lmax = max(c, max(max(max(n, s), max(w, e)), max(max(nw, ne), max(sw, se))));
     float localRange = lmax - lmin;
     float coherence = grad / (localRange + 0.015);
-    float noiseGate = smoothstep(0.28, 0.62, coherence);
+    float gateLo = mix(0.36, 0.28, clamp(line_strength, 0.0, 1.0));
+    float noiseGate = smoothstep(gateLo, gateLo + 0.34, coherence);
 
     // Engage gently only on coherent strokes; preserve subtle detail & film grain
-    float edgeWeight = smoothstep(0.04, 0.18, grad) * noiseGate * 0.22;
-    float aa = mix(c, tangentAvg, edgeWeight);
+    float edgeWeight = smoothstep(0.04, 0.18, grad) * noiseGate * (0.22 * line_strength);
+    float aa = mix(c, tangentAvg, clamp(edgeWeight, 0.0, 0.35));
 
     // Subtle micro-contrast recovery with over-sharpen guard on already-crisp native BD lines
     float sharpGuard = 1.0 - 0.45 * smoothstep(0.45, 0.85, localRange);
     float avg4 = 0.25 * (n + s + w + e);
-    float crisp = aa + (aa - avg4) * (0.14 * smoothstep(0.035, 0.16, grad) * noiseGate * sharpGuard);
+    float crisp = aa + (aa - avg4) * (0.14 * line_strength * smoothstep(0.035, 0.16, grad) * noiseGate * sharpGuard);
 
     return vec4(clamp(crisp, lmin, lmax), 0.0, 0.0, 1.0);
 }

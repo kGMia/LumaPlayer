@@ -29,7 +29,7 @@ public final class FrameProcessor {
  private let nativeNV12Output:Bool
  private let autoFallback:Bool
  private let sceneThreshold:Double
- private let fixedFactor:Int32 // 0 = fixed target FPS via Timeline; 2 or 4 = exact integer passthrough + equal-phase synthesis
+ private let fixedFactor:Int32 // 0 = fixed target FPS via Timeline; 1 = keyframe-anchored adaptive cadence; 2 or 4 = exact integer passthrough + equal-phase synthesis
  private let targetFPS:Double
  public let initialPreparationMilliseconds:[Double]
  public let initialCompilationCacheHit:Bool
@@ -38,7 +38,7 @@ public final class FrameProcessor {
   guard width>0,height>0,width<=4096,height<=4096 else {throw BackendError.invalid("Unsupported dimensions")}
   self.modelURL=modelURL
   self.width=width;self.height=height;self.autoFallback=autoFallback;self.sceneThreshold=sceneThreshold;self.nativeNV12Output=nativeNV12Output;self.qualityTier=tier
-  self.fixedFactor=(factor==2 || factor==4) ? factor : 0
+  self.fixedFactor=(factor==1 || factor==2 || factor==4) ? factor : 0
   self.targetFPS=Double(max(16,fps))
   timeline=try Timeline(fps:fps)
   interpolator=try RifeInterpolator(configuration:RifeConfiguration(modelURL:modelURL,qualityTier:tier))
@@ -100,12 +100,14 @@ public final class FrameProcessor {
   guard CVPixelBufferGetPixelFormatType(prev)==CVPixelBufferGetPixelFormatType(pixels) else {throw BackendError.invalid("Reset stream before changing input format")}
   let span=CMTimeGetSeconds(CMTimeSubtract(pts,prevPTS))
   let schedule:[OutputTime]
-  if fixedFactor>=2 {
+  if fixedFactor>=1 {
    guard span.isFinite,span>0,span<=1.5 else {throw BackendError.invalid("PTS gap out of range; reset stream")}
-   // Cap local multiplier by targetFPS so short non-decimated spans (e.g. 0.04s in 25->15fps
-   // mpdecimate streams targeting 60fps) step down to 2x (50fps) instead of spiking to 4x (100fps).
+   // fixedFactor == 1 (cadence): keyframe-anchored adaptive multiplier for anime decimation.
+   // Keeps idx=0 at exact prevPTS (fraction=0.0, 100% lossless source keyframe passthrough)
+   // even on 23.976fps/29.97fps sources, while synthesizing equal-phase in-betweens up to 12x.
+   // fixedFactor == 2 or 4: cap local multiplier by both fixedFactor and targetFPS.
    let capMult=max(1,Int((span*targetFPS).rounded()))
-   let mult=min(Int(fixedFactor),capMult)
+   let mult=(fixedFactor==1) ? min(12,capMult) : min(Int(fixedFactor),capMult)
    let step=span/Double(mult)
    schedule=(0..<mult).map { idx in
     let outPTS=CMTimeAdd(prevPTS,CMTime(seconds:step*Double(idx),preferredTimescale:1_000_000_000))
@@ -139,9 +141,17 @@ public final class FrameProcessor {
   // and allow VFR/mpdecimate 4x intervals up to 0.35s without false scene-cut holds.
   let lumaScale=min(1.0, max(0.38, analysis.avgLuma / 55.0))
   let cut=(analysis.mean>42.0*lumaScale && analysis.normMean>28.0*lumaScale) || span>0.35 || (fixedFactor==0 && schedule.count>16)
-  let strictDup=(analysis.trimmedMean<0.45) && (analysis.maxBlockMad<2.2) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<5)
-  let grainyStatic=(analysis.trimmedMean<0.95) && (analysis.maxBlockShift<0.75) && (analysis.movingBlocks<=1) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<4)
-  let duplicate=strictDup || grainyStatic
+  // When upstream vf_iive_rife already ran full iive_temporal_analyze (signaled via validPreSig),
+  // only hold near-bit-identical frames so protected subtle anime micro-motion (lip-flap/blinks)
+  // is interpolated rather than overridden by the coarser grainyStatic heuristic.
+  let duplicate:Bool
+  if validPreSig != nil {
+   duplicate=(analysis.trimmedMean<0.15) && (analysis.maxBlockMad<0.60) && (analysis.movingBlocks==0)
+  } else {
+   let strictDup=(analysis.trimmedMean<0.45) && (analysis.maxBlockMad<2.2) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<5)
+   let grainyStatic=(analysis.trimmedMean<0.95) && (analysis.maxBlockShift<0.75) && (analysis.movingBlocks<=1) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<4)
+   duplicate=strictDup || grainyStatic
+  }
   if cut {sceneCuts+=1};if duplicate {duplicates+=1}
   let times=schedule.filter{$0.fraction>0.000001}.map(\.fraction)
   let start=ProcessInfo.processInfo.systemUptime
@@ -177,7 +187,7 @@ public final class FrameProcessor {
   guard let (prev,pts)=previous else{return []}
   defer {preparation?.cancel();preparation=nil;previous=nil;previousSignature=nil;needsPrerollRebase=false;stream.reset(releasingUnusedResources:true)}
   guard CMTimeCompare(end,pts)>0 else{return []}
-  if fallback || fixedFactor>=2 {return [VideoFrame(pixels:prev,pts:pts,synthesized:false)]}
+  if fallback || fixedFactor>=1 {return [VideoFrame(pixels:prev,pts:pts,synthesized:false)]}
   return try timeline.between(pts,end).map{VideoFrame(pixels:prev,pts:$0.pts,synthesized:false)}
  }
  // Cache one 6x4 interior block-grid luma signature (24 blocks x 16 samples = 384 bytes)

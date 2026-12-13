@@ -7,6 +7,7 @@ public final class NV12Output {
     private let wrappers: [CVMetalTexture]
     private let planes: [MTLTexture]
     public let is10Bit: Bool
+    public let isBT709: Bool
     public static func makePool(width:Int,height:Int,is10Bit:Bool=false)throws->CVPixelBufferPool {
         guard width>0,height>0,width%2==0,height%2==0 else {throw IFNetError.dimensionsMismatch}
         var pool:CVPixelBufferPool?
@@ -17,22 +18,30 @@ public final class NV12Output {
         guard CVPixelBufferPoolCreate(nil,nil,attrs as CFDictionary,&pool)==kCVReturnSuccess,let pool else {throw IFNetError.textureAllocationFailed}
         return pool
     }
-    public static func allocate(_ pool:CVPixelBufferPool,is10Bit:Bool=false)throws->CVPixelBuffer {
+    public static func allocate(_ pool:CVPixelBufferPool,is10Bit:Bool=false,source:CVPixelBuffer?=nil)throws->CVPixelBuffer {
         var pixels:CVPixelBuffer?
         // 4x interpolation + Anime Decimate (max_drop=3 -> up to 15 synthesized frames per pair)
         // plus mpv ready queue + vo_gpu_next in-flight surfaces can hold >12 buffers concurrently.
         let limits=[kCVPixelBufferPoolAllocationThresholdKey:36] as CFDictionary
         guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil,pool,limits,&pixels)==kCVReturnSuccess,let pixels else {throw IFNetError.textureAllocationFailed}
-        if is10Bit {
-            CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020,.shouldPropagate)
-            CVBufferSetAttachment(pixels,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020,.shouldPropagate)
-            CVBufferSetAttachment(pixels,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,.shouldPropagate)
-        } else {
-            CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_709_2,.shouldPropagate)
-            CVBufferSetAttachment(pixels,kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_709_2,.shouldPropagate)
-            CVBufferSetAttachment(pixels,kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_ITU_R_709_2,.shouldPropagate)
-            CVBufferSetAttachment(pixels,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
+        if let source {
+            // Preserve source primaries, transfer function (e.g. HLG vs PQ, Display-P3/sRGB),
+            // and HDR static metadata (MDCV/CLLI) before stamping RIFE's output YCbCr/chroma layout.
+            CVBufferPropagateAttachments(source, pixels)
         }
+        let sourceIsBT709 = is10Bit && (CVBufferCopyAttachment(pixels, kCVImageBufferYCbCrMatrixKey, nil) as? String == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
+        let matrix = (is10Bit && !sourceIsBT709) ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        let defaultPrimaries = (is10Bit && !sourceIsBT709) ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2
+        let defaultTransfer = (is10Bit && !sourceIsBT709) ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2
+        CVBufferSetAttachment(pixels,kCVImageBufferYCbCrMatrixKey,matrix,.shouldPropagate)
+        if !CVBufferHasAttachment(pixels,kCVImageBufferColorPrimariesKey) {
+            CVBufferSetAttachment(pixels,kCVImageBufferColorPrimariesKey,defaultPrimaries,.shouldPropagate)
+        }
+        if !CVBufferHasAttachment(pixels,kCVImageBufferTransferFunctionKey) {
+            CVBufferSetAttachment(pixels,kCVImageBufferTransferFunctionKey,defaultTransfer,.shouldPropagate)
+        }
+        CVBufferSetAttachment(pixels,kCVImageBufferChromaLocationTopFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
+        CVBufferSetAttachment(pixels,kCVImageBufferChromaLocationBottomFieldKey,kCVImageBufferChromaLocation_Center,.shouldPropagate)
         return pixels
     }
     public init(_ pixels:CVPixelBuffer,cache:CVMetalTextureCache)throws {
@@ -42,6 +51,7 @@ public final class NV12Output {
               CVPixelBufferGetWidth(pixels)%2==0,CVPixelBufferGetHeight(pixels)%2==0 else {throw IFNetError.dimensionsMismatch}
         self.pixels=pixels
         self.is10Bit=b10
+        self.isBT709 = !b10 || (CVBufferCopyAttachment(pixels, kCVImageBufferYCbCrMatrixKey, nil) as? String == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
         var refs:[CVMetalTexture]=[],textures:[MTLTexture]=[]
         for i in 0..<2 {
             var ref:CVMetalTexture?
@@ -85,6 +95,10 @@ public final class NV12Output {
         enc.setBytes(&scale,length:MemoryLayout<Float>.stride,index:4)
         enc.setBytes(&split,length:MemoryLayout<UInt32>.stride,index:5)
         enc.setBytes(&drba,length:MemoryLayout<SIMD2<Float>>.stride,index:6)
+        if is10Bit {
+            var useBT709: UInt32 = isBT709 ? 1 : 0
+            enc.setBytes(&useBT709,length:MemoryLayout<UInt32>.stride,index:7)
+        }
         let w=pipeline.threadExecutionWidth,h=max(1,pipeline.maxTotalThreadsPerThreadgroup/w)
         enc.dispatchThreads(MTLSize(width:planes[1].width,height:planes[1].height,depth:1),threadsPerThreadgroup:MTLSize(width:w,height:h,depth:1))
     }

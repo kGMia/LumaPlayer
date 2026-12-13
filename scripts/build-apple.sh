@@ -39,7 +39,7 @@ lines = [','.join(str(b) for b in data[i:i+24]) for i in range(0, len(data), 24)
 Path('build/apple/NV12NormalizeLibrary.h').write_text('static const unsigned char iive_nv12_library[] = {\n' + ',\n'.join(lines) + '\n};\n')
 PY
 xcrun clang -fobjc-arc -fmodules -Werror=unguarded-availability -mmacosx-version-min="$MIN_MACOS" -arch arm64 -dynamiclib \
- native/AppleBackend/AppleBackend.m native/AppleBackend/NV12Normalizer.m -I build/apple \
- -framework Metal -framework MetalFX -framework VideoToolbox -framework CoreMedia \
+ native/AppleBackend/AppleBackend.m native/AppleBackend/NV12Normalizer.m native/AppleBackend/AnimeSRCoreML.m -I build/apple \
+ -framework Metal -framework MetalFX -framework CoreML -framework VideoToolbox -framework CoreMedia \
  -framework CoreVideo -framework Foundation -install_name @rpath/libIIVEApple.dylib \
  -o build/apple/libIIVEApple.dylib

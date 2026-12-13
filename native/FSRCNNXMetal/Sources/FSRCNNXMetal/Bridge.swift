@@ -45,15 +45,27 @@ private func model(_ handle:UnsafeMutableRawPointer)->FSRCNNXModel {Unmanaged<FS
     }catch{return nil} }
 }
 @c(iive_fsr_process_batch) public func fsrProcessBatch(_ handle:UnsafeMutableRawPointer?,_ inputs:UnsafePointer<UnsafeRawPointer?>?,_ count:Int32,_ left:Int32,_ splitRatio:Float,_ outputs:UnsafeMutablePointer<UnsafeMutableRawPointer?>?)->Int32 {
+    fsrProcessBatchOrig(handle, inputs, nil, count, left, 0, splitRatio, outputs)
+}
+@c(iive_fsr_process_batch_orig) public func fsrProcessBatchOrig(_ handle:UnsafeMutableRawPointer?,_ inputs:UnsafePointer<UnsafeRawPointer?>?,_ origSources:UnsafePointer<UnsafeRawPointer?>?,_ count:Int32,_ left:Int32,_ origLeft:Int32,_ splitRatio:Float,_ outputs:UnsafeMutablePointer<UnsafeMutableRawPointer?>?)->Int32 {
     guard let handle,let inputs,let outputs,count > 0 else { return 0 }
     return autoreleasepool { do {
         var batch:[CVPixelBuffer]=[]
         batch.reserveCapacity(Int(count))
+        var origs:[CVPixelBuffer?]? = nil
+        if let origSources {
+            var arr:[CVPixelBuffer?]=[]
+            arr.reserveCapacity(Int(count))
+            for i in 0..<Int(count) {
+                arr.append(origSources[i].map{Unmanaged<CVPixelBuffer>.fromOpaque($0).takeUnretainedValue()})
+            }
+            origs = arr
+        }
         for i in 0..<Int(count) {
             guard let ptr=inputs[i] else { return 0 }
             batch.append(Unmanaged<CVPixelBuffer>.fromOpaque(ptr).takeUnretainedValue())
         }
-        let results=try model(handle).processBatch(batch,chromaLeft:left != 0,splitRatio:splitRatio)
+        let results=try model(handle).processBatch(batch,chromaLeft:left != 0,splitRatio:splitRatio,originalChromaLeft:origLeft != 0,originalSources:origs)
         guard results.count == Int(count) else { return 0 }
         for i in 0..<results.count {
             outputs[i]=Unmanaged.passRetained(results[i]).toOpaque()

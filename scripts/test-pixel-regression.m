@@ -132,7 +132,6 @@ static DiffMetrics compare_region(CVPixelBufferRef a, CVPixelBufferRef b, int x0
     DiffMetrics m = { 99.0, 99.0, 0.0, 0.0 };
     OSType fmt = CVPixelBufferGetPixelFormatType(a);
     BOOL is10Bit = (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
-    int w = (int)CVPixelBufferGetWidth(a);
     int h = (int)CVPixelBufferGetHeight(a);
     int rx0 = x0 + margin;
     int rx1 = x1 - margin;
@@ -234,6 +233,43 @@ static double measure_chroma_edge_shift(CVPixelBufferRef pb) {
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     if (den < 1.0) return 99.0;
     return fabs((num / den) - expectedPos);
+}
+
+// Resample a centered 4:2:0 pattern onto true MPEG-2/H.264/HEVC left-sited chroma positions
+// (x = 2*bx via [0.25, 0.75] from adjacent centered bins) so the physical chroma edge stays at x = w/4 - 0.5.
+static void convert_buffer_to_left_sited(CVPixelBufferRef pb, BOOL is10Bit) {
+    if (!pb) return;
+    CVPixelBufferLockBaseAddress(pb, 0);
+    size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    int uvW = (int)CVPixelBufferGetWidthOfPlane(pb, 1);
+    int uvH = (int)CVPixelBufferGetHeightOfPlane(pb, 1);
+    for (int by = 0; by < uvH; by++) {
+        for (int bx = uvW - 1; bx >= 1; bx--) {
+            if (!is10Bit) {
+                uint8_t *row = uvBase + by * uvStride;
+                row[bx * 2]     = (uint8_t)((3 * (int)row[bx * 2]     + (int)row[(bx - 1) * 2]     + 2) / 4);
+                row[bx * 2 + 1] = (uint8_t)((3 * (int)row[bx * 2 + 1] + (int)row[(bx - 1) * 2 + 1] + 2) / 4);
+            } else {
+                uint16_t *row = (uint16_t *)(uvBase + by * uvStride);
+                int cb = (3 * (int)(row[bx * 2] >> 6)     + (int)(row[(bx - 1) * 2] >> 6)     + 2) / 4;
+                int cr = (3 * (int)(row[bx * 2 + 1] >> 6) + (int)(row[(bx - 1) * 2 + 1] >> 6) + 2) / 4;
+                row[bx * 2]     = (uint16_t)(cb << 6);
+                row[bx * 2 + 1] = (uint16_t)(cr << 6);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
+                          kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey,
+                          kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+}
+
+static CVPixelBufferRef make_left_sited_pattern_buffer(int w, int h, BOOL is10Bit, int shiftX) {
+    CVPixelBufferRef pb = make_pattern_buffer(w, h, is10Bit, shiftX);
+    convert_buffer_to_left_sited(pb, is10Bit);
+    return pb;
 }
 
 static CVPixelBufferRef make_localized_motion_copy(CVPixelBufferRef base) {
@@ -345,9 +381,66 @@ static void test_rife(BOOL is10Bit) {
         snprintf(detail, sizeof(detail), "L(Y=%.1f/UV=%.1fdB) R(maxY=%.0f/maxUV=%.0f)",
                  leftM.psnrY, leftM.psnrUV, rightM.maxDiffY, rightM.maxDiffUV);
         check_cond(leftM.psnrY > 42.0 && leftM.psnrUV > 42.0 && rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0, label, detail);
+
+        iive_stream_reset(stream);
+        iive_stream_push_preroll_sig_split(stream, frameA, 0.0, 0, NULL, 0, 0.333f);
+        while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) iive_rife_release_frame(p);
+        iive_stream_push_preroll_sig_split(stream, frameB, 1.0 / 24.0, 0, NULL, 0, 0.333f);
+        CVPixelBufferRef oddSplitOut = NULL;
+        while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) {
+            if (synth && !oddSplitOut) oddSplitOut = (CVPixelBufferRef)p;
+            else iive_rife_release_frame(p);
+        }
+        if (oddSplitOut) {
+            int evenSplitX = ((int)lroundf((float)w * 0.333f)) & ~1;
+            DiffMetrics oddRight = compare_region(fullOut, oddSplitOut, evenSplitX, w, 0);
+            snprintf(label, sizeof(label), "RIFE %s split=0.333 even-seam exact", tag);
+            snprintf(detail, sizeof(detail), "splitX=%d R(maxY=%.0f/maxUV=%.0f)", evenSplitX, oddRight.maxDiffY, oddRight.maxDiffUV);
+            check_cond(oddRight.maxDiffY == 0.0 && oddRight.maxDiffUV == 0.0, label, detail);
+            iive_rife_release_frame(oddSplitOut);
+        } else {
+            snprintf(label, sizeof(label), "RIFE %s split=0.333 output", tag);
+            check_cond(NO, label, "missing oddSplitOut");
+        }
     } else {
         snprintf(label, sizeof(label), "RIFE %s split=0.5 outputs", tag);
         check_cond(NO, label, "missing fullOut or splitOut");
+    }
+
+    // 2b. Phase 16: verify 10-bit HLG transfer function & centered chroma attachment preservation.
+    if (is10Bit) {
+        iive_stream_reset(stream);
+        CVPixelBufferRef hlgA = make_pattern_buffer(w, h, YES, 0);
+        CVPixelBufferRef hlgB = make_pattern_buffer(w, h, YES, 8);
+        if (hlgA && hlgB) {
+            CVBufferSetAttachment(hlgA, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(hlgB, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVAttachmentMode_ShouldPropagate);
+            iive_stream_push_preroll_sig_split(stream, hlgA, 0.0, 0, NULL, 0, 0.0f);
+            while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) iive_rife_release_frame(p);
+            iive_stream_push_preroll_sig_split(stream, hlgB, 1.0 / 24.0, 0, NULL, 0, 0.0f);
+            CVPixelBufferRef hlgOut = NULL;
+            while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) {
+                if (synth && !hlgOut) hlgOut = (CVPixelBufferRef)p;
+                else iive_rife_release_frame(p);
+            }
+            if (hlgOut) {
+                CFTypeRef trc = CVBufferCopyAttachment(hlgOut, kCVImageBufferTransferFunctionKey, NULL);
+                CFTypeRef loc = CVBufferCopyAttachment(hlgOut, kCVImageBufferChromaLocationTopFieldKey, NULL);
+                BOOL isHLG = (trc != NULL && CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_2100_HLG));
+                BOOL isCenter = (loc != NULL && CFEqual(loc, kCVImageBufferChromaLocation_Center));
+                if (trc) CFRelease(trc);
+                if (loc) CFRelease(loc);
+                snprintf(label, sizeof(label), "RIFE %s HLG transfer & chroma tags", tag);
+                snprintf(detail, sizeof(detail), "HLG=%d center=%d", isHLG ? 1 : 0, isCenter ? 1 : 0);
+                check_cond(isHLG && isCenter, label, detail);
+                iive_rife_release_frame(hlgOut);
+            } else {
+                snprintf(label, sizeof(label), "RIFE %s HLG transfer output", tag);
+                check_cond(NO, label, "no synthesized frame");
+            }
+        }
+        if (hlgA) CVPixelBufferRelease(hlgA);
+        if (hlgB) CVPixelBufferRelease(hlgB);
     }
 
     // 3. Phase 4 Anime DRBA (0.70): verify zero degradation on stationary identity & clean uniform-pan split.
@@ -397,6 +490,35 @@ static void test_rife(BOOL is10Bit) {
     }
     if (drbaSplitOut) iive_rife_release_frame(drbaSplitOut);
     iive_stream_set_drba(stream, 0.0f);
+
+    // 3b. Phase 12: verify left-sited 4:2:0 chroma phase alignment through RIFE (NV12 & P010).
+    iive_stream_reset(stream);
+    CVPixelBufferRef leftA = make_left_sited_pattern_buffer(w, h, is10Bit, 0);
+    CVPixelBufferRef leftA2 = make_localized_motion_copy(frameA);
+    convert_buffer_to_left_sited(leftA2, is10Bit);
+    if (leftA && leftA2) {
+        iive_stream_push_preroll_sig_split(stream, leftA, 0.0, 0, NULL, 0, 0.0f);
+        while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) iive_rife_release_frame(p);
+        iive_stream_push_preroll_sig_split(stream, leftA2, 1.0 / 24.0, 0, NULL, 0, 0.0f);
+        CVPixelBufferRef leftOut = NULL;
+        while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) {
+            if (synth && !leftOut) leftOut = (CVPixelBufferRef)p;
+            else iive_rife_release_frame(p);
+        }
+        if (leftOut) {
+            DiffMetrics lm = compare_region(frameA, leftOut, 0, (w * 3) / 4 - 16, 4);
+            double leftShift = measure_chroma_edge_shift(leftOut);
+            snprintf(label, sizeof(label), "RIFE %s left-sited chroma phase", tag);
+            snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx", lm.psnrY, lm.psnrUV, leftShift);
+            check_cond(lm.psnrY > 42.0 && lm.psnrUV > 40.0 && leftShift < 0.25, label, detail);
+            iive_rife_release_frame(leftOut);
+        } else {
+            snprintf(label, sizeof(label), "RIFE %s left-sited output", tag);
+            check_cond(NO, label, "no synthesized frame");
+        }
+    }
+    if (leftA) CVPixelBufferRelease(leftA);
+    if (leftA2) CVPixelBufferRelease(leftA2);
 
     if (fullOut) iive_rife_release_frame(fullOut);
     if (splitOut) iive_rife_release_frame(splitOut);
@@ -484,6 +606,28 @@ static void test_apple_fi(BOOL is10Bit, int quality) {
     }
     if (fullOut) CVPixelBufferRelease(fullOut);
     if (splitOut) CVPixelBufferRelease(splitOut);
+
+    // Phase 13: verify left-sited 4:2:0 chroma phase alignment on Apple FRC (NV12 & P010).
+    if (quality > 0) {
+        CVPixelBufferRef leftA = make_left_sited_pattern_buffer(w, h, is10Bit, 0);
+        if (leftA) {
+            CVPixelBufferRef leftOut = NULL;
+            int gL = iive_apple_process_fi_split(eng, leftA, leftA, 1.0 / 24.0, 0.0, true, 0.0f, &leftOut, 1);
+            if (gL == 1 && leftOut) {
+                DiffMetrics lm = compare_region(frameA, leftOut, 0, w, 4);
+                double leftShift = measure_chroma_edge_shift(leftOut);
+                snprintf(label, sizeof(label), "AppleFI %s left-sited chroma phase", tag);
+                snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx", lm.psnrY, lm.psnrUV, leftShift);
+                check_cond(lm.psnrY > 42.0 && lm.psnrUV > 40.0 && leftShift < 0.25, label, detail);
+                CVPixelBufferRelease(leftOut);
+            } else {
+                snprintf(label, sizeof(label), "AppleFI %s left-sited output", tag);
+                check_cond(NO, label, "got != 1");
+            }
+            CVPixelBufferRelease(leftA);
+        }
+    }
+
     iive_apple_destroy(eng);
     CVPixelBufferRelease(frameA);
     CVPixelBufferRelease(frameB);
@@ -501,19 +645,45 @@ static void test_metalfx(BOOL is10Bit) {
 
     CVPixelBufferRef fullOut = iive_apple_process_split(eng, src, 0.0f);
     CVPixelBufferRef splitOut = iive_apple_process_split(eng, src, 0.5f);
-    if (fullOut && splitOut) {
+    CVPixelBufferRef oddSplitOut = iive_apple_process_split(eng, src, 0.333f);
+    if (fullOut && splitOut && oddSplitOut) {
         int outW = (int)CVPixelBufferGetWidth(fullOut);
         DiffMetrics rightM = compare_region(fullOut, splitOut, outW / 2, outW, 4);
         double shift = measure_chroma_edge_shift(fullOut);
         snprintf(label, sizeof(label), "MetalFX %s split=0.5 right-exact & chroma", tag);
         snprintf(detail, sizeof(detail), "R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx", rightM.maxDiffY, rightM.maxDiffUV, shift);
         check_cond(rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 && shift < 0.25, label, detail);
+
+        int evenSplitX = ((int)lroundf((float)outW * 0.333f)) & ~1;
+        DiffMetrics oddRight = compare_region(fullOut, oddSplitOut, evenSplitX, outW, 0);
+        snprintf(label, sizeof(label), "MetalFX %s split=0.333 even-seam exact", tag);
+        snprintf(detail, sizeof(detail), "splitX=%d R(maxY=%.0f/maxUV=%.0f)", evenSplitX, oddRight.maxDiffY, oddRight.maxDiffUV);
+        check_cond(oddRight.maxDiffY == 0.0 && oddRight.maxDiffUV == 0.0, label, detail);
     } else {
         snprintf(label, sizeof(label), "MetalFX %s outputs", tag);
         check_cond(NO, label, "null output");
     }
     if (fullOut) CVPixelBufferRelease(fullOut);
     if (splitOut) CVPixelBufferRelease(splitOut);
+    if (oddSplitOut) CVPixelBufferRelease(oddSplitOut);
+
+    // Phase 11: verify MPEG-2/H.264/HEVC left-sited 4:2:0 chroma phase alignment through MetalFX.
+    CVPixelBufferRef leftSrc = make_left_sited_pattern_buffer(w, h, is10Bit, 0);
+    if (leftSrc) {
+        CVPixelBufferRef leftOut = iive_apple_process_split(eng, leftSrc, 0.0f);
+        if (leftOut) {
+            double leftShift = measure_chroma_edge_shift(leftOut);
+            snprintf(label, sizeof(label), "MetalFX %s left-sited chroma phase", tag);
+            snprintf(detail, sizeof(detail), "uvShift=%.3fpx", leftShift);
+            check_cond(leftShift < 0.25, label, detail);
+            CVPixelBufferRelease(leftOut);
+        } else {
+            snprintf(label, sizeof(label), "MetalFX %s left-sited output", tag);
+            check_cond(NO, label, "null output");
+        }
+        CVPixelBufferRelease(leftSrc);
+    }
+
     iive_apple_destroy(eng);
     CVPixelBufferRelease(src);
 }
@@ -531,9 +701,10 @@ static void test_fsrcnnx(BOOL is10Bit) {
 
     CVPixelBufferRef fullOut = (CVPixelBufferRef)iive_fsr_process_split(eng, srcSmall, 0, 0.0f);
     CVPixelBufferRef splitOut = (CVPixelBufferRef)iive_fsr_process_split(eng, srcSmall, 0, 0.5f);
+    CVPixelBufferRef oddSplitOut = (CVPixelBufferRef)iive_fsr_process_split(eng, srcSmall, 0, 0.333f);
     CVPixelBufferRef preSplitOut = (CVPixelBufferRef)iive_fsr_process_split_orig(eng, srcSmall, origFull, 0, 0, 0.5f);
 
-    if (fullOut && splitOut && preSplitOut) {
+    if (fullOut && splitOut && oddSplitOut && preSplitOut) {
         int outW = w * 2;
         DiffMetrics stdRight = compare_region(fullOut, splitOut, outW / 2, outW, 4);
         DiffMetrics preLeft = compare_region(origFull, preSplitOut, 0, outW / 2, 4);
@@ -544,6 +715,12 @@ static void test_fsrcnnx(BOOL is10Bit) {
         snprintf(detail, sizeof(detail), "R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx", stdRight.maxDiffY, stdRight.maxDiffUV, shift);
         check_cond(stdRight.maxDiffY == 0.0 && stdRight.maxDiffUV == 0.0 && shift < 0.25, label, detail);
 
+        int evenSplitX = ((int)lroundf((float)outW * 0.333f)) & ~1;
+        DiffMetrics oddRight = compare_region(fullOut, oddSplitOut, evenSplitX, outW, 0);
+        snprintf(label, sizeof(label), "FSRCNNX8 %s split=0.333 even-seam exact", tag);
+        snprintf(detail, sizeof(detail), "splitX=%d R(maxY=%.0f/maxUV=%.0f)", evenSplitX, oddRight.maxDiffY, oddRight.maxDiffUV);
+        check_cond(oddRight.maxDiffY == 0.0 && oddRight.maxDiffUV == 0.0, label, detail);
+
         snprintf(label, sizeof(label), "FSRCNNX8 %s Pre-Scale orig split=0.5", tag);
         snprintf(detail, sizeof(detail), "L(Y=%.1f/UV=%.1fdB) R(maxY=%.0f/maxUV=%.0f)",
                  preLeft.psnrY, preLeft.psnrUV, preRight.maxDiffY, preRight.maxDiffUV);
@@ -552,12 +729,530 @@ static void test_fsrcnnx(BOOL is10Bit) {
         snprintf(label, sizeof(label), "FSRCNNX8 %s outputs", tag);
         check_cond(NO, label, "null output");
     }
+    if (oddSplitOut) CVPixelBufferRelease(oddSplitOut);
+    // Phase 12: verify left-sited 4:2:0 chroma phase alignment + fused CfL through FSRCNNX8.
+    CVPixelBufferRef leftSmall = make_left_sited_pattern_buffer(w, h, is10Bit, 0);
+    if (leftSmall) {
+        // Pass chromaLeft=0 to verify automatic CVBuffer Left-attachment detection as well.
+        CVPixelBufferRef leftOut = (CVPixelBufferRef)iive_fsr_process_split(eng, leftSmall, 0, 0.0f);
+        if (leftOut) {
+            double leftShift = measure_chroma_edge_shift(leftOut);
+            snprintf(label, sizeof(label), "FSRCNNX8 %s left-sited chroma phase", tag);
+            snprintf(detail, sizeof(detail), "uvShift=%.3fpx", leftShift);
+            check_cond(leftShift < 0.25, label, detail);
+            CVPixelBufferRelease(leftOut);
+        } else {
+            snprintf(label, sizeof(label), "FSRCNNX8 %s left-sited output", tag);
+            check_cond(NO, label, "null output");
+        }
+        CVPixelBufferRelease(leftSmall);
+    }
+
     if (fullOut) CVPixelBufferRelease(fullOut);
     if (splitOut) CVPixelBufferRelease(splitOut);
     if (preSplitOut) CVPixelBufferRelease(preSplitOut);
     iive_fsr_destroy(eng);
     CVPixelBufferRelease(srcSmall);
     CVPixelBufferRelease(origFull);
+}
+
+static void test_fused_fi_metalfx(BOOL is10Bit) {
+    const char *tag = is10Bit ? "P010" : "NV12";
+    int w = 160, h = 90;
+    CVPixelBufferRef frameA = make_pattern_buffer(w, h, is10Bit, 0);
+    CVPixelBufferRef frameB = make_pattern_buffer(w, h, is10Bit, 8);
+    void *fiEng = iive_apple_create_fi_hdr(w, h, 2, 1, is10Bit ? 1 : 0);
+    void *mfxEng = iive_apple_create_metalfx(w, h, 2.0f, is10Bit ? 1 : 0);
+    char label[96], detail[160];
+    snprintf(label, sizeof(label), "Fused FI+MetalFX %s create", tag);
+    check_cond(fiEng != NULL && mfxEng != NULL, label, (fiEng && mfxEng) ? "ok" : "null");
+    if (!fiEng || !mfxEng) {
+        if (fiEng) iive_apple_destroy(fiEng);
+        if (mfxEng) iive_apple_destroy(mfxEng);
+        CVPixelBufferRelease(frameA);
+        CVPixelBufferRelease(frameB);
+        return;
+    }
+
+    CVPixelBufferRef idInterp = NULL, idCurr = NULL;
+    int gId = iive_apple_process_fi_metalfx(fiEng, mfxEng, frameA, frameA, 1.0 / 24.0, 0.0, true, true, 0.0f, &idCurr, &idInterp, 1);
+    double uvShift = (gId == 1 && idInterp) ? measure_chroma_edge_shift(idInterp) : 99.0;
+    if (idInterp) CVPixelBufferRelease(idInterp);
+    if (idCurr) CVPixelBufferRelease(idCurr);
+
+    CVPixelBufferRef fullInterp = NULL, fullCurr = NULL;
+    CVPixelBufferRef splitInterp = NULL, splitCurr = NULL;
+    int g0 = iive_apple_process_fi_metalfx(fiEng, mfxEng, frameB, frameA, 1.0 / 24.0, 0.0, true, true, 0.0f, &fullCurr, &fullInterp, 1);
+    int g1 = iive_apple_process_fi_metalfx(fiEng, mfxEng, frameB, frameA, 1.0 / 24.0, 0.0, true, true, 0.5f, &splitCurr, &splitInterp, 1);
+    if (g0 == 1 && g1 == 1 && fullInterp && splitInterp) {
+        int outW = (int)CVPixelBufferGetWidth(fullInterp);
+        DiffMetrics leftVsInterp = compare_region(fullInterp, splitInterp, 0, outW / 2, 4);
+        DiffMetrics rightM = compare_region(fullInterp, splitInterp, outW / 2, outW, 4);
+        snprintf(label, sizeof(label), "Fused FI+MetalFX %s split=0.5 & chroma", tag);
+        snprintf(detail, sizeof(detail), "LvsInterp(Y=%.1fdB) R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx",
+                 leftVsInterp.psnrY, rightM.maxDiffY, rightM.maxDiffUV, uvShift);
+        check_cond(leftVsInterp.psnrY < 38.0 && rightM.maxDiffY <= 1.0 && rightM.maxDiffUV <= 1.0 && uvShift < 0.25, label, detail);
+    } else {
+        snprintf(label, sizeof(label), "Fused FI+MetalFX %s split=0.5", tag);
+        check_cond(NO, label, "process failed");
+    }
+    if (fullInterp) CVPixelBufferRelease(fullInterp);
+    if (fullCurr) CVPixelBufferRelease(fullCurr);
+    if (splitInterp) CVPixelBufferRelease(splitInterp);
+    if (splitCurr) CVPixelBufferRelease(splitCurr);
+    iive_apple_destroy(fiEng);
+    iive_apple_destroy(mfxEng);
+    CVPixelBufferRelease(frameA);
+    CVPixelBufferRelease(frameB);
+}
+
+static void test_fused_fi_fsrcnnx(BOOL is10Bit) {
+    const char *tag = is10Bit ? "P010" : "NV12";
+    int w = 160, h = 90;
+    CVPixelBufferRef frameA = make_pattern_buffer(w, h, is10Bit, 0);
+    CVPixelBufferRef frameB = make_pattern_buffer(w, h, is10Bit, 8);
+    void *fiEng = iive_apple_create_fi_hdr(w, h, 2, 1, is10Bit ? 1 : 0);
+    void *fsrEng = iive_fsr_create(w, h, 8);
+    char label[96], detail[160];
+    snprintf(label, sizeof(label), "Fused FI+FSRCNNX8 %s create", tag);
+    check_cond(fiEng != NULL && fsrEng != NULL, label, (fiEng && fsrEng) ? "ok" : "null");
+    if (!fiEng || !fsrEng) {
+        if (fiEng) iive_apple_destroy(fiEng);
+        if (fsrEng) iive_fsr_destroy(fsrEng);
+        CVPixelBufferRelease(frameA);
+        CVPixelBufferRelease(frameB);
+        return;
+    }
+
+    // 1. Stationary pair chroma centering check through Apple FRC -> FSRCNNX8 batch.
+    CVPixelBufferRef idFi = NULL;
+    double uvShift = 99.0;
+    if (iive_apple_process_fi_split(fiEng, frameA, frameA, 1.0 / 24.0, 0.0, true, 0.0f, &idFi, 1) == 1 && idFi) {
+        CVPixelBufferRef batchIn[2] = { idFi, frameA };
+        CVPixelBufferRef batchOut[2] = { NULL, NULL };
+        int srGot = iive_fsr_process_batch_orig(fsrEng, batchIn, NULL, 2, 0, 0, 0.0f, batchOut);
+        if (srGot == 2 && batchOut[0]) {
+            uvShift = measure_chroma_edge_shift(batchOut[0]);
+        }
+        for (int k = 0; k < srGot; k++) if (batchOut[k]) CVPixelBufferRelease(batchOut[k]);
+        CVPixelBufferRelease(idFi);
+    }
+
+    // 2. Motion pair A -> B: split=0.5 left side of interpolated frame must sample un-interpolated frameA,
+    // while right side matches split=0.0 bit-for-bit (and current frame right side matches bit-for-bit).
+    CVPixelBufferRef fiInterp = NULL;
+    int fiGot = iive_apple_process_fi_split(fiEng, frameB, frameA, 1.0 / 24.0, 0.0, true, 0.0f, &fiInterp, 1);
+    if (fiGot == 1 && fiInterp) {
+        CVPixelBufferRef batchIn[2] = { fiInterp, frameB };
+        CVPixelBufferRef batchOrig[2] = { frameA, NULL };
+        CVPixelBufferRef fullOuts[2] = { NULL, NULL };
+        CVPixelBufferRef splitOuts[2] = { NULL, NULL };
+        int g0 = iive_fsr_process_batch_orig(fsrEng, batchIn, NULL, 2, 0, 0, 0.0f, fullOuts);
+        int g1 = iive_fsr_process_batch_orig(fsrEng, batchIn, batchOrig, 2, 0, 0, 0.5f, splitOuts);
+        if (g0 == 2 && g1 == 2 && fullOuts[0] && splitOuts[0] && fullOuts[1] && splitOuts[1]) {
+            int outW = (int)CVPixelBufferGetWidth(fullOuts[0]);
+            DiffMetrics leftVsInterp = compare_region(fullOuts[0], splitOuts[0], 0, outW / 2, 4);
+            DiffMetrics interpRight = compare_region(fullOuts[0], splitOuts[0], outW / 2, outW, 4);
+            DiffMetrics currRight = compare_region(fullOuts[1], splitOuts[1], outW / 2, outW, 4);
+            snprintf(label, sizeof(label), "Fused FI+FSRCNNX8 %s split=0.5 & chroma", tag);
+            snprintf(detail, sizeof(detail), "LvsInterp(Y=%.1fdB) R(maxY=%.0f/%.0f) uvShift=%.3fpx",
+                     leftVsInterp.psnrY, interpRight.maxDiffY, currRight.maxDiffY, uvShift);
+            check_cond(leftVsInterp.psnrY < 38.0 &&
+                       interpRight.maxDiffY == 0.0 && interpRight.maxDiffUV == 0.0 &&
+                       currRight.maxDiffY == 0.0 && currRight.maxDiffUV == 0.0 &&
+                       uvShift < 0.25, label, detail);
+        } else {
+            snprintf(label, sizeof(label), "Fused FI+FSRCNNX8 %s split=0.5", tag);
+            check_cond(NO, label, "batch SR failed");
+        }
+        for (int k = 0; k < 2; k++) {
+            if (fullOuts[k]) CVPixelBufferRelease(fullOuts[k]);
+            if (splitOuts[k]) CVPixelBufferRelease(splitOuts[k]);
+        }
+        CVPixelBufferRelease(fiInterp);
+    } else {
+        snprintf(label, sizeof(label), "Fused FI+FSRCNNX8 %s FI output", tag);
+        check_cond(NO, label, "FI failed");
+    }
+
+    iive_apple_destroy(fiEng);
+    iive_fsr_destroy(fsrEng);
+    CVPixelBufferRelease(frameA);
+    CVPixelBufferRelease(frameB);
+}
+
+// Phase 17: verify 10-bit SDR BT.709 P010 (10-bit anime) end-to-end accuracy, chroma centering,
+// and BT.709 matrix/transfer preservation across Apple FRC, MetalFX, and FSRCNNX8.
+static void test_sdr_p010_bt709(void) {
+    int w = 160, h = 90;
+    CVPixelBufferRef sdr10 = make_pattern_buffer(w, h, YES, 0);
+    if (!sdr10) {
+        check_cond(NO, "SDR-P010-BT709 alloc", "null buffer");
+        return;
+    }
+    CVBufferSetAttachment(sdr10, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(sdr10, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(sdr10, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+
+    char detail[160];
+    // 1. Apple FRC 10-bit SDR BT.709
+    void *fiEng = iive_apple_create_fi_hdr(w, h, 2, 1, 1);
+    if (fiEng) {
+        CVPixelBufferRef out = NULL;
+        int got = iive_apple_process_fi_split(fiEng, sdr10, sdr10, 1.0 / 24.0, 0.0, true, 0.0f, &out, 1);
+        if (got == 1 && out) {
+            DiffMetrics m = compare_region(sdr10, out, 0, w, 4);
+            double shift = measure_chroma_edge_shift(out);
+            CFTypeRef mat = CVBufferCopyAttachment(out, kCVImageBufferYCbCrMatrixKey, NULL);
+            CFTypeRef trc = CVBufferCopyAttachment(out, kCVImageBufferTransferFunctionKey, NULL);
+            BOOL tagsOK = (mat && CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2) &&
+                           trc && CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_709_2));
+            if (mat) CFRelease(mat);
+            if (trc) CFRelease(trc);
+            snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx bt709=%d", m.psnrY, m.psnrUV, shift, tagsOK ? 1 : 0);
+            check_cond(m.psnrY > 42.0 && m.psnrUV > 42.0 && shift < 0.20 && tagsOK, "AppleFI P010-FRC BT.709 SDR identity", detail);
+            CVPixelBufferRelease(out);
+        } else {
+            check_cond(NO, "AppleFI P010-FRC BT.709 SDR identity", "got != 1");
+        }
+        iive_apple_destroy(fiEng);
+    } else {
+        check_cond(NO, "AppleFI P010-FRC BT.709 SDR create", "null");
+    }
+
+    // 2. MetalFX 10-bit SDR BT.709
+    void *mfxEng = iive_apple_create_metalfx(w, h, 2.0f, 1);
+    if (mfxEng) {
+        CVPixelBufferRef fullOut = iive_apple_process_split(mfxEng, sdr10, 0.0f);
+        CVPixelBufferRef splitOut = iive_apple_process_split(mfxEng, sdr10, 0.5f);
+        if (fullOut && splitOut) {
+            int outW = (int)CVPixelBufferGetWidth(fullOut);
+            DiffMetrics rightM = compare_region(fullOut, splitOut, outW / 2, outW, 4);
+            double shift = measure_chroma_edge_shift(fullOut);
+            CFTypeRef mat = CVBufferCopyAttachment(fullOut, kCVImageBufferYCbCrMatrixKey, NULL);
+            CFTypeRef trc = CVBufferCopyAttachment(fullOut, kCVImageBufferTransferFunctionKey, NULL);
+            BOOL tagsOK = (mat && CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2) &&
+                           trc && CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_709_2));
+            if (mat) CFRelease(mat);
+            if (trc) CFRelease(trc);
+            snprintf(detail, sizeof(detail), "R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx bt709=%d",
+                     rightM.maxDiffY, rightM.maxDiffUV, shift, tagsOK ? 1 : 0);
+            check_cond(rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 && shift < 0.25 && tagsOK,
+                       "MetalFX P010 BT.709 SDR split & tags", detail);
+        } else {
+            check_cond(NO, "MetalFX P010 BT.709 SDR outputs", "null");
+        }
+        if (fullOut) CVPixelBufferRelease(fullOut);
+        if (splitOut) CVPixelBufferRelease(splitOut);
+        iive_apple_destroy(mfxEng);
+    } else {
+        check_cond(NO, "MetalFX P010 BT.709 SDR create", "null");
+    }
+
+    // 3. FSRCNNX8 10-bit SDR BT.709
+    void *fsrEng = iive_fsr_create(w, h, 8);
+    if (fsrEng) {
+        CVPixelBufferRef fullOut = (CVPixelBufferRef)iive_fsr_process_split(fsrEng, sdr10, 0, 0.0f);
+        CVPixelBufferRef splitOut = (CVPixelBufferRef)iive_fsr_process_split(fsrEng, sdr10, 0, 0.5f);
+        if (fullOut && splitOut) {
+            int outW = (int)CVPixelBufferGetWidth(fullOut);
+            DiffMetrics rightM = compare_region(fullOut, splitOut, outW / 2, outW, 4);
+            double shift = measure_chroma_edge_shift(fullOut);
+            CFTypeRef mat = CVBufferCopyAttachment(fullOut, kCVImageBufferYCbCrMatrixKey, NULL);
+            CFTypeRef trc = CVBufferCopyAttachment(fullOut, kCVImageBufferTransferFunctionKey, NULL);
+            BOOL tagsOK = (mat && CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2) &&
+                           trc && CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_709_2));
+            if (mat) CFRelease(mat);
+            if (trc) CFRelease(trc);
+            snprintf(detail, sizeof(detail), "R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx bt709=%d",
+                     rightM.maxDiffY, rightM.maxDiffUV, shift, tagsOK ? 1 : 0);
+            check_cond(rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 && shift < 0.25 && tagsOK,
+                       "FSRCNNX8 P010 BT.709 SDR split & tags", detail);
+        } else {
+            check_cond(NO, "FSRCNNX8 P010 BT.709 SDR outputs", "null");
+        }
+        if (fullOut) CVPixelBufferRelease(fullOut);
+        if (splitOut) CVPixelBufferRelease(splitOut);
+        iive_fsr_destroy(fsrEng);
+    } else {
+        check_cond(NO, "FSRCNNX8 P010 BT.709 SDR create", "null");
+    }
+
+    // 4. Phase 18: RIFE 10-bit SDR BT.709 P010 (identity PSNR, chroma centering, BT.709 tags)
+    {
+        int rw = 320, rh = 180;
+        CVPixelBufferRef rA = make_pattern_buffer(rw, rh, YES, 0);
+        CVPixelBufferRef rA2 = rA ? make_localized_motion_copy(rA) : NULL;
+        if (rA && rA2) {
+            CVBufferSetAttachment(rA, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(rA, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(rA, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(rA2, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(rA2, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            CVBufferSetAttachment(rA2, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            int32_t rErr = 0;
+            void *rStream = iive_stream_create_cancellable_ex(rw, rh, 48, 2, 0 /* fast */, 0, NULL, NULL, &rErr);
+            if (rStream) {
+                double rPts = 0; int32_t rSynth = 0; void *rp = NULL;
+                iive_stream_push_preroll_sig_split(rStream, rA, 0.0, 0, NULL, 0, 0.0f);
+                while ((rp = iive_stream_pop(rStream, &rPts, &rSynth)) != NULL) iive_rife_release_frame(rp);
+                iive_stream_push_preroll_sig_split(rStream, rA2, 1.0 / 24.0, 0, NULL, 0, 0.0f);
+                CVPixelBufferRef rOut = NULL;
+                while ((rp = iive_stream_pop(rStream, &rPts, &rSynth)) != NULL) {
+                    if (rSynth && !rOut) rOut = (CVPixelBufferRef)rp;
+                    else iive_rife_release_frame(rp);
+                }
+                if (rOut) {
+                    DiffMetrics rm = compare_region(rA, rOut, 0, (rw * 3) / 4 - 16, 4);
+                    double rShift = measure_chroma_edge_shift(rOut);
+                    CFTypeRef mat = CVBufferCopyAttachment(rOut, kCVImageBufferYCbCrMatrixKey, NULL);
+                    CFTypeRef trc = CVBufferCopyAttachment(rOut, kCVImageBufferTransferFunctionKey, NULL);
+                    BOOL tagsOK = (mat && CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2) &&
+                                   trc && CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_709_2));
+                    if (mat) CFRelease(mat);
+                    if (trc) CFRelease(trc);
+                    snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx bt709=%d",
+                             rm.psnrY, rm.psnrUV, rShift, tagsOK ? 1 : 0);
+                    check_cond(rm.psnrY > 42.0 && rm.psnrUV > 42.0 && rShift < 0.25 && tagsOK,
+                               "RIFE P010 BT.709 SDR identity & tags", detail);
+                    iive_rife_release_frame(rOut);
+                } else {
+                    check_cond(NO, "RIFE P010 BT.709 SDR identity & tags", "no synthesized frame");
+                }
+                iive_stream_destroy(rStream);
+            } else {
+                snprintf(detail, sizeof(detail), "err=%d", rErr);
+                check_cond(NO, "RIFE P010 BT.709 SDR create", detail);
+            }
+        }
+        if (rA) CVPixelBufferRelease(rA);
+        if (rA2) CVPixelBufferRelease(rA2);
+    }
+
+    CVPixelBufferRelease(sdr10);
+}
+
+// Phase 19: verify Apple FRC subtitle / static-UI anti-ghosting guard on both NV12 & P010.
+static void overlay_subtitle_bar(CVPixelBufferRef pb, BOOL is10Bit, int x0, int x1, int y0, int y1) {
+    if (!pb) return;
+    int w = (int)CVPixelBufferGetWidth(pb);
+    int h = (int)CVPixelBufferGetHeight(pb);
+    CVPixelBufferLockBaseAddress(pb, 0);
+    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    int ox0 = x0 - 2 < 0 ? 0 : x0 - 2;
+    int ox1 = x1 + 2 > w ? w : x1 + 2;
+    int oy0 = y0 - 2 < 0 ? 0 : y0 - 2;
+    int oy1 = y1 + 2 > h ? h : y1 + 2;
+    for (int y = oy0; y < oy1; y++) {
+        for (int x = ox0; x < ox1; x++) {
+            BOOL inside = (x >= x0 && x < x1 && y >= y0 && y < y1);
+            if (!is10Bit) {
+                yBase[y * yStride + x] = inside ? 230 : 16;
+            } else {
+                ((uint16_t *)(yBase + y * yStride))[x] = (uint16_t)((inside ? 920 : 64) << 6);
+            }
+        }
+    }
+    int uvx0 = ox0 / 2, uvx1 = (ox1 + 1) / 2;
+    int uvy0 = oy0 / 2, uvy1 = (oy1 + 1) / 2;
+    for (int by = uvy0; by < uvy1; by++) {
+        for (int bx = uvx0; bx < uvx1; bx++) {
+            if (!is10Bit) {
+                uint8_t *uvRow = uvBase + by * uvStride;
+                uvRow[bx * 2] = 128;
+                uvRow[bx * 2 + 1] = 128;
+            } else {
+                uint16_t *uvRow = (uint16_t *)(uvBase + by * uvStride);
+                uvRow[bx * 2] = (uint16_t)(512 << 6);
+                uvRow[bx * 2 + 1] = (uint16_t)(512 << 6);
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+}
+
+static double compare_rect_y_psnr(CVPixelBufferRef a, CVPixelBufferRef b, int x0, int x1, int y0, int y1) {
+    BOOL is10Bit = (CVPixelBufferGetPixelFormatType(a) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    CVPixelBufferLockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    size_t ayS = CVPixelBufferGetBytesPerRowOfPlane(a, 0);
+    size_t byS = CVPixelBufferGetBytesPerRowOfPlane(b, 0);
+    const uint8_t *ayB = CVPixelBufferGetBaseAddressOfPlane(a, 0);
+    const uint8_t *byB = CVPixelBufferGetBaseAddressOfPlane(b, 0);
+    double maxVal = is10Bit ? 1023.0 : 255.0;
+    double mse = 0.0;
+    int64_t cnt = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            double va = is10Bit ? (double)(((const uint16_t *)(ayB + y * ayS))[x] >> 6) : (double)ayB[y * ayS + x];
+            double vb = is10Bit ? (double)(((const uint16_t *)(byB + y * byS))[x] >> 6) : (double)byB[y * byS + x];
+            double d = va - vb;
+            mse += d * d;
+            cnt++;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(a, kCVPixelBufferLock_ReadOnly);
+    mse /= fmax(1.0, (double)cnt);
+    return (mse < 1e-9) ? 99.0 : (10.0 * log10((maxVal * maxVal) / mse));
+}
+
+static void test_apple_frc_subtitle_guard(BOOL is10Bit) {
+    const char *tag = is10Bit ? "P010-FRC" : "NV12-FRC";
+    int w = 320, h = 180;
+    CVPixelBufferRef frameA = make_pattern_buffer(w, h, is10Bit, 0);
+    CVPixelBufferRef frameB = make_pattern_buffer(w, h, is10Bit, 16);
+    if (!frameA || !frameB) {
+        if (frameA) CVPixelBufferRelease(frameA);
+        if (frameB) CVPixelBufferRelease(frameB);
+        check_cond(NO, "AppleFI SubtitleGuard alloc", "null buffer");
+        return;
+    }
+    // Static bright subtitle bar with 2px black outline in bottom band (normY 0.82..0.89).
+    overlay_subtitle_bar(frameA, is10Bit, 96, 224, 148, 160);
+    overlay_subtitle_bar(frameB, is10Bit, 96, 224, 148, 160);
+
+    void *eng = iive_apple_create_fi_hdr(w, h, 2, 1, is10Bit ? 1 : 0);
+    char label[96], detail[160];
+    if (!eng) {
+        snprintf(label, sizeof(label), "AppleFI %s subtitle guard create", tag);
+        check_cond(NO, label, "null");
+        CVPixelBufferRelease(frameA);
+        CVPixelBufferRelease(frameB);
+        return;
+    }
+    CVPixelBufferRef out = NULL;
+    int got = iive_apple_process_fi_split(eng, frameB, frameA, 1.0 / 24.0, 0.0, true, 0.0f, &out, 1);
+    if (got == 1 && out) {
+        double subCoreY = compare_rect_y_psnr(frameA, out, 100, 220, 150, 158);
+        double midPanY = compare_rect_y_psnr(frameA, out, 40, 280, 40, 110);
+        snprintf(label, sizeof(label), "AppleFI %s subtitle guard static text", tag);
+        snprintf(detail, sizeof(detail), "subCoreY=%.2fdB midPanY=%.2fdB", subCoreY, midPanY);
+        check_cond(subCoreY > 30.0 && midPanY < 38.0, label, detail);
+        CVPixelBufferRelease(out);
+    } else {
+        snprintf(label, sizeof(label), "AppleFI %s subtitle guard static text", tag);
+        check_cond(NO, label, "got != 1");
+    }
+
+    iive_apple_destroy(eng);
+    CVPixelBufferRelease(frameA);
+    CVPixelBufferRelease(frameB);
+}
+
+static double measure_mean_luma_norm(CVPixelBufferRef pb) {
+    if (!pb) return 0.0;
+    BOOL is10Bit = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    int w = (int)CVPixelBufferGetWidth(pb);
+    int h = (int)CVPixelBufferGetHeight(pb);
+    int margin = 4;
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    size_t yS = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    const uint8_t *yB = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    double sum = 0.0;
+    int64_t cnt = 0;
+    for (int y = margin; y < h - margin; y++) {
+        for (int x = margin; x < w - margin; x++) {
+            double v = is10Bit
+                ? (((double)(((const uint16_t *)(yB + y * yS))[x] >> 6) - 64.0) / 876.0)
+                : (((double)yB[y * yS + x] - 16.0) / 219.0);
+            sum += fmin(1.0, fmax(0.0, v));
+            cnt++;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return cnt > 0 ? (sum / (double)cnt) : 0.0;
+}
+
+static void test_animesr_coreml(BOOL is10Bit) {
+    const char *tag = is10Bit ? "P010" : "NV12";
+    int w = 320, h = 180;
+    CVPixelBufferRef src = make_pattern_buffer(w, h, is10Bit, 0);
+    void *eng = iive_animesr_create(w, h, is10Bit ? 1 : 0, NULL);
+    char label[96], detail[180];
+    snprintf(label, sizeof(label), "AnimeSR-ANE %s create", tag);
+    check_cond(eng != NULL, label, eng ? "ok" : "null");
+    if (!eng) { CVPixelBufferRelease(src); return; }
+
+    CVPixelBufferRef fullOut = iive_animesr_process_split(eng, src, 0.0f);
+    double gpuMs = -1.0, waitMs = -1.0;
+    iive_animesr_timing(eng, &gpuMs, &waitMs);
+    CVPixelBufferRef splitOut = iive_animesr_process_split(eng, src, 0.5f);
+    CVPixelBufferRef oddSplitOut = iive_animesr_process_split(eng, src, 0.333f);
+    if (fullOut && splitOut && oddSplitOut) {
+        int outW = (int)CVPixelBufferGetWidth(fullOut);
+        int outH = (int)CVPixelBufferGetHeight(fullOut);
+        DiffMetrics rightM = compare_region(fullOut, splitOut, outW / 2, outW, 4);
+        double shift = measure_chroma_edge_shift(fullOut);
+        double srcY = measure_mean_luma_norm(src);
+        double outY = measure_mean_luma_norm(fullOut);
+        double lumaDelta = outY - srcY;
+        snprintf(label, sizeof(label), "AnimeSR-ANE %s 2x split=0.5 & chroma", tag);
+        snprintf(detail, sizeof(detail), "%dx%d R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx dY=%+.4f wall=%.2fms",
+                 outW, outH, rightM.maxDiffY, rightM.maxDiffUV, shift, lumaDelta, waitMs);
+        check_cond(outW == w * 2 && outH == h * 2 && rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 && shift < 0.35 && fabs(lumaDelta) < 0.012, label, detail);
+
+        int evenSplitX = ((int)lroundf((float)outW * 0.333f)) & ~1;
+        DiffMetrics oddRight = compare_region(fullOut, oddSplitOut, evenSplitX, outW, 0);
+        snprintf(label, sizeof(label), "AnimeSR-ANE %s split=0.333 even-seam exact", tag);
+        snprintf(detail, sizeof(detail), "splitX=%d R(maxY=%.0f/maxUV=%.0f)", evenSplitX, oddRight.maxDiffY, oddRight.maxDiffUV);
+        check_cond(oddRight.maxDiffY == 0.0 && oddRight.maxDiffUV == 0.0, label, detail);
+    } else {
+        snprintf(label, sizeof(label), "AnimeSR-ANE %s process", tag);
+        check_cond(NO, label, "output null");
+    }
+    if (fullOut) CVPixelBufferRelease(fullOut);
+    if (splitOut) CVPixelBufferRelease(splitOut);
+    if (oddSplitOut) CVPixelBufferRelease(oddSplitOut);
+
+    CVPixelBufferRef leftSrc = make_left_sited_pattern_buffer(w, h, is10Bit, 0);
+    if (leftSrc) {
+        CVPixelBufferRef leftOut = iive_animesr_process_split(eng, leftSrc, 0.0f);
+        if (leftOut) {
+            double leftShift = measure_chroma_edge_shift(leftOut);
+            snprintf(label, sizeof(label), "AnimeSR-ANE %s left-sited chroma phase", tag);
+            snprintf(detail, sizeof(detail), "uvShift=%.3fpx", leftShift);
+            check_cond(leftShift < 0.35, label, detail);
+            CVPixelBufferRelease(leftOut);
+        } else {
+            snprintf(label, sizeof(label), "AnimeSR-ANE %s left-sited output", tag);
+            check_cond(NO, label, "output null");
+        }
+        CVPixelBufferRelease(leftSrc);
+    }
+
+    iive_animesr_destroy(eng);
+    CVPixelBufferRelease(src);
+}
+
+static void test_animesr_720p_benchmark(void) {
+    int w = 1280, h = 720;
+    CVPixelBufferRef src = make_pattern_buffer(w, h, NO, 0);
+    void *eng = iive_animesr_create(w, h, 0, NULL);
+    char label[96], detail[180];
+    snprintf(label, sizeof(label), "AnimeSR-ANE 720p NV12 create");
+    check_cond(eng != NULL, label, eng ? "ok" : "null");
+    if (!eng) { CVPixelBufferRelease(src); return; }
+
+    CVPixelBufferRef out = iive_animesr_process_split(eng, src, 0.0f);
+    double gpuMs = -1.0, waitMs = -1.0;
+    iive_animesr_timing(eng, &gpuMs, &waitMs);
+    if (out) {
+        int outW = (int)CVPixelBufferGetWidth(out);
+        int outH = (int)CVPixelBufferGetHeight(out);
+        double shift = measure_chroma_edge_shift(out);
+        snprintf(label, sizeof(label), "AnimeSR-ANE 720p->1440p steady latency & chroma");
+        snprintf(detail, sizeof(detail), "%dx%d uvShift=%.3fpx wall=%.2fms", outW, outH, shift, waitMs);
+        check_cond(outW == 2560 && outH == 1440 && shift < 0.35, label, detail);
+        CVPixelBufferRelease(out);
+    } else {
+        check_cond(NO, "AnimeSR-ANE 720p process", "output null");
+    }
+    iive_animesr_destroy(eng);
+    CVPixelBufferRelease(src);
 }
 
 int main(void) {
@@ -569,10 +1264,20 @@ int main(void) {
         test_apple_fi(NO, 0);
         test_apple_fi(NO, 1);
         test_apple_fi(YES, 1);
+        test_apple_frc_subtitle_guard(NO);
+        test_apple_frc_subtitle_guard(YES);
         test_metalfx(NO);
         test_metalfx(YES);
         test_fsrcnnx(NO);
         test_fsrcnnx(YES);
+        test_fused_fi_metalfx(NO);
+        test_fused_fi_fsrcnnx(NO);
+        test_fused_fi_metalfx(YES);
+        test_fused_fi_fsrcnnx(YES);
+        test_sdr_p010_bt709();
+        test_animesr_coreml(NO);
+        test_animesr_coreml(YES);
+        test_animesr_720p_benchmark();
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         printf("=== Done in %.2fs | failures=%d ===\n", elapsed, g_failures);
         return g_failures == 0 ? 0 : 1;

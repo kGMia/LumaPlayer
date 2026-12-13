@@ -517,6 +517,7 @@ struct EnhancementInspector: View {
             Section("Live Performance") {
                 row("Playback activity", model.playbackActivity.rawValue.capitalized)
                 row("Engine phase", model.snapshot["playback-phase"] as? String ?? "N/A")
+                row("Display / EDR", model.displayEDRInspectorSummary)
                 row("Dropped frames", model.number("frame-drop-count").map { String(Int($0)) } ?? "N/A")
                 row("Interpolation job", model.jobTime(model.fi == "rife" ? "iive-rife" : "iive-fi"))
                 row("Super resolution job", model.jobTime("iive-sr"))
@@ -646,6 +647,7 @@ struct SRSplitComparisonOverlay: View {
                         case "metalfx": return model.activeMetalFXDisplayLabel
                         case "anime_fidelity": return "Anime Fidelity 2×"
                         case "anime_restoration", "anime_lineart": return "Anime Restoration 2×"
+                        case "anime_neural": return "Anime Neural 2× ANE"
                         default: return "FSRCNNX 2×"
                         }
                     }()
