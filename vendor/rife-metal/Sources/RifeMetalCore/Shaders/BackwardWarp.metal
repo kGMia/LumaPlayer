@@ -501,6 +501,28 @@ kernel void rifeBackwardWarpStageDirect(
     wf1[fBase + 3] = feat1.a;
 }
 
+static inline float4 sampleFlowScaledBGRA(float2 pos,
+                                          device const half *flow,
+                                          uint2 fullDim,
+                                          uint2 intDim,
+                                          float valueScale) {
+    float2 uv = (pos + 0.5f) * float2(intDim) / float2(fullDim) - 0.5f;
+    int2 base = int2(floor(uv));
+    float2 f = uv - float2(base);
+    int2 hi = int2(intDim) - 1;
+    int2 p00 = clamp(base, int2(0), hi);
+    int2 p11 = clamp(base + 1, int2(0), hi);
+    uint b00 = uint(p00.y * int(intDim.x) + p00.x) * 4u;
+    uint b01 = uint(p00.y * int(intDim.x) + p11.x) * 4u;
+    uint b10 = uint(p11.y * int(intDim.x) + p00.x) * 4u;
+    uint b11 = uint(p11.y * int(intDim.x) + p11.x) * 4u;
+    float4 v00 = float4(float(flow[b00]), float(flow[b00 + 1]), float(flow[b00 + 2]), float(flow[b00 + 3]));
+    float4 v01 = float4(float(flow[b01]), float(flow[b01 + 1]), float(flow[b01 + 2]), float(flow[b01 + 3]));
+    float4 v10 = float4(float(flow[b10]), float(flow[b10 + 1]), float(flow[b10 + 2]), float(flow[b10 + 3]));
+    float4 v11 = float4(float(flow[b11]), float(flow[b11 + 1]), float(flow[b11 + 2]), float(flow[b11 + 3]));
+    return mix(mix(v00, v01, f.x), mix(v10, v11, f.x), f.y) * valueScale;
+}
+
 /// Fused final full-res flow upsample + dual backward warp + mask upsample + BGRA8 pack.
 /// Supports both full-res (intDim == fullDim) and internal-scale tiers, as well as cropped outputs.
 kernel void rifeFinalWarpBlendToBGRA(
@@ -571,18 +593,46 @@ kernel void rifeFinalWarpBlendToBGRA(
     float3 blended = clamp(float3(w0 * mSig + w1 * (1.0h - mSig)), 0.0f, 1.0f);
     if (drbaParams.y > 0.001f) {
         float t = drbaParams.x;
-        float strength = drbaParams.y;
+        float cadenceSceneScale = drbaParams.y;
         float flowMag = length(d0) + length(d1);
         float flowErr = length(d0 * (1.0f - t) + d1 * t) / (flowMag + 0.75f);
         float photoErr = length(float3(w0) - float3(w1));
-        float nonLinear = clamp(smoothstep(0.18f, 0.52f, flowErr) * 0.65f +
-                                smoothstep(0.14f, 0.42f, photoErr) * 0.75f, 0.0f, 1.0f);
-        float motionGate = max(smoothstep(0.35f, 1.5f, flowMag), smoothstep(0.18f, 0.40f, photoErr));
-        float snapWeight = clamp(nonLinear * strength * motionGate, 0.0f, 1.0f);
+
+        float2 vP = d1 - d0;
+        float vMag = length(vP);
+        float4 fl0 = sampleFlowScaledBGRA(float2(gid) + d0, flow, fullDim, intDim, valueScale);
+        float4 fl1 = sampleFlowScaledBGRA(float2(gid) + d1, flow, fullDim, intDim, valueScale);
+        float2 v0 = fl0.zw - fl0.xy;
+        float2 v1 = fl1.zw - fl1.xy;
+        float eFB0 = length(vP - v0);
+        float eFB1 = length(vP - v1);
+
+        float fbMinNorm = min(eFB0, eFB1) / (vMag + 1.0f);
+        float fbMaxNorm = max(eFB0, eFB1) / (vMag + 1.0f);
+        float flowConf = 1.0f - smoothstep(0.18f, 0.55f, fbMinNorm);
+        float flowRisk = 1.0f - flowConf;
+        float boundaryRisk = smoothstep(0.24f, 0.68f, fbMaxNorm);
+
+        float fFactor = float(mSig);
+        float maskConf = abs(fFactor - 0.5f) * 2.0f;
+        bool fbDisagrees = ((eFB1 > eFB0 * 1.6f + 0.75f) && fFactor < 0.40f) ||
+                           ((eFB0 > eFB1 * 1.6f + 0.75f) && fFactor > 0.60f);
+        float occlConf = fbDisagrees ? (maskConf * 0.25f) : smoothstep(0.55f, 0.92f, maskConf);
+        float occlRisk = 1.0f - occlConf;
+
+        float nonLinear = clamp(smoothstep(0.15f, 0.48f, flowErr) * 0.55f +
+                                smoothstep(0.13f, 0.40f, photoErr) * 0.65f +
+                                flowRisk * 0.55f +
+                                boundaryRisk * 0.28f, 0.0f, 1.0f);
+        float motionGate = max(smoothstep(0.35f, 1.50f, flowMag), smoothstep(0.16f, 0.38f, photoErr));
+        float occlScale = mix(0.28f, 1.0f, occlRisk);
+        float snapWeight = clamp(nonLinear * cadenceSceneScale * motionGate * occlScale, 0.0f, 1.0f);
         if (snapWeight > 0.001f) {
             constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
-            half3 nearest = (t < 0.5f) ? src0.sample(nearestSampler, center).rgb
-                                       : src1.sample(nearestSampler, center).rgb;
+            bool useSrc0 = (t < 0.42f) ||
+                           (abs(t - 0.5f) <= 0.08f && (eFB0 + 0.35f < eFB1 || (abs(eFB0 - eFB1) <= 0.35f && t < 0.5f)));
+            half3 nearest = useSrc0 ? src0.sample(nearestSampler, center).rgb
+                                    : src1.sample(nearestSampler, center).rgb;
             blended = mix(blended, clamp(float3(nearest), 0.0f, 1.0f), snapWeight);
         }
     }

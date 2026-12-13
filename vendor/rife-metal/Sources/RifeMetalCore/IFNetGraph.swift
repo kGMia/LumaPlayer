@@ -484,10 +484,11 @@ public final class IFNetGraph {
     ///
     /// Intermediate buffers and textures are reused from the pre-allocated BufferPool — no
     /// MTLBuffer or MTLTexture allocations occur per call.
-    public func run(previous: CVPixelBuffer,
-                    current:  CVPixelBuffer,
-                    output:   CVPixelBuffer,
-                    timestep: Float = 0.5) throws {
+    public func run(previous:     CVPixelBuffer,
+                    current:      CVPixelBuffer,
+                    output:       CVPixelBuffer,
+                    timestep:     Float = 0.5,
+                    drbaStrength: Float = 0.0) throws {
         var completed = false
         defer { if !completed { cacheReusable = false } }
         let timestepBuffer = try pool.timestepBuffer(timestep)
@@ -858,7 +859,7 @@ public final class IFNetGraph {
         var intDim = SIMD2<UInt32>(UInt32(intW), UInt32(intH))
         var valueScale: Float = useInternalScale ? Float(1.0 / internalScale) : 1.0
         var splitX: UInt32 = 0
-        var drbaParams = SIMD2<Float>(timestep, 0.0)
+        var drbaParams = SIMD2<Float>(timestep, drbaStrength)
         finalEnc.setBytes(&fullDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
         finalEnc.setBytes(&intDim, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
         finalEnc.setBytes(&valueScale, length: MemoryLayout<Float>.size, index: 4)

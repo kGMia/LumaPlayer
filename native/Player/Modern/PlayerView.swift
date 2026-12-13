@@ -533,7 +533,12 @@ struct EnhancementInspector: View {
                 row("FI input", fiMeta["input_surface"] ?? "N/A")
                 if let cadence = fiMeta["cadence"], !cadence.isEmpty {
                     let ev = fiMeta["scene_event"] ?? "normal"
-                    let cadenceLabel = ev == "normal" ? cadence.capitalized : "\(cadence.capitalized) · \(ev.replacingOccurrences(of: "-", with: " ").capitalized)"
+                    let regional = fiMeta["regional_mixed"] == "yes"
+                    let cadenceLabel = [
+                        cadence.capitalized,
+                        regional ? "Regional Mixed" : nil,
+                        ev != "normal" ? ev.replacingOccurrences(of: "-", with: " ").capitalized : nil
+                    ].compactMap { $0 }.joined(separator: " · ")
                     row("FI cadence", cadenceLabel)
                     let cuts = fiMeta["scene_cuts"] ?? "0"
                     let flashes = fiMeta["flash_events"] ?? "0"
@@ -541,7 +546,11 @@ struct EnhancementInspector: View {
                     let decimated = fiMeta["decimated_frames"] ?? "0"
                     row("FI temporal events", "Cuts \(cuts) · Flash \(flashes) · Mixed \(mixed) · Drop \(decimated)")
                     if let nf = fiMeta["noise_floor"] {
-                        row("FI noise floor", nf)
+                        if let grad = fiMeta["grad_orient_diff"] {
+                            row("FI noise floor", "\(nf) · Grad Δ \(grad)")
+                        } else {
+                            row("FI noise floor", nf)
+                        }
                     }
                 }
                 if model.fi == "apple", let dupHolds = fiMeta["duplicate_holds"] {

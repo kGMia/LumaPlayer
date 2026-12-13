@@ -49,6 +49,8 @@ struct engine {
     enum iive_cadence_state last_cadence;
     enum iive_scene_event last_scene_event;
     float last_noise_floor;
+    float last_grad_orient_diff;
+    bool last_regional_mixed;
     uint64_t reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
     int width, height, sr_w, sr_h, bad, pairs, mode, sr_mode;
     bool fallback, input_left, frc_random, is_10bit, prev_emitted, allow_dv8;
@@ -81,6 +83,8 @@ struct priv {
     enum iive_cadence_state cadence;
     enum iive_scene_event scene_event;
     float noise_floor;
+    float grad_orient_diff;
+    bool regional_mixed;
     double input_ms, model_ms, output_ms;
     bool timing_valid, is_10bit;
     double gpu_span_ms, cpu_wait_ms;
@@ -119,7 +123,7 @@ static void clear_engine(struct engine *e, bool destroy) {
         }
     }
     iive_temporal_reset(&e->temporal);
-    e->last_cadence=IIVE_CADENCE_UNKNOWN;e->last_scene_event=IIVE_SCENE_NORMAL;e->last_noise_floor=0.0f;
+    e->last_cadence=IIVE_CADENCE_UNKNOWN;e->last_scene_event=IIVE_SCENE_NORMAL;e->last_noise_floor=0.0f;e->last_grad_orient_diff=0.0f;e->last_regional_mixed=false;
     e->prev_emitted=false;e->bad=e->pairs=0;e->pair_span=0;e->fallback=false;e->frc_random=true;e->state="warming";
 }
 static bool supported(struct mp_image *img, bool fi, int mode, bool allow_dv8) {
@@ -421,6 +425,8 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
                 e->last_cadence = tr.cadence;
                 e->last_scene_event = tr.scene_event;
                 e->last_noise_floor = (float)tr.noise_floor;
+                e->last_grad_orient_diff = (float)tr.grad_orient_diff;
+                e->last_regional_mixed = tr.regional_mixed;
                 if (e->previous) {
                     if (o->pre_decimate > 0 && tr.is_duplicate) {
                         e->decimated_frames++;
@@ -737,6 +743,8 @@ static void *worker(void *arg)
             p->cadence=e.last_cadence;
             p->scene_event=e.last_scene_event;
             p->noise_floor=e.last_noise_floor;
+            p->grad_orient_diff=e.last_grad_orient_diff;
+            p->regional_mixed=e.last_regional_mixed;
             if(strcmp(e.state,"seek-preroll") && strcmp(e.state,"backstep-preroll") && strcmp(e.state,"duplicate-hold")) {
                 p->total_ms+=ms;p->peak_ms=fmax(p->peak_ms,ms);p->jobs++;
             }
@@ -879,6 +887,8 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
         mp_tags_set_str(tags,"flash_events",mp_tprintf(32,"%llu",(unsigned long long)p->flash_events));
         mp_tags_set_str(tags,"fade_frames",mp_tprintf(32,"%llu",(unsigned long long)p->fade_frames));
         mp_tags_set_str(tags,"mixed_frames",mp_tprintf(32,"%llu",(unsigned long long)p->mixed_frames));
+        mp_tags_set_str(tags,"regional_mixed",p->regional_mixed?"yes":"no");
+        mp_tags_set_str(tags,"grad_orient_diff",mp_tprintf(32,"%.3f",p->grad_orient_diff));
         mp_tags_set_str(tags,"noise_floor",mp_tprintf(32,"%.2f",p->noise_floor));
         mp_tags_set_str(tags,"pair_budget_ms",mp_tprintf(32,"%.3f",iive_pair_budget_ms(p->pair_span,p->source_fps,p->speed)));
         mp_tags_set_str(tags,"factor",p->opts->factor==4?"4x":"2x");

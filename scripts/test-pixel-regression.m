@@ -349,9 +349,92 @@ static void test_rife(BOOL is10Bit) {
         snprintf(label, sizeof(label), "RIFE %s split=0.5 outputs", tag);
         check_cond(NO, label, "missing fullOut or splitOut");
     }
+
+    // 3. Phase 4 Anime DRBA (0.70): verify zero degradation on stationary identity & clean uniform-pan split.
+    iive_stream_reset(stream);
+    iive_stream_set_drba(stream, 0.70f);
+    CVPixelBufferRef frameA2Drba = make_localized_motion_copy(frameA);
+    iive_stream_push_preroll_sig_split(stream, frameA, 0.0, 0, NULL, 0, 0.0f);
+    while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) iive_rife_release_frame(p);
+    iive_stream_push_preroll_sig_split(stream, frameA2Drba, 1.0 / 24.0, 0, NULL, 0, 0.0f);
+    CVPixelBufferRef drbaIdOut = NULL;
+    while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) {
+        if (synth && !drbaIdOut) drbaIdOut = (CVPixelBufferRef)p;
+        else iive_rife_release_frame(p);
+    }
+    if (drbaIdOut) {
+        DiffMetrics m = compare_region(frameA, drbaIdOut, 0, (w * 3) / 4 - 16, 4);
+        double shift = measure_chroma_edge_shift(drbaIdOut);
+        snprintf(label, sizeof(label), "RIFE %s DRBA=0.70 identity PSNR & chroma", tag);
+        snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx", m.psnrY, m.psnrUV, shift);
+        check_cond(m.psnrY > 42.0 && m.psnrUV > 42.0 && shift < 0.25, label, detail);
+        iive_rife_release_frame(drbaIdOut);
+    } else {
+        snprintf(label, sizeof(label), "RIFE %s DRBA=0.70 identity output", tag);
+        check_cond(NO, label, "no synthesized frame");
+    }
+    if (frameA2Drba) CVPixelBufferRelease(frameA2Drba);
+
+    iive_stream_reset(stream);
+    iive_stream_push_preroll_sig_split(stream, frameA, 0.0, 0, NULL, 0, 0.5f);
+    while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) iive_rife_release_frame(p);
+    iive_stream_push_preroll_sig_split(stream, frameB, 1.0 / 24.0, 0, NULL, 0, 0.5f);
+    CVPixelBufferRef drbaSplitOut = NULL;
+    while ((p = iive_stream_pop(stream, &pts, &synth)) != NULL) {
+        if (synth && !drbaSplitOut) drbaSplitOut = (CVPixelBufferRef)p;
+        else iive_rife_release_frame(p);
+    }
+    if (drbaSplitOut && fullOut) {
+        DiffMetrics leftM = compare_region(frameA, drbaSplitOut, 0, w / 2, 4);
+        DiffMetrics panM = compare_region(fullOut, drbaSplitOut, w / 2, w, 4);
+        snprintf(label, sizeof(label), "RIFE %s DRBA=0.70 pan split=0.5 consistency", tag);
+        snprintf(detail, sizeof(detail), "L(Y=%.1f/UV=%.1fdB) PanRight(Y=%.1f/UV=%.1fdB)",
+                 leftM.psnrY, leftM.psnrUV, panM.psnrY, panM.psnrUV);
+        check_cond(leftM.psnrY > 42.0 && leftM.psnrUV > 42.0 && panM.psnrY > 28.0 && panM.psnrUV > 32.0, label, detail);
+    } else {
+        snprintf(label, sizeof(label), "RIFE %s DRBA=0.70 pan split output", tag);
+        check_cond(NO, label, "missing drbaSplitOut");
+    }
+    if (drbaSplitOut) iive_rife_release_frame(drbaSplitOut);
+    iive_stream_set_drba(stream, 0.0f);
+
     if (fullOut) iive_rife_release_frame(fullOut);
     if (splitOut) iive_rife_release_frame(splitOut);
     iive_stream_destroy(stream);
+
+    // 4. Phase 6: 4x multi-timestep (t=0.25, 0.50, 0.75) + DRBA=0.70 regression check.
+    int32_t err4 = 0;
+    void *stream4 = iive_stream_create_cancellable_ex(w, h, 96, 4, 0 /* fast */, 0, NULL, NULL, &err4);
+    snprintf(label, sizeof(label), "RIFE %s 4x+DRBA stream create", tag);
+    snprintf(detail, sizeof(detail), "err=%d", err4);
+    check_cond(stream4 != NULL, label, detail);
+    if (stream4) {
+        iive_stream_set_drba(stream4, 0.70f);
+        CVPixelBufferRef frameA2_4x = make_localized_motion_copy(frameA);
+        iive_stream_push_preroll_sig_split(stream4, frameA, 0.0, 0, NULL, 0, 0.0f);
+        while ((p = iive_stream_pop(stream4, &pts, &synth)) != NULL) iive_rife_release_frame(p);
+        int32_t pushed4 = iive_stream_push_preroll_sig_split(stream4, frameA2_4x, 1.0 / 24.0, 0, NULL, 0, 0.0f);
+        int synthCount = 0;
+        double minY = 999.0, minUV = 999.0, maxShift = 0.0;
+        while ((p = iive_stream_pop(stream4, &pts, &synth)) != NULL) {
+            if (synth) {
+                synthCount++;
+                DiffMetrics m = compare_region(frameA, (CVPixelBufferRef)p, 0, (w * 3) / 4 - 16, 4);
+                double sh = measure_chroma_edge_shift((CVPixelBufferRef)p);
+                if (m.psnrY < minY) minY = m.psnrY;
+                if (m.psnrUV < minUV) minUV = m.psnrUV;
+                if (sh > maxShift) maxShift = sh;
+            }
+            iive_rife_release_frame(p);
+        }
+        snprintf(label, sizeof(label), "RIFE %s 4x+DRBA=0.70 3 timesteps PSNR", tag);
+        snprintf(detail, sizeof(detail), "pushed=%d synth=%d minY=%.2fdB minUV=%.2fdB maxShift=%.3fpx",
+                 pushed4, synthCount, minY, minUV, maxShift);
+        check_cond(pushed4 > 0 && synthCount == 3 && minY > 42.0 && minUV > 42.0 && maxShift < 0.25, label, detail);
+        if (frameA2_4x) CVPixelBufferRelease(frameA2_4x);
+        iive_stream_destroy(stream4);
+    }
+
     CVPixelBufferRelease(frameA);
     CVPixelBufferRelease(frameB);
 }

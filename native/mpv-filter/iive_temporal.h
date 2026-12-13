@@ -13,18 +13,20 @@
  * luma signature (6x4 blocks of 4x4 samples = 24x16 grid; bottom row gy==3 is
  * excluded from core anime motion/pan decisions to stay immune to subtitles).
  *
- * Phase 1 (P0) capabilities:
+ * Phase 1 (P0) + Phase 4 (P1) capabilities:
  *   1. Scene Cut / Flash / Fade pre-detection before RIFE inference.
  *   2. Precision-first adaptive deduplication:
- *        - Sliding-window online noise-floor estimation (handles grainy cel anime).
+ *        - Sliding-window global + per-block local noise-floor estimation.
  *        - Block mean-normalized structural diff + 4-neighbor Census distance.
- *        - Top-K local block protection with 4-connected spatial coherence
- *          (preserves subtle mouth/eye motion while rejecting isolated grain).
- *   3. Lightweight 1D projection cross-correlation global pan detector ->
- *      automatically flags Mixed cadence and disables global deduplication so
- *      24fps camera pans over 8fps characters never judder.
+ *        - Sobel-like Gradient Orientation Difference (distinguishes real cel
+ *          line-art motion from grain or luminance flicker).
+ *        - Top-K local block protection with 4-connected spatial coherence.
+ *   3. 2D coarse Global Motion Estimation & Compensation (GMC) + regional
+ *      residual & per-block cadence activity map -> detects Mixed cadence
+ *      (e.g. 24fps background pan + 8fps character, or mixed-rate regions)
+ *      and disables global deduplication automatically.
  *   4. Hysteresis cadence state machine (Unknown / Ones / Twos / Threes /
- *      Mixed / Static) plus confidence-modulated DRBA scaling.
+ *      Mixed / Static) plus CadenceConfidence x SceneConfidence DRBA scaling.
  */
 
 enum iive_scene_event {
@@ -65,6 +67,7 @@ static inline const char *iive_cadence_name(enum iive_cadence_state c) {
 
 #define IIVE_TEMP_NOISE_WIN 20
 #define IIVE_TEMP_RUN_WIN   12
+#define IIVE_CORE_BLOCKS    18
 
 struct iive_temporal_state {
     uint8_t prev_sig[384];
@@ -76,13 +79,21 @@ struct iive_temporal_state {
     int noise_head;
     float noise_floor;
 
+    /* Per-block local noise floor EMA & 6-frame regional activity history. */
+    float block_noise[IIVE_CORE_BLOCKS];
+    uint8_t block_active_hist[IIVE_CORE_BLOCKS];
+    uint8_t block_cadence_map[IIVE_CORE_BLOCKS];
+    float block_motion_conf[IIVE_CORE_BLOCKS];
+    int hist_frames;
+
     /* Fade / flash tracking. */
     int fade_streak;
     int fade_dir; /* +1 brightening, -1 darkening, 0 none */
     int flash_cooldown;
 
-    /* Global pan / Mixed-cadence hysteresis. */
+    /* Global pan / regional Mixed-cadence hysteresis. */
     int pan_streak;
+    int regional_mixed_streak;
     int mixed_hold;
 
     /* Cadence run-length history (1 = ones, 2 = twos, 3 = threes, >=4 = static). */
@@ -115,8 +126,13 @@ struct iive_temporal_result {
     double mean_delta;
     double core_trimmed_mad;
     double noise_floor;
+    double grad_orient_diff;
     double pan_gain;
+    int pan_dx;
+    int pan_dy;
+    float mixed_block_ratio;
     bool global_pan;
+    bool regional_mixed;
     bool coherent_local_motion;
 };
 
@@ -140,6 +156,8 @@ static inline void iive_temporal_reset_all(struct iive_temporal_state *st) {
 
 /* Map 2D grid coordinates (x in 0..23, y in 0..15) into the 384-byte block layout. */
 static inline uint8_t iive_sig_at(const uint8_t sig[384], int x, int y) {
+    if (x < 0) x = 0; else if (x > 23) x = 23;
+    if (y < 0) y = 0; else if (y > 15) y = 15;
     int gx = x >> 2;
     int gy = y >> 2;
     int sx = x & 3;
@@ -167,6 +185,54 @@ static inline int iive_popcnt4(uint8_t v) {
     return lut[v & 0x0Fu];
 }
 
+static inline int iive_popcnt6(uint8_t v) {
+    return iive_popcnt4(v & 0x0Fu) + iive_popcnt4((uint8_t)((v >> 4) & 0x03u));
+}
+
+/*
+ * Sobel-like Gradient Orientation Difference over the 24x12 interior core grid.
+ * Distinguishes real cel line-art movement (edge orientation flips/shifts) from
+ * isotropic film grain or global exposure flicker.
+ */
+static inline double iive_core_grad_orient_diff(const uint8_t cur[384],
+                                                const uint8_t prev[384],
+                                                float noise_floor,
+                                                int *out_flip_count) {
+    double grad_thresh = fmax(8.0, 6.0 + 4.5 * (double)noise_floor);
+    double sum_diff = 0.0;
+    int edge_pixels = 0;
+    int flip_count = 0;
+
+    for (int y = 1; y < 11; y++) {
+        for (int x = 1; x < 23; x++) {
+            double gxa = (double)iive_sig_at(cur, x + 1, y) - (double)iive_sig_at(cur, x - 1, y);
+            double gya = (double)iive_sig_at(cur, x, y + 1) - (double)iive_sig_at(cur, x, y - 1);
+            double gxb = (double)iive_sig_at(prev, x + 1, y) - (double)iive_sig_at(prev, x - 1, y);
+            double gyb = (double)iive_sig_at(prev, x, y + 1) - (double)iive_sig_at(prev, x, y - 1);
+
+            double ma = sqrt(gxa * gxa + gya * gya);
+            double mb = sqrt(gxb * gxb + gyb * gyb);
+            if (ma < grad_thresh && mb < grad_thresh) continue;
+
+            edge_pixels++;
+            if (ma < grad_thresh * 0.45 || mb < grad_thresh * 0.45) {
+                /* Edge appeared or vanished cleanly across the threshold. */
+                sum_diff += 1.0;
+                flip_count++;
+            } else {
+                double cos_t = (gxa * gxb + gya * gyb) / (ma * mb + 1e-6);
+                if (cos_t > 1.0) cos_t = 1.0;
+                else if (cos_t < -1.0) cos_t = -1.0;
+                double d = 0.5 * (1.0 - cos_t); /* [0, 1] */
+                sum_diff += d;
+                if (d >= 0.25) flip_count++;
+            }
+        }
+    }
+    if (out_flip_count) *out_flip_count = flip_count;
+    return edge_pixels > 0 ? (sum_diff / (double)edge_pixels) : 0.0;
+}
+
 static inline float iive_temporal_update_noise_floor(struct iive_temporal_state *st, float sample) {
     if (sample >= 0.0f && sample < 12.0f) {
         st->noise_ring[st->noise_head] = sample;
@@ -177,9 +243,8 @@ static inline float iive_temporal_update_noise_floor(struct iive_temporal_state 
         st->noise_floor = 0.0f;
         return 0.0f;
     }
-    /* Compute the 20th-percentile (2nd-smallest in <=20 samples) positive diff
-     * so clean duplicate frames don't collapse a genuinely noisy source's floor
-     * while avoiding distortion from active motion frames. */
+    /* Compute the 20th-percentile positive diff so clean duplicate frames don't
+     * collapse a genuinely noisy source's floor while avoiding motion distortion. */
     float vals[IIVE_TEMP_NOISE_WIN];
     int n = 0;
     for (int i = 0; i < st->noise_count; i++) {
@@ -260,12 +325,16 @@ static inline void iive_temporal_record_run(struct iive_temporal_state *st, int 
 }
 
 /*
- * Lightweight 1D horizontal & vertical projection cross-correlation on the core
- * 24x12 region (top 3 block rows, excluding bottom subtitle band).
- * Detects coherent global camera translation (pan/tilt) at O(W+H) cost.
+ * Coarse 2D global translation estimation on the 24x12 core grid:
+ *   1. Fast 1D horizontal & vertical projection cross-correlation for initial (dx, dy).
+ *   2. 2D local verification over the interior overlap [2..21] x [2..9] to confirm
+ *      true coherent camera pan/tilt and return exact integer shift (out_dx, out_dy).
  */
-static inline bool iive_detect_global_pan(const uint8_t cur[384], const uint8_t prev[384],
-                                          double *out_pan_gain) {
+static inline bool iive_estimate_global_motion(const uint8_t cur[384],
+                                               const uint8_t prev[384],
+                                               int *out_dx,
+                                               int *out_dy,
+                                               double *out_pan_gain) {
     double hx_cur[24], hx_prev[24];
     double vy_cur[12], vy_prev[12];
     for (int x = 0; x < 24; x++) {
@@ -287,17 +356,12 @@ static inline bool iive_detect_global_pan(const uint8_t cur[384], const uint8_t 
         vy_prev[y] = sp / 24.0;
     }
 
-    /* Evaluate zero-shift vs +-1..2 grid-step shifts on interior overlap. */
     double h_err0 = 0.0, h_best = 1e9;
     int h_best_d = 0;
     for (int d = -2; d <= 2; d++) {
         double err = 0.0;
-        int cnt = 0;
-        for (int x = 2; x < 22; x++) {
-            err += fabs(hx_cur[x] - hx_prev[x + d]);
-            cnt++;
-        }
-        err /= (double)cnt;
+        for (int x = 2; x < 22; x++) err += fabs(hx_cur[x] - hx_prev[x + d]);
+        err /= 20.0;
         if (d == 0) h_err0 = err;
         else if (err < h_best) { h_best = err; h_best_d = d; }
     }
@@ -306,21 +370,76 @@ static inline bool iive_detect_global_pan(const uint8_t cur[384], const uint8_t 
     int v_best_d = 0;
     for (int d = -2; d <= 2; d++) {
         double err = 0.0;
-        int cnt = 0;
-        for (int y = 2; y < 10; y++) {
-            err += fabs(vy_cur[y] - vy_prev[y + d]);
-            cnt++;
-        }
-        err /= (double)cnt;
+        for (int y = 2; y < 10; y++) err += fabs(vy_cur[y] - vy_prev[y + d]);
+        err /= 8.0;
         if (d == 0) v_err0 = err;
         else if (err < v_best) { v_best = err; v_best_d = d; }
     }
 
-    double h_gain = (h_err0 >= 1.35 && h_best_d != 0) ? ((h_err0 - h_best) / h_err0) : 0.0;
-    double v_gain = (v_err0 >= 1.35 && v_best_d != 0) ? ((v_err0 - v_best) / v_err0) : 0.0;
-    double best_gain = h_gain > v_gain ? h_gain : v_gain;
-    if (out_pan_gain) *out_pan_gain = best_gain;
-    return best_gain >= 0.30;
+    int cand_dx = (h_err0 >= 1.25 && (h_err0 - h_best) / h_err0 >= 0.22) ? h_best_d : 0;
+    int cand_dy = (v_err0 >= 1.25 && (v_err0 - v_best) / v_err0 >= 0.22) ? v_best_d : 0;
+
+    if (cand_dx == 0 && cand_dy == 0) {
+        if (out_dx) *out_dx = 0;
+        if (out_dy) *out_dy = 0;
+        if (out_pan_gain) *out_pan_gain = 0.0;
+        return false;
+    }
+
+    /* 2D robust verification: clipped interior residual + per-block inlier consensus
+     * so a high-contrast stationary foreground character cannot mask a real background pan. */
+    double err0 = 0.0, err_best = 0.0;
+    for (int y = 2; y < 10; y++) {
+        for (int x = 2; x < 22; x++) {
+            int c = (int)iive_sig_at(cur, x, y);
+            int d0 = abs(c - (int)iive_sig_at(prev, x, y));
+            int db = abs(c - (int)iive_sig_at(prev, x + cand_dx, y + cand_dy));
+            err0 += (double)(d0 > 24 ? 24 : d0);
+            err_best += (double)(db > 24 ? 24 : db);
+        }
+    }
+    err0 /= 160.0;
+    err_best /= 160.0;
+
+    int inlier_blocks = 0;
+    double inlier_err0 = 0.0, inlier_err_best = 0.0;
+    for (int gy = 0; gy < 3; gy++) {
+        for (int gx = 0; gx < 6; gx++) {
+            int b0 = 0, bb = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                int y = (gy << 2) + sy;
+                for (int sx = 0; sx < 4; sx++) {
+                    int x = (gx << 2) + sx;
+                    int c = (int)iive_sig_at(cur, x, y);
+                    b0 += abs(c - (int)iive_sig_at(prev, x, y));
+                    bb += abs(c - (int)iive_sig_at(prev, x + cand_dx, y + cand_dy));
+                }
+            }
+            double m0 = (double)b0 / 16.0;
+            double mb = (double)bb / 16.0;
+            if (m0 >= 1.5 && mb < m0 * 0.65) {
+                inlier_blocks++;
+                inlier_err0 += m0;
+                inlier_err_best += mb;
+            }
+        }
+    }
+
+    double gain2d = (err0 >= 1.35) ? ((err0 - err_best) / err0) : 0.0;
+    double inlier_gain = (inlier_blocks > 0 && inlier_err0 > 1e-3)
+        ? ((inlier_err0 - inlier_err_best) / inlier_err0) : 0.0;
+    double h_gain = (h_err0 >= 1.35 && cand_dx != 0) ? ((h_err0 - h_best) / h_err0) : 0.0;
+    double v_gain = (v_err0 >= 1.35 && cand_dy != 0) ? ((v_err0 - v_best) / v_err0) : 0.0;
+    double proj_gain = h_gain > v_gain ? h_gain : v_gain;
+    double effective_gain = gain2d > proj_gain * 0.85 ? gain2d : proj_gain;
+    if (inlier_blocks >= 5 && inlier_gain > effective_gain) effective_gain = inlier_gain;
+
+    if (out_dx) *out_dx = cand_dx;
+    if (out_dy) *out_dy = cand_dy;
+    if (out_pan_gain) *out_pan_gain = effective_gain;
+    return (gain2d >= 0.24) ||
+           (proj_gain >= 0.30 && gain2d >= 0.14) ||
+           (inlier_blocks >= 5 && inlier_gain >= 0.35);
 }
 
 /*
@@ -400,7 +519,6 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     bool is_hard_cut = false;
 
     if (abs_mean_delta >= 26.0 && (zncc >= 0.52 || near_solid_a || near_solid_b)) {
-        /* Sudden global flash-to-white/black or recovery from flash while structure remains. */
         is_flash = true;
     } else if (abs_mean_delta >= 2.2 && abs_mean_delta < 26.0 && zncc >= 0.72 && hist_dist < 0.45) {
         int dir = mean_delta > 0.0 ? 1 : -1;
@@ -426,10 +544,15 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         st->fade_streak = 0;
         st->fade_dir = 0;
         st->pan_streak = 0;
+        st->regional_mixed_streak = 0;
         st->mixed_hold = 0;
         st->flash_cooldown = 0;
         st->run_count = 0;
         st->run_head = 0;
+        st->hist_frames = 0;
+        memset(st->block_active_hist, 0, sizeof(st->block_active_hist));
+        memset(st->block_cadence_map, 0, sizeof(st->block_cadence_map));
+        memset(st->block_motion_conf, 0, sizeof(st->block_motion_conf));
         st->cadence = IIVE_CADENCE_UNKNOWN;
         st->cadence_confidence = 0.0f;
         memcpy(st->prev_sig, curr, 384);
@@ -465,25 +588,35 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         out.scene_confidence = 0.8f;
     }
 
-    /* 3. Block-level analysis: mean-normalized diff, Census, Top-K & spatial coherence. */
+    /* 3. Coarse 2D Global Motion Estimation (GMC) before regional residual analysis. */
+    int pan_dx = 0, pan_dy = 0;
+    double pan_gain = 0.0;
+    bool proj_pan = !is_fade && iive_estimate_global_motion(curr, st->prev_sig, &pan_dx, &pan_dy, &pan_gain);
+
+    /* 4. Block-level analysis: local noise, mean-normalized diff, Census, GMC residual & coherence. */
     double total_mad = 0.0, max1 = 0.0, max2 = 0.0, max_bshift = 0.0;
     int moving_blocks = 0, strong_blocks = 0, subtle_pan_blocks = 0, quiet_blocks = 0;
     double core_mad = 0.0, core_norm_mad = 0.0, core_max1 = 0.0, core_max_bshift = 0.0;
     int core_max_px = 0, core_coherent_local = 0, core_pan_blocks = 0, core_strong_blocks = 0;
     int core_pos_shift_blocks = 0, core_neg_shift_blocks = 0;
     int core_census_diff = 0;
+    int gmc_bg_match_blocks = 0, gmc_fg_residual_blocks = 0;
 
     float cur_nf = st->noise_floor;
-    int sig_thresh = (int)lround(fmax(4.0, 3.0 + 1.5 * (double)cur_nf));
-    int px_thresh = (int)lround(fmax(7.0, 5.5 + 2.5 * (double)cur_nf));
     int census_tol = (int)lround(fmax(3.0, 2.5 + 1.8 * (double)cur_nf));
     double pan_blk_thresh = 0.40 + 0.25 * (double)cur_nf;
 
     for (int blk = 0; blk < 24; blk++) {
-        bool is_core = (blk < 18);
+        bool is_core = (blk < IIVE_CORE_BLOCKS);
         int gx = blk % 6;
         int gy = blk / 6;
         int base = blk * 16;
+
+        /* Blend global noise floor with per-block local noise floor for core blocks. */
+        float local_nf = is_core ? fmaxf(cur_nf * 0.65f, st->block_noise[blk]) : cur_nf;
+        int sig_thresh = (int)lround(fmax(4.0, 3.0 + 1.5 * (double)local_nf));
+        int px_thresh = (int)lround(fmax(7.0, 5.5 + 2.5 * (double)local_nf));
+
         int sum_abs = 0, sum_signed = 0, sig_px = 0, blk_max_px = 0;
         uint8_t active_mask[16] = {0};
 
@@ -508,8 +641,7 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         }
         double bnorm_mad = norm_abs / 16.0;
 
-        /* 4-connected spatial coherence inside the 4x4 block: distinguishes real
-         * localized mouth/eye movement from isolated single-pixel film grain. */
+        /* 4-connected spatial coherence inside the 4x4 block. */
         bool has_connected_pair = false;
         int active_cnt = 0;
         for (int sy = 0; sy < 4; sy++) {
@@ -524,6 +656,14 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         }
 
         if (is_core) {
+            /* Update per-block local noise EMA on quiet/non-fade frames. */
+            if (!is_fade && bmad < 4.0) {
+                float capped = (float)fmin(2.4, bmad);
+                st->block_noise[blk] = st->block_noise[blk] > 0.0f
+                    ? (st->block_noise[blk] * 0.85f + capped * 0.15f)
+                    : capped;
+            }
+
             /* Sample 4 interior Census points per core block (72 total). */
             for (int sy = 1; sy <= 2; sy++) {
                 for (int sx = 1; sx <= 2; sx++) {
@@ -534,6 +674,40 @@ static inline struct iive_temporal_result iive_temporal_analyze(
                     core_census_diff += iive_popcnt4((uint8_t)(ca ^ cb));
                 }
             }
+
+            /* Regional GMC residual analysis (separates moving background from held character). */
+            double bmad_comp = bmad;
+            if (proj_pan && (pan_dx != 0 || pan_dy != 0)) {
+                int comp_abs = 0;
+                for (int sy = 0; sy < 4; sy++) {
+                    int y = (gy << 2) + sy;
+                    for (int sx = 0; sx < 4; sx++) {
+                        int x = (gx << 2) + sx;
+                        int a = (int)iive_sig_at(curr, x, y);
+                        int b = (int)iive_sig_at(st->prev_sig, x + pan_dx, y + pan_dy);
+                        comp_abs += abs(a - b);
+                    }
+                }
+                bmad_comp = (double)comp_abs / 16.0;
+                double bg_lim = 1.65 + (double)local_nf * 0.90;
+                double fg_lim = 2.60 + (double)local_nf * 1.15;
+                if (bmad_comp < bg_lim && bmad > bmad_comp * 1.20) {
+                    gmc_bg_match_blocks++;
+                    st->block_cadence_map[blk] = (uint8_t)IIVE_CADENCE_ONES;
+                    st->block_motion_conf[blk] = (float)fmin(1.0, (bmad - bmad_comp) / fmax(1.0, bmad));
+                } else if (bmad_comp > fg_lim && bmad_comp > bmad * 0.65) {
+                    gmc_fg_residual_blocks++;
+                    st->block_cadence_map[blk] = (uint8_t)IIVE_CADENCE_MIXED;
+                    st->block_motion_conf[blk] = (float)fmin(1.0, bmad_comp / 8.0);
+                } else {
+                    st->block_cadence_map[blk] = (uint8_t)IIVE_CADENCE_STATIC;
+                    st->block_motion_conf[blk] = 0.0f;
+                }
+            }
+
+            /* Update 6-frame regional block motion bitmask. */
+            bool blk_moved = (bmad >= (1.35 + (double)local_nf * 0.85)) || has_connected_pair;
+            st->block_active_hist[blk] = (uint8_t)(((st->block_active_hist[blk] << 1) | (blk_moved ? 1u : 0u)) & 0x3Fu);
         }
 
         total_mad += bmad;
@@ -555,13 +729,20 @@ static inline struct iive_temporal_result iive_temporal_analyze(
             if (bshift >= pan_blk_thresh) core_pan_blocks++;
             if (signed_mean >= (0.25 + 0.20 * (double)cur_nf)) core_pos_shift_blocks++;
             else if (signed_mean <= -(0.25 + 0.20 * (double)cur_nf)) core_neg_shift_blocks++;
-            if (bmad >= (2.2 + 0.8 * (double)cur_nf) || sig_px >= 5) core_strong_blocks++;
+            if (bmad >= (2.2 + 0.8 * (double)local_nf) || sig_px >= 5) core_strong_blocks++;
         }
     }
+
+    if (st->hist_frames < 6) st->hist_frames++;
 
     double core_trimmed = (core_mad - core_max1) / 17.0;
     double core_norm_mean = core_norm_mad / 18.0;
     double census_ratio = (double)core_census_diff / (72.0 * 4.0);
+
+    int grad_flips = 0;
+    double grad_orient_diff = is_fade ? 0.0
+        : iive_core_grad_orient_diff(curr, st->prev_sig, cur_nf, &grad_flips);
+    out.grad_orient_diff = grad_orient_diff;
 
     /* Update online noise floor on non-fade, non-cut frames. */
     float noise_floor = is_fade ? st->noise_floor
@@ -570,15 +751,50 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     out.noise_floor = noise_floor;
     out.coherent_local_motion = (core_coherent_local > 0);
 
-    /* 4. Global Pan / Mixed-Cadence detection. */
-    double pan_gain = 0.0;
-    bool proj_pan = iive_detect_global_pan(curr, st->prev_sig, &pan_gain);
+    /* 5. Global Pan & Regional Mixed-Cadence detection. */
     bool coherent_shift_pan =
         (core_pos_shift_blocks >= 10 && core_neg_shift_blocks <= 2) ||
         (core_neg_shift_blocks >= 10 && core_pos_shift_blocks <= 2);
     bool global_pan = proj_pan || (coherent_shift_pan && core_trimmed >= 0.70);
     out.pan_gain = pan_gain;
+    out.pan_dx = pan_dx;
+    out.pan_dy = pan_dy;
     out.global_pan = global_pan;
+
+    /* Case A: 24fps global background pan + 8fps held/independent character residual. */
+    bool gmc_regional_mixed = proj_pan && (gmc_bg_match_blocks >= 5) && (gmc_fg_residual_blocks >= 2);
+
+    /* Case B: Regional temporal frequency split (Ones region + Twos/Threes region coexisting). */
+    int ones_blocks = 0, low_rate_blocks = 0;
+    if (st->hist_frames >= 6 && !is_fade) {
+        for (int blk = 0; blk < IIVE_CORE_BLOCKS; blk++) {
+            uint8_t h = st->block_active_hist[blk];
+            int ones = iive_popcnt6(h);
+            if (ones >= 5) {
+                ones_blocks++;
+                if (!proj_pan) {
+                    st->block_cadence_map[blk] = (uint8_t)IIVE_CADENCE_ONES;
+                    st->block_motion_conf[blk] = (float)ones / 6.0f;
+                }
+            } else if (ones >= 2 && ones <= 3) {
+                /* Require alternating transitions (not a single burst) to confirm Twos/Threes. */
+                uint8_t trans = (uint8_t)((h ^ (h >> 1)) & 0x1Fu);
+                if (iive_popcnt6(trans) >= 2) {
+                    low_rate_blocks++;
+                    if (!proj_pan) {
+                        st->block_cadence_map[blk] = (uint8_t)(ones == 3 ? IIVE_CADENCE_TWOS : IIVE_CADENCE_THREES);
+                        st->block_motion_conf[blk] = 0.7f;
+                    }
+                }
+            }
+        }
+    }
+    bool freq_regional_mixed = (ones_blocks >= 3 && low_rate_blocks >= 3);
+    bool regional_mixed = gmc_regional_mixed || freq_regional_mixed;
+    out.regional_mixed = regional_mixed;
+    out.mixed_block_ratio = proj_pan
+        ? ((float)gmc_fg_residual_blocks / (float)IIVE_CORE_BLOCKS)
+        : ((float)(ones_blocks + low_rate_blocks) / (float)IIVE_CORE_BLOCKS);
 
     if (global_pan && !is_fade) {
         st->pan_streak++;
@@ -588,21 +804,38 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         }
     } else {
         st->pan_streak = 0;
-        if (st->mixed_hold > 0) st->mixed_hold--;
     }
 
-    /* 5. Precision-first adaptive duplicate decision. */
+    if (regional_mixed && !is_fade) {
+        st->regional_mixed_streak++;
+        if (st->regional_mixed_streak >= 2 || gmc_regional_mixed) {
+            if (st->mixed_hold < 8) st->mixed_hold = 8;
+            st->mixed_frames++;
+        }
+    } else {
+        st->regional_mixed_streak = 0;
+    }
+
+    if (!global_pan && !regional_mixed && st->mixed_hold > 0) {
+        st->mixed_hold--;
+    }
+
+    /* 6. Precision-first adaptive duplicate decision. */
     bool allow_dup = (pre_decimate > 0) && !is_fade && (st->flash_cooldown == 0) &&
-                     !global_pan && (st->mixed_hold == 0) &&
+                     !global_pan && !regional_mixed && (st->mixed_hold == 0) &&
                      (pair_dt > 0.0 && pair_dt < 0.25) &&
                      (st->dropped_streak < max_drop);
     bool is_dup = false;
 
     if (allow_dup) {
         double noise_pad = fmin(1.45, (double)noise_floor * 0.80);
+        double grad_lim = 0.085 + (double)noise_floor * 0.055;
+        int grad_flip_lim = (int)lround(5.0 + (double)noise_floor * 4.0);
+        bool grad_ok = (grad_orient_diff < grad_lim) && (grad_flips <= grad_flip_lim);
+
         if (pre_decimate == 3) {
             /* Anime-core mode: precision-first with adaptive noise pad + Census +
-             * spatial-coherence local motion protection (preserves lip-sync / blinks). */
+             * gradient orientation + spatial-coherence local motion protection. */
             double trimmed_lim = 0.85 + noise_pad;
             double max1_lim = 1.85 + noise_pad * 1.25;
             double norm_lim = 0.90 + noise_pad * 0.95;
@@ -610,7 +843,7 @@ static inline struct iive_temporal_result iive_temporal_analyze(
             double max_bshift_lim = 0.72 + (double)noise_floor * 0.40;
             bool isolated_grain_ok = (core_coherent_local == 0);
             bool px_ok = (core_max_px < (int)lround(10.0 + (double)noise_floor * 3.0));
-            is_dup = isolated_grain_ok && px_ok &&
+            is_dup = isolated_grain_ok && px_ok && grad_ok &&
                      (core_trimmed < trimmed_lim) &&
                      (core_max1 < max1_lim) &&
                      (core_norm_mean < norm_lim) &&
@@ -620,16 +853,18 @@ static inline struct iive_temporal_result iive_temporal_analyze(
                      (core_max_bshift < max_bshift_lim);
         } else {
             double trimmed_mean = (total_mad - max1 - max2) / 22.0;
-            bool strict_dup = (trimmed_mean < 0.45 + noise_pad * 0.4) &&
+            bool strict_dup = grad_ok &&
+                              (trimmed_mean < 0.45 + noise_pad * 0.4) &&
                               (max1 < 2.2 + noise_pad) &&
                               (strong_blocks == 0) && (subtle_pan_blocks < 5) &&
                               (core_coherent_local == 0);
-            bool grainy_static = (trimmed_mean < 0.95 + noise_pad * 0.7) &&
+            bool grainy_static = grad_ok &&
+                                 (trimmed_mean < 0.95 + noise_pad * 0.7) &&
                                  (max_bshift < 0.75) && (moving_blocks <= 1) &&
                                  (strong_blocks == 0) && (subtle_pan_blocks < 4) &&
                                  (core_coherent_local == 0);
             is_dup = strict_dup || grainy_static ||
-                     (pre_decimate == 2 && quiet_blocks >= 16 && subtle_pan_blocks < 7 && core_coherent_local == 0);
+                     (pre_decimate == 2 && grad_ok && quiet_blocks >= 16 && subtle_pan_blocks < 7 && core_coherent_local == 0);
         }
     }
 
@@ -647,15 +882,17 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     out.cadence = st->cadence;
     out.cadence_confidence = st->cadence_confidence;
 
-    /* 6. Confidence-modulated DRBA scaling. */
+    /* 7. CadenceConfidence x SceneConfidence DRBA scaling. */
     if (is_fade) {
-        out.drba_scale = 0.50f;
-    } else if (st->cadence == IIVE_CADENCE_MIXED || global_pan) {
-        out.drba_scale = 0.60f;
+        out.drba_scale = 0.45f;
+    } else if (st->cadence == IIVE_CADENCE_MIXED || global_pan || regional_mixed) {
+        out.drba_scale = 0.55f;
     } else if (st->cadence == IIVE_CADENCE_ONES) {
-        out.drba_scale = 0.70f;
+        out.drba_scale = 0.65f;
+    } else if (st->cadence == IIVE_CADENCE_TWOS || st->cadence == IIVE_CADENCE_THREES) {
+        out.drba_scale = 0.75f + 0.25f * st->cadence_confidence;
     } else {
-        out.drba_scale = 1.0f;
+        out.drba_scale = 0.85f;
     }
     return out;
 }

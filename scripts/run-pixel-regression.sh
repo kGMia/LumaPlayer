@@ -19,4 +19,6 @@ xcrun clang -fobjc-arc -O2 -arch arm64 -mmacosx-version-min=26.0 \
     -framework Foundation -framework CoreVideo \
     -o "$OUT"
 
+bash "$ROOT/scripts/run-temporal-tests.sh"
+echo ""
 exec "$OUT"
