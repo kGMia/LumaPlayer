@@ -28,4 +28,6 @@ xcrun clang -fobjc-arc -O2 -arch arm64 -mmacosx-version-min=26.0 \
 
 bash "$ROOT/scripts/run-temporal-tests.sh"
 echo ""
+bash "$ROOT/scripts/run-swift-tests.sh"
+echo ""
 exec "$OUT"

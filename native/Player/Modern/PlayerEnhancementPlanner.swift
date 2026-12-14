@@ -1079,6 +1079,94 @@ enum PlayerEnhancementPlanner {
             nextLastDynamicMetalFXScale: nextLastDynamicMetalFXScale
         )
     }
+
+    // MARK: - Offline Export Filter Assembly
+
+    struct ExportFilterPlanInput: Sendable {
+        let master: Bool
+        let sr: String
+        let activeAppliedFilters: [String]
+        let activeAppliedShaders: [String]
+        let lastAppliedRifeDRBA: Double
+        let rawWidth: Int
+        let rawHeight: Int
+        let sdr: Bool
+        let appleFIHDRSupported: Bool
+        let hdrSRColorSupported: Bool
+        let isDolbyVisionProfile8: Bool
+    }
+
+    static func canExportAnimeRestorationViaANE(
+        rawWidth: Int,
+        rawHeight: Int,
+        sdr: Bool,
+        hdrSRColorSupported: Bool,
+        isDolbyVisionProfile8: Bool
+    ) -> Bool {
+        !isDolbyVisionProfile8 && rawWidth >= 64 && rawWidth <= 1920 && rawHeight >= 64 && rawHeight <= 1080 && (sdr || hdrSRColorSupported)
+    }
+
+    static func buildExportableFilters(_ input: ExportFilterPlanInput) -> [String] {
+        // Reuse the active enhancement filter chain, forcing split=0 and fallback=no so offline encoding never silently degrades.
+        var result = input.activeAppliedFilters.map { filter -> String in
+            var out = filter
+            let isIIVE = out.contains("iive-fsrcnnx") || out.contains("iive-apple") || out.contains("iive-rife")
+            if isIIVE {
+                out = out.replacingOccurrences(of: #"split=[0-9.]+"#, with: "split=0.0", options: .regularExpression)
+                if out.contains("iive-rife") && input.lastAppliedRifeDRBA > 0.001 && !out.contains("drba=") {
+                    out += String(format: ":drba=%.2f", input.lastAppliedRifeDRBA)
+                }
+                if out.range(of: #"fallback=(yes|no|1|0)"#, options: .regularExpression) != nil {
+                    out = out.replacingOccurrences(of: #"fallback=(yes|no|1|0)"#, with: "fallback=no", options: .regularExpression)
+                } else {
+                    out += ":fallback=no"
+                }
+            }
+            return out
+        }
+        // Offline mpv --o encoding does not execute vo_gpu GLSL user shaders; map active GLSL SR/Anime shaders
+        // to their native Metal/ANE SR equivalent (and SDR old-anime color restore) so export matches preview.
+        let hasNativeSR = result.contains { $0.contains("iive-fsrcnnx") || $0.contains("mode=sr") || $0.contains("mode=metalfx") || $0.contains("mode=animesr") || $0.contains(":sr=") }
+        let normSR = normalizedSRMode(input.sr)
+        if input.master && !input.activeAppliedShaders.isEmpty && !hasNativeSR {
+            let dv8Arg = input.isDolbyVisionProfile8 ? ":dv8=yes" : ""
+            let canANE = canExportAnimeRestorationViaANE(
+                rawWidth: input.rawWidth,
+                rawHeight: input.rawHeight,
+                sdr: input.sdr,
+                hdrSRColorSupported: input.hdrSRColorSupported,
+                isDolbyVisionProfile8: input.isDolbyVisionProfile8
+            )
+            switch normSR {
+            case "anime_restoration", "anime_lineart":
+                if canANE {
+                    result.append("@iive-sr:iive-apple=mode=animesr:split=0.0:fallback=no")
+                } else if input.sdr || input.appleFIHDRSupported || input.isDolbyVisionProfile8 {
+                    result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
+                } else {
+                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
+                }
+            case "anime_fidelity", "fsrcnnx16":
+                if input.sdr || input.appleFIHDRSupported || input.isDolbyVisionProfile8 {
+                    result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
+                } else {
+                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
+                }
+            case "fsrcnnx8":
+                if input.sdr || input.appleFIHDRSupported || input.isDolbyVisionProfile8 {
+                    result.append("@iive-sr:iive-fsrcnnx=tier=fast:split=0.0\(dv8Arg):fallback=no")
+                } else {
+                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
+                }
+            default:
+                break
+            }
+            if input.sdr && input.activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") }) {
+                result.append("@iive-color:lavfi=[eq=saturation=1.06:contrast=1.02]")
+            }
+        }
+        return result
+    }
 }
 
 /// Lightweight, zero-dependency cel-art vs. photographic frame analyzer.

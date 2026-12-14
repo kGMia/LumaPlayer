@@ -1001,62 +1001,31 @@ extension PlayerModel {
     private var canExportAnimeRestorationViaANE: Bool {
         let rawW = Int((number("video-params/w") ?? 0).rounded())
         let rawH = Int((number("video-params/h") ?? 0).rounded())
-        return !isDolbyVisionProfile8 && rawW >= 64 && rawW <= 1920 && rawH >= 64 && rawH <= 1080 && (sdr || hdrSRColorSupported)
+        return PlayerEnhancementPlanner.canExportAnimeRestorationViaANE(
+            rawWidth: rawW,
+            rawHeight: rawH,
+            sdr: sdr,
+            hdrSRColorSupported: hdrSRColorSupported,
+            isDolbyVisionProfile8: isDolbyVisionProfile8
+        )
     }
 
     var exportableFilters: [String] {
-        // Reuse the active enhancement filter chain, forcing split=0 and fallback=no so offline encoding never silently degrades.
-        var result = activeAppliedFilters.map { filter -> String in
-            var out = filter
-            let isIIVE = out.contains("iive-fsrcnnx") || out.contains("iive-apple") || out.contains("iive-rife")
-            if isIIVE {
-                out = out.replacingOccurrences(of: #"split=[0-9.]+"#, with: "split=0.0", options: .regularExpression)
-                if out.contains("iive-rife") && lastAppliedRifeDRBA > 0.001 && !out.contains("drba=") {
-                    out += String(format: ":drba=%.2f", lastAppliedRifeDRBA)
-                }
-                if out.range(of: #"fallback=(yes|no|1|0)"#, options: .regularExpression) != nil {
-                    out = out.replacingOccurrences(of: #"fallback=(yes|no|1|0)"#, with: "fallback=no", options: .regularExpression)
-                } else {
-                    out += ":fallback=no"
-                }
-            }
-            return out
-        }
-        // Offline mpv --o encoding does not execute vo_gpu GLSL user shaders; map active GLSL SR/Anime shaders
-        // to their native Metal/ANE SR equivalent (and SDR old-anime color restore) so export matches preview.
-        let hasNativeSR = result.contains { $0.contains("iive-fsrcnnx") || $0.contains("mode=sr") || $0.contains("mode=metalfx") || $0.contains("mode=animesr") || $0.contains(":sr=") }
-        let normSR = PlayerEnhancementPlanner.normalizedSRMode(sr)
-        if master && !activeAppliedShaders.isEmpty && !hasNativeSR {
-            let dv8Arg = isDolbyVisionProfile8 ? ":dv8=yes" : ""
-            switch normSR {
-            case "anime_restoration", "anime_lineart":
-                if canExportAnimeRestorationViaANE {
-                    result.append("@iive-sr:iive-apple=mode=animesr:split=0.0:fallback=no")
-                } else if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
-                    result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
-                } else {
-                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
-                }
-            case "anime_fidelity", "fsrcnnx16":
-                if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
-                    result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
-                } else {
-                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
-                }
-            case "fsrcnnx8":
-                if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
-                    result.append("@iive-sr:iive-fsrcnnx=tier=fast:split=0.0\(dv8Arg):fallback=no")
-                } else {
-                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
-                }
-            default:
-                break
-            }
-            if sdr && activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") }) {
-                result.append("@iive-color:lavfi=[eq=saturation=1.06:contrast=1.02]")
-            }
-        }
-        return result
+        let rawW = Int((number("video-params/w") ?? 0).rounded())
+        let rawH = Int((number("video-params/h") ?? 0).rounded())
+        return PlayerEnhancementPlanner.buildExportableFilters(.init(
+            master: master,
+            sr: sr,
+            activeAppliedFilters: activeAppliedFilters,
+            activeAppliedShaders: activeAppliedShaders,
+            lastAppliedRifeDRBA: lastAppliedRifeDRBA,
+            rawWidth: rawW,
+            rawHeight: rawH,
+            sdr: sdr,
+            appleFIHDRSupported: appleFIHDRSupported,
+            hdrSRColorSupported: hdrSRColorSupported,
+            isDolbyVisionProfile8: isDolbyVisionProfile8
+        ))
     }
 
     var activeExportPipelineSummary: String {
