@@ -2,9 +2,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/apple/swift-planner-tests"
-mkdir -p "$(dirname "$OUT")"
+MODCACHE="$ROOT/.cache/swift-modules"
+mkdir -p "$(dirname "$OUT")" "$MODCACHE"
 
-swiftc -swift-version 6 -O \
+xcrun swiftc -swift-version 6 -O \
+    -module-cache-path "$MODCACHE" \
     -parse-as-library \
     "$ROOT/PlayerSystem/RIFEPerformancePolicy.swift" \
     "$ROOT/native/Player/Modern/PlayerEnhancementPlanner.swift" \

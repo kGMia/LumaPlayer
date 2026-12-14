@@ -10,6 +10,7 @@ mkdir -p "$(dirname "$OUT")"
 if [[ ! -f "$APPLE_LIB/libIIVEApple.dylib" \
    || "$ROOT/native/AppleBackend/AppleBackend.m" -nt "$APPLE_LIB/libIIVEApple.dylib" \
    || "$ROOT/native/AppleBackend/AnimeSRCoreML.m" -nt "$APPLE_LIB/libIIVEApple.dylib" \
+   || "$ROOT/native/AppleBackend/BilateralColorCoreML.m" -nt "$APPLE_LIB/libIIVEApple.dylib" \
    || "$ROOT/native/AppleBackend/NV12Normalizer.m" -nt "$APPLE_LIB/libIIVEApple.dylib" \
    || "$ROOT/native/AppleBackend/NV12Normalize.metal" -nt "$APPLE_LIB/libIIVEApple.dylib" ]]; then
     bash "$ROOT/scripts/build-apple.sh"

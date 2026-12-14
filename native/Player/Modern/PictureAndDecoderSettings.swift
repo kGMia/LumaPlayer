@@ -145,11 +145,12 @@ extension PlayerModel {
         let edrStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : 0.0
 
         if activeAppliedFilters.contains(where: { $0.contains("iive-color") }) {
+            let bilateralStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : colorStrength
             let bilateralPeak = Double(mpvEDRPeakNits)
-            let bilateralKey = String(format: "%.2f|%.1f|%.0f", sdrEDRBoostStrength, edrBaseNits, bilateralPeak)
+            let bilateralKey = String(format: "%.2f|%.1f|%.0f", bilateralStrength, edrBaseNits, bilateralPeak)
             if bilateralKey != lastAppliedBilateralKey {
                 lastAppliedBilateralKey = bilateralKey
-                session.setBilateralColorParams(strength: sdrEDRBoostStrength, baseNits: edrBaseNits, peakNits: bilateralPeak)
+                session.setBilateralColorParams(strength: bilateralStrength, baseNits: edrBaseNits, peakNits: bilateralPeak)
             }
         }
 

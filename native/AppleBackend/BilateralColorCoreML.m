@@ -88,7 +88,7 @@ static inline float3 rgbToYuvLimited(float3 rgb, uint matrixCode) {
 }
 
 static inline float quantizeP010(float v255) {
-    float code10 = round(clamp(v255 * kP010InvScale, 0.0f, 1.0f) * 1023.0f);
+    float code10 = clamp(rint(v255 * 1020.0f), 0.0f, 1023.0f);
     return (code10 * 64.0f) / 65535.0f;
 }
 
@@ -503,12 +503,14 @@ typedef struct BilateralContext {
 
     double last_gpu_ms;
     double last_wait_ms;
+    uint64_t processed_frames;
 } BilateralContext;
 
 // Shared compiled MLModel singleton to avoid redundant ANE load on reconfig
 static MLModel *gSharedBilateralModel = nil;
 static dispatch_queue_t gBilateralWarmQueue = nil;
 static int gBilateralWarmState = 0; // 0=idle/warming, 1=ready, -1=failed
+static bool gBilateralWarmInFlight = false;
 
 static dispatch_queue_t bilateralWarmQueue(void) {
     static dispatch_once_t onceToken;
@@ -547,7 +549,8 @@ static CVPixelBufferPoolRef createBilateralPool(int w, int h, OSType fmt) {
         (id)kCVPixelBufferMetalCompatibilityKey : @YES,
     };
     NSDictionary *poolAttrs = @{
-        (id)kCVPixelBufferPoolMinimumBufferCountKey : @3,
+        (id)kCVPixelBufferPoolMinimumBufferCountKey : @0,
+        (id)kCVPixelBufferPoolMaximumBufferAgeKey : @0.25,
     };
     CVPixelBufferPoolRef pool = NULL;
     CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
@@ -686,9 +689,14 @@ void *iive_bilateral_try_acquire(int width, int height, int is_10bit, int color_
     if (out_state) *out_state = 0;
     bool ready = false;
     bool failed = false;
+    bool shouldLaunch = false;
     @synchronized([MLModel class]) {
         ready = (gSharedBilateralModel != nil);
         failed = (gBilateralWarmState == -1);
+        if (!ready && !failed && !gBilateralWarmInFlight) {
+            gBilateralWarmInFlight = true;
+            shouldLaunch = true;
+        }
     }
     if (failed) {
         if (out_state) *out_state = -1;
@@ -700,15 +708,18 @@ void *iive_bilateral_try_acquire(int width, int height, int is_10bit, int color_
         if (out_state) *out_state = ctx ? 1 : -1;
         return ctx;
     }
-    NSString *pathCopy = (model_path && model_path[0]) ? [NSString stringWithUTF8String:model_path] : nil;
-    dispatch_async(bilateralWarmQueue(), ^{
-        @autoreleasepool {
-            MLModel *m = loadSharedBilateralModel(pathCopy ? pathCopy.UTF8String : NULL);
-            @synchronized([MLModel class]) {
-                gBilateralWarmState = m ? 1 : -1;
+    if (shouldLaunch) {
+        NSString *pathCopy = (model_path && model_path[0]) ? [NSString stringWithUTF8String:model_path] : nil;
+        dispatch_async(bilateralWarmQueue(), ^{
+            @autoreleasepool {
+                MLModel *m = loadSharedBilateralModel(pathCopy ? pathCopy.UTF8String : NULL);
+                @synchronized([MLModel class]) {
+                    gBilateralWarmState = m ? 1 : -1;
+                    gBilateralWarmInFlight = false;
+                }
             }
-        }
-    });
+        });
+    }
     if (out_state) *out_state = 0;
     return NULL;
 }
@@ -760,7 +771,9 @@ CVPixelBufferRef iive_bilateral_process_split(void *handle, CVPixelBufferRef cur
             return NULL;
         }
 
-        // Attach proper color metadata to output CVPixelBuffer
+        // Propagate source color metadata first so sRGB/Display P3/BT.601 tags survive SDR mode,
+        // then stamp explicit output matrix/chroma layout (or BT.2020 PQ in HDR modes).
+        CVBufferPropagateAttachments(current, outBuf);
         if (ctx->color_mode == 2 || ctx->color_mode == 3) {
             CVBufferSetAttachment(outBuf, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
             CVBufferSetAttachment(outBuf, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
@@ -770,10 +783,14 @@ CVPixelBufferRef iive_bilateral_process_split(void *handle, CVPixelBufferRef cur
                                : (matrixCode == 2) ? kCVImageBufferYCbCrMatrix_ITU_R_2020
                                                    : kCVImageBufferYCbCrMatrix_ITU_R_709_2;
             CVBufferSetAttachment(outBuf, kCVImageBufferYCbCrMatrixKey, matKey, kCVAttachmentMode_ShouldPropagate);
-            CFStringRef primKey = (matrixCode == 2) ? kCVImageBufferColorPrimaries_ITU_R_2020
-                                                    : kCVImageBufferColorPrimaries_ITU_R_709_2;
-            CVBufferSetAttachment(outBuf, kCVImageBufferColorPrimariesKey, primKey, kCVAttachmentMode_ShouldPropagate);
-            CVBufferSetAttachment(outBuf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            if (!CVBufferHasAttachment(outBuf, kCVImageBufferColorPrimariesKey)) {
+                CFStringRef primKey = (matrixCode == 2) ? kCVImageBufferColorPrimaries_ITU_R_2020
+                                                        : kCVImageBufferColorPrimaries_ITU_R_709_2;
+                CVBufferSetAttachment(outBuf, kCVImageBufferColorPrimariesKey, primKey, kCVAttachmentMode_ShouldPropagate);
+            }
+            if (!CVBufferHasAttachment(outBuf, kCVImageBufferTransferFunctionKey)) {
+                CVBufferSetAttachment(outBuf, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+            }
         }
         CFStringRef chromaKey = leftChroma ? kCVImageBufferChromaLocation_Left : kCVImageBufferChromaLocation_Center;
         CVBufferSetAttachment(outBuf, kCVImageBufferChromaLocationTopFieldKey, chromaKey, kCVAttachmentMode_ShouldPropagate);
@@ -921,6 +938,10 @@ CVPixelBufferRef iive_bilateral_process_split(void *handle, CVPixelBufferRef cur
         uint64_t tEnd = mach_absolute_time();
         ctx->last_gpu_ms = machTimeToMs(tAneEnd - tAneStart);
         ctx->last_wait_ms = machTimeToMs(tEnd - tStart);
+        ctx->processed_frames++;
+        if ((ctx->processed_frames & 31) == 0 && ctx->texCache) {
+            CVMetalTextureCacheFlush(ctx->texCache, 0);
+        }
 
         CFRelease(srcYRef);
         CFRelease(srcUVRef);
