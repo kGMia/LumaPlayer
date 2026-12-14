@@ -374,6 +374,44 @@ struct PlannerAndExportTests {
                "SDR EDR Highlight Boost is excluded on HDR sources",
                "shaders=\(edrHDRPlan.shaders)")
 
+        // 10. Live-action video with adaptiveDecimate effective profile must NOT show "Anime" label
+        let liveProfile = EffectiveSourceProfile(
+            path: "/Volumes/Movies/LiveAction.1080p.mp4",
+            containerWidth: 1920,
+            containerHeight: 1080,
+            containerFPS: 24.0,
+            effectiveShortSide: 720,
+            effectiveFPS: 12.0,
+            fpsMode: .adaptiveDecimate,
+            hasLargeOverlayMotion: false,
+            updatedAt: 0
+        )
+        let liveAdaptiveInput = PlayerEnhancementPlanner.FilterPlanInput(
+            path: "/Volumes/Movies/LiveAction.1080p.mp4",
+            master: true, fallback: false, loaded: true, hasMotionVideo: true, paused: false, automatic: true,
+            sr: "metalfx", fi: "apple", tier: "balanced", targetFPS: 0, appleFIFactor: 2,
+            effectiveAppleFIQuality: "normal", rifeStage: .requested, effectiveRifeTier: "balanced",
+            effectiveRifeFactor: 2, effectiveAppleFactorRequested: 2, srMinimumScale: 1.05,
+            dynamicSRScale: true, srMaximumHeight: 1440, fiMaximumFPS: 30.5, fiMaximumHeight: 2160,
+            animeAdaptiveDecimation: false, isAnimeSource: false, autoEnhancementProfile: true,
+            rifeDRBAMode: "auto", videoBitrate: 4_000_000, sourceBitDepth: 8, sdrEDRHighlightBoost: false,
+            autoDownsampleLowEffectiveSource: true, effectiveSourceProfile: liveProfile,
+            deinterlaceMode: "no", dolbyVisionMapping: true, srCompare: false, srSplitRatio: 0.5,
+            supportsSRComparison: true, shaderFailed: false, prevSRScaleEligible: false,
+            prevLastDynamicMetalFXScale: 2.0, sdr: true, isHDRSource: false, isDolbyVision: false,
+            isDolbyVisionProfile8: false, nativeSRColorSupported: true, metalSRColorSupported: true,
+            appleFIHDRSupported: true, hdrSRColorSupported: true, appleFISupported: true,
+            appleSRScales: [1.5, 2.0], containerFPS: 24.0, rawWidth: 1920, rawHeight: 1080,
+            rawDW: 1920, rawDH: 1080, viewportWidth: 2560, viewportHeight: 1440,
+            voPassesDescription: "", rifeMeta: [:], fiMeta: ["state": "active"], srMeta: ["state": "active"]
+        )
+        let liveAdaptivePlan = PlayerEnhancementPlanner.buildPlan(liveAdaptiveInput)
+        expect(liveAdaptivePlan.preScaleActiveLabel == "720p" &&
+               !liveAdaptivePlan.preFPSActiveLabel.localizedCaseInsensitiveContains("anime") &&
+               liveAdaptivePlan.preFPSActiveLabel == "12fps",
+               "Live-action with adaptiveDecimate profile shows 720p/12fps without Anime label",
+               "scale=\(liveAdaptivePlan.preScaleActiveLabel) fps=\(liveAdaptivePlan.preFPSActiveLabel)")
+
         print("=== Swift Planner & Export Tests Done | passed=\(passed) failures=\(failures) ===")
         exit(failures == 0 ? 0 : 1)
     }

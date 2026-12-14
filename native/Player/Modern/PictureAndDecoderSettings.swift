@@ -133,19 +133,41 @@ extension PlayerModel {
         colorStrength = (min(1.25, max(0.55, colorStrength)) * 20.0).rounded() / 20.0
         deblockStrength = (min(1.35, max(0.35, deblockStrength)) * 20.0).rounded() / 20.0
 
-        let edrHeadroom = isSDREDRBoostActive ? min(3.2, max(1.0, Double(mpvEDRPeakNits) / 203.0)) : 1.0
+        let isMetalGPUNext = (videoView?.isMetalGPUNextActive == true) || activeRendererBackend == "gpu-next-metal"
+        let edrMode = isMetalGPUNext ? 1.0 : 0.0
+        let edrBaseNits = sdrEDRBaseNits()
+        let edrHeadroom: Double = {
+            guard isSDREDRBoostActive else { return 1.0 }
+            let denom = isMetalGPUNext ? edrBaseNits : 203.0
+            let maxCap = isMetalGPUNext ? 4.8 : 3.5
+            return min(maxCap, max(1.0, Double(mpvEDRPeakNits) / denom))
+        }()
         let edrStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : 0.0
 
-        let key = String(format: "%.2f|%.2f|%.2f|%.3f|%.2f", lineStrength, colorStrength, deblockStrength, edrHeadroom, edrStrength)
+        let key = String(format: "%.2f|%.2f|%.2f|%.0f|%.0f|%.3f|%.2f", lineStrength, colorStrength, deblockStrength, edrMode, edrBaseNits, edrHeadroom, edrStrength)
         guard key != lastAppliedShaderAdaptiveKey else { return }
         lastAppliedShaderAdaptiveKey = key
         session.setShaderAdaptiveParams([
             "line_strength": NSNumber(value: lineStrength),
             "color_strength": NSNumber(value: colorStrength),
             "deblock_strength": NSNumber(value: deblockStrength),
+            "edr_mode": NSNumber(value: edrMode),
+            "edr_base_nits": NSNumber(value: edrBaseNits),
             "edr_headroom": NSNumber(value: edrHeadroom),
             "edr_strength": NSNumber(value: edrStrength)
         ])
+    }
+
+    /// Reference SDR white in PQ nits for macOS displays: built-in XDR maps ~100–115 nits PQ
+    /// to desktop SDR white, while external HDR monitors typically anchor closer to 190–203 nits.
+    func sdrEDRBaseNits() -> Double {
+        let screen = videoView?.window?.screen ?? window?.screen ?? NSApp.keyWindow?.screen ?? NSScreen.main
+        if let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            if CGDisplayIsBuiltin(CGDirectDisplayID(num.uint32Value)) != 0 {
+                return 115.0
+            }
+        }
+        return 190.0
     }
 
     /// Reads the active display's refresh rate (ProMotion / VRR ceiling) for integer cadence snapping.

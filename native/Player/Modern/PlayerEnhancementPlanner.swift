@@ -731,7 +731,8 @@ enum PlayerEnhancementPlanner {
             let sourcePixels = effectiveW * effectiveH
 
             // Zero-copy native pre-decimation inside vf_iive_apple / vf_iive_rife supports both 8-bit SDR and 10-bit HDR10 P010.
-            let is24pAnimeAdaptive = (matchedProfile?.fpsMode == .adaptiveDecimate && containerFPS >= 23.0 && containerFPS <= 25.5)
+            let isAnimeContext = input.isAnimeSource || isAnyAnimeSRMode(srMode) || input.animeAdaptiveDecimation
+            let is24pAnimeAdaptive = isAnimeContext && (matchedProfile?.fpsMode == .adaptiveDecimate && containerFPS >= 23.0 && containerFPS <= 25.5)
             let preFPSExpr: String? = (input.fi != "off" && input.deinterlaceMode == "no" && !is24pAnimeAdaptive) ? matchedProfile?.fpsFilterExpression : nil
             let autoAnimeDecimate = isAnyAnimeSRMode(srMode) || (input.isAnimeSource && input.autoEnhancementProfile)
             let useAnimeAdaptiveDecimation = input.fi != "off" && input.deinterlaceMode == "no" && containerFPS > 0 && containerFPS <= 31.0 &&
@@ -1020,10 +1021,11 @@ enum PlayerEnhancementPlanner {
             }
             if fiScheduled, preDecimateMode > 0 {
                 if useAnimeAdaptiveDecimation {
+                    let labelPrefix = (input.isAnimeSource || isAnyAnimeSRMode(srMode)) ? "Anime" : "Cadence"
                     if is24pAnimeAdaptive, let eff = matchedProfile?.effectiveFPS {
-                        nextPreFPSLabel = String(format: "Anime %.3g", eff)
+                        nextPreFPSLabel = String(format: "\(labelPrefix) %.3g", eff)
                     } else {
-                        nextPreFPSLabel = "Anime"
+                        nextPreFPSLabel = labelPrefix
                     }
                 } else {
                     nextPreFPSLabel = String(format: "%.3gfps", fps)
