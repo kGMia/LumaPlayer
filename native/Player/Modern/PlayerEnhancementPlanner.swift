@@ -103,7 +103,7 @@ enum PlayerEnhancementPlanner {
         var sdrEDRHighlightBoost: Bool = false
         var sdrEDRBoostEngine: String = "neural"
         var sdrEDRBoostStrength: Double = 1.0
-        var sdrEDRBaseNits: Double = 203.0
+        var sdrEDRBaseNits: Double = 150.0
         var sdrEDRPeakNits: Double = 600.0
         var bilateralModelAvailable: Bool = true
         let autoDownsampleLowEffectiveSource: Bool

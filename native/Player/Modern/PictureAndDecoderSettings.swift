@@ -133,11 +133,14 @@ extension PlayerModel {
         colorStrength = (min(1.25, max(0.55, colorStrength)) * 20.0).rounded() / 20.0
         deblockStrength = (min(1.35, max(0.35, deblockStrength)) * 20.0).rounded() / 20.0
 
-        let edrMode = 0.0 // Extended Linear Display P3 (1.0 == exact desktop SDR white on both gpu-next & OpenGL)
+        let isMetalGPUNext = (videoView?.isMetalGPUNextActive ?? false) || activeRendererBackend == "gpu-next-metal"
+        let edrMode = isMetalGPUNext ? 1.0 : 0.0
         let edrBaseNits = sdrEDRBaseNits()
         let edrHeadroom: Double = {
             guard isSDREDRBoostActive else { return 1.0 }
-            return min(3.5, max(1.0, Double(mpvEDRPeakNits) / 203.0))
+            let denom = isMetalGPUNext ? max(100.0, edrBaseNits) : 203.0
+            let maxCap = isMetalGPUNext ? 4.8 : 3.5
+            return min(maxCap, max(1.0, Double(mpvEDRPeakNits) / denom))
         }()
         let edrStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : 0.0
 
@@ -164,11 +167,11 @@ extension PlayerModel {
         ])
     }
 
-    /// Reference SDR white in PQ nits: ITU-R BT.2408 & libplacebo PL_COLOR_SDR_WHITE anchor
-    /// SDR 1.0 at 203 nits PQ (matching quantizedEDRPeakNits = headroom * 203), so macOS EDR
-    /// compositing keeps unboosted SDR midtones/whites 1:1 with native SDR desktop brightness.
+    /// Reference SDR white in PQ nits for Metal gpu-next HDR10/PQ EDR output.
+    /// Defaults to 150 nits (calibrated midpoint for macOS XDR displays) and can be adjusted live
+    /// (0 ms via vf-command / shader uniform) to match any macOS screen brightness slider level 1:1.
     func sdrEDRBaseNits() -> Double {
-        return 203.0
+        return min(220.0, max(100.0, sdrEDRReferenceWhiteNits))
     }
 
     /// Reads the active display's refresh rate (ProMotion / VRR ceiling) for integer cadence snapping.
@@ -352,15 +355,16 @@ extension PlayerModel {
                 colorProfileTask = Task { [weak self, weak view, weak session] in
                     defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
                     guard let self, let view, let session, !Task.isCancelled else { return }
-                    // Use Extended Linear Display P3 (VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT -> kCGColorSpaceExtendedLinearDisplayP3)
-                    // for SDR EDR Boost so [0..1] tracks the user's macOS brightness slider 1:1 (zero whole-frame brightness jump),
-                    // while only boosted specular highlights (>1.0) extend into XDR headroom.
+                    // Use BT.2020 PQ (HDR10 ST.2084) on MoltenVK/gpu-next: libplacebo treats PL_COLOR_TRC_LINEAR
+                    // as non-HDR (nominal_peak=1.0), which produces a black swapchain on MoltenVK.
+                    // Unboosted SDR [0..0.76] is anchored to sdrEDRBaseNits (default 150 nits, live-adjustable),
+                    // while only locally prominent specular highlights (>0.76) expand into XDR headroom.
                     let commands: [[String]] = wantsSDREDR ? [
                         ["set", "icc-profile-auto", "no"],
                         ["set", "icc-profile", ""],
                         ["set", "target-colorspace-hint", "yes"],
-                        ["set", "target-prim", "display-p3"],
-                        ["set", "target-trc", "linear"],
+                        ["set", "target-prim", "bt.2020"],
+                        ["set", "target-trc", "pq"],
                         ["set", "target-peak", String(peakNits)],
                         ["set", "tone-mapping", "clip"],
                         ["set", "hdr-compute-peak", "no"],
@@ -637,6 +641,21 @@ struct PictureSettings: View {
                     }
                 } label: {
                     Label("SDR Highlight Boost Strength", systemImage: "sparkles")
+                }
+                LabeledContent {
+                    HStack {
+                        Slider(value: $model.sdrEDRReferenceWhiteNits, in: 100...220, step: 5)
+                        Text(String(format: "%.0f nits", model.sdrEDRReferenceWhiteNits))
+                            .monospacedDigit()
+                            .frame(width: 54, alignment: .trailing)
+                        if abs(model.sdrEDRReferenceWhiteNits - 150.0) > 0.5 {
+                            Button("Reset") { model.sdrEDRReferenceWhiteNits = 150.0 }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                        }
+                    }
+                } label: {
+                    Label("SDR Reference White", systemImage: "sun.min")
                 }
             }
             Text("Uses a scene-aware ANE bilateral grid (or GLSL fallback) to expand true specular highlights into 10-bit PQ EDR headroom while keeping midtones, skin tones, flat whites, and subtitles anchored. Supports Split Compare.")

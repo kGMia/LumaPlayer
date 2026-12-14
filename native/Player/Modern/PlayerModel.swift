@@ -329,6 +329,13 @@ struct MediaTrack: Identifiable, Equatable {
             broadcastSharedSettings()
         }
     }
+    @Published var sdrEDRReferenceWhiteNits = preference("sdrEDRReferenceWhiteNits", default: 150.0, range: 100.0...220.0) {
+        didSet {
+            defaults.set(sdrEDRReferenceWhiteNits, forKey: "sdrEDRReferenceWhiteNits")
+            syncAdaptiveAnimeShaderParams()
+            broadcastSharedSettings()
+        }
+    }
     @Published var mpvToneMapping = UserDefaults.standard.string(forKey: "mpvToneMapping") ?? "spline" {
         didSet { UserDefaults.standard.set(mpvToneMapping, forKey: "mpvToneMapping"); applyColorProfile(); broadcastSharedSettings() }
     }
@@ -1432,6 +1439,8 @@ struct MediaTrack: Identifiable, Equatable {
         if ["neural", "shader"].contains(nextSDREDREngine), sdrEDRBoostEngine != nextSDREDREngine { sdrEDRBoostEngine = nextSDREDREngine }
         let nextSDREDRStrength = preference("sdrEDRBoostStrength", default: 1.0, range: 0.4...1.4)
         if abs(sdrEDRBoostStrength - nextSDREDRStrength) > 0.001 { sdrEDRBoostStrength = nextSDREDRStrength }
+        let nextSDREDRRefWhite = preference("sdrEDRReferenceWhiteNits", default: 150.0, range: 100.0...220.0)
+        if abs(sdrEDRReferenceWhiteNits - nextSDREDRRefWhite) > 0.5 { sdrEDRReferenceWhiteNits = nextSDREDRRefWhite }
         let nextTone = defaults.string(forKey: "mpvToneMapping") ?? "spline"
         if mpvToneMapping != nextTone { mpvToneMapping = nextTone }
         let nextGamut = defaults.string(forKey: "mpvGamutMapping") ?? "perceptual"

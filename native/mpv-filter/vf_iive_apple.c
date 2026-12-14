@@ -1111,7 +1111,7 @@ static const struct m_option options[]={
     {"dv8",OPT_BOOL(dv8)},
     {"fallback",OPT_BOOL(fallback)}, {0}
 };
-static const struct opts defaults={.mode=0,.color_mode=2,.strength=0.85f,.base_nits=203.0f,.peak_nits=1000.0f,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true,.dv8=false};
+static const struct opts defaults={.mode=0,.color_mode=2,.strength=0.85f,.base_nits=150.0f,.peak_nits=1000.0f,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true,.dv8=false};
 const struct mp_user_filter_entry vf_iive_apple={
     .desc={.name="iive-apple",.description="Apple low-latency SDR super resolution / midpoint interpolation",
     .priv_size=sizeof(struct opts),.priv_defaults=&defaults,.options=options},.create=create,

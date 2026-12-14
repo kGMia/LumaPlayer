@@ -1660,7 +1660,7 @@ static void test_bilateral_color_ane(void) {
             }
             CVPixelBufferUnlockBaseAddress(night, 0);
         }
-        void *eng = iive_bilateral_create(w, h, 0, 2 /* hdr */, 0.85f, 203.0f, 600.0f, NULL);
+        void *eng = iive_bilateral_create(w, h, 0, 2 /* hdr */, 0.85f, 150.0f, 600.0f, NULL);
         check_cond(eng != NULL, "Bilateral-ANE hdr NV12->PQ create", eng ? "ok" : "null");
         if (eng && night) {
             iive_bilateral_reset_temporal(eng);
@@ -1677,7 +1677,7 @@ static void test_bilateral_color_ane(void) {
                 snprintf(detail, sizeof(detail), "p010=%d pq=%d low6=%d R(maxY=%.0f) midPQ=%.3f spotPQ=%.3f",
                          isP010 ? 1 : 0, pqTags ? 1 : 0, low6 ? 1 : 0, rightM.maxDiffY, midPQ, spotPQ);
                 check_cond(isP010 && pqTags && low6 && rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 &&
-                           midPQ > 0.35 && midPQ < 0.50 && spotPQ > 0.62 && spotPQ > midPQ + 0.18,
+                           midPQ > 0.30 && midPQ < 0.46 && spotPQ > 0.56 && spotPQ > midPQ + 0.16,
                            "Bilateral-ANE hdr PQ tags & specular boost", detail);
             } else {
                 check_cond(NO, "Bilateral-ANE hdr outputs", "null output");
@@ -1693,7 +1693,7 @@ static void test_bilateral_color_ane(void) {
     {
         int w = 1920, h = 1080;
         CVPixelBufferRef src = make_pattern_buffer(w, h, NO, 0);
-        void *eng = iive_bilateral_create(w, h, 0, 3 /* both */, 0.75f, 203.0f, 550.0f, NULL);
+        void *eng = iive_bilateral_create(w, h, 0, 3 /* both */, 0.75f, 150.0f, 550.0f, NULL);
         check_cond(eng != NULL, "Bilateral-ANE both 1080p create", eng ? "ok" : "null");
         if (eng && src) {
             double bestModel = 1e9, bestWall = 1e9;

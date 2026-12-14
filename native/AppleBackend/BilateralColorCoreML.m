@@ -199,8 +199,8 @@ static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy, float loca
                                       float strength, float baseNits, float peakNits,
                                       bool applyBoost, device const float *hdrGrid)
 {
-    // Exact 203-nit BT.2408 reference white + gamma 2.2 maps [0..1] SDR -> [0..1.0] in
-    // Extended Linear Display P3 (1.0 == exact current macOS desktop SDR white).
+    // Gamma 2.2 + live-adjustable PQ reference white (default 150 nits) anchors diffuse SDR [0..0.76]
+    // to native desktop brightness while reserving XDR headroom exclusively for local specular highlights.
     float3 lin709 = pow(max(rgb, float3(0.0f)), float3(2.2f));
     float3 nits709 = lin709 * baseNits;
 
@@ -648,7 +648,7 @@ void *iive_bilateral_create(int width, int height, int is_10bit, int color_mode,
         ctx->is_10bit = is_10bit ? 1 : 0;
         ctx->color_mode = color_mode;
         atomic_store(&ctx->strength, strength);
-        atomic_store(&ctx->base_nits, base_nits > 50.0f ? base_nits : 203.0f);
+        atomic_store(&ctx->base_nits, base_nits > 50.0f ? base_nits : 150.0f);
         atomic_store(&ctx->peak_nits, peak_nits > 200.0f ? peak_nits : 1000.0f);
 
         ctx->device = device;
