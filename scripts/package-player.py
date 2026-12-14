@@ -75,7 +75,8 @@ with tempfile.TemporaryDirectory(prefix='player-package-', dir=root / 'build') a
                  'Shaders/IIVE_Anime_Fidelity_x2.glsl',
                  'Shaders/IIVE_Anime_Deblock.glsl',
                  'Shaders/IIVE_CfL_Chroma.glsl',
-                 'Shaders/IIVE_Anime_Color_Restore.glsl'):
+                 'Shaders/IIVE_Anime_Color_Restore.glsl',
+                 'Shaders/IIVE_EDR_Highlight_Boost.glsl'):
         if not (staged / 'Contents/Resources' / name).is_file():
             raise SystemExit(f'Missing resource: {name}')
     animesr_compiled = staged / 'Contents/Resources/Models/animesr-span-x2.mlmodelc'

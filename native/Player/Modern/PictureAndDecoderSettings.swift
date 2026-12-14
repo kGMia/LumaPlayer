@@ -133,13 +133,18 @@ extension PlayerModel {
         colorStrength = (min(1.25, max(0.55, colorStrength)) * 20.0).rounded() / 20.0
         deblockStrength = (min(1.35, max(0.35, deblockStrength)) * 20.0).rounded() / 20.0
 
-        let key = String(format: "%.2f|%.2f|%.2f", lineStrength, colorStrength, deblockStrength)
+        let edrHeadroom = isSDREDRBoostActive ? min(3.2, max(1.0, Double(mpvEDRPeakNits) / 203.0)) : 1.0
+        let edrStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : 0.0
+
+        let key = String(format: "%.2f|%.2f|%.2f|%.3f|%.2f", lineStrength, colorStrength, deblockStrength, edrHeadroom, edrStrength)
         guard key != lastAppliedShaderAdaptiveKey else { return }
         lastAppliedShaderAdaptiveKey = key
         session.setShaderAdaptiveParams([
             "line_strength": NSNumber(value: lineStrength),
             "color_strength": NSNumber(value: colorStrength),
-            "deblock_strength": NSNumber(value: deblockStrength)
+            "deblock_strength": NSNumber(value: deblockStrength),
+            "edr_headroom": NSNumber(value: edrHeadroom),
+            "edr_strength": NSNumber(value: edrStrength)
         ])
     }
 
@@ -266,7 +271,10 @@ extension PlayerModel {
         let toneMap = validTones.contains(mpvToneMapping) ? mpvToneMapping : (isMetalGPUNext ? "spline" : "bt.2390")
         let validGamuts = isMetalGPUNext ? ["perceptual", "desaturate", "clip"] : ["desaturate", "clip"]
         let gamutMap = validGamuts.contains(mpvGamutMapping) ? mpvGamutMapping : (isMetalGPUNext ? "perceptual" : "desaturate")
-        let wantsEDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && (isMetalGPUNext || view.supportsExtendedDynamicRangeSurface())
+        let wantsHDREDR = !systemHDRActive && isHDRSource && mpvEDREnabled && rawHeadroom > 1.05 && (isMetalGPUNext || view.supportsExtendedDynamicRangeSurface())
+        let wantsSDREDR = isSDREDRBoostActive
+        let wantsEDR = wantsHDREDR || wantsSDREDR
+        let effectiveHeadroomForPeak = wantsSDREDR ? min(3.2, effectiveHeadroom) : effectiveHeadroom
         let activeICCData: Data? = {
             switch mode {
             case "display": return screen?.colorSpace?.iccProfileData
@@ -275,9 +283,9 @@ extension PlayerModel {
             }
         }()
         let iccSig = (mode == "display" || mode == "custom") ? Self.iccFingerprint(activeICCData) : ""
-        let baseColorSig = "\(isMetalGPUNext)|\(wantsEDR)|\(toneMap)|\(gamutMap)|\(mode)|\(screen?.localizedName ?? "")|\(iccSig)"
+        let baseColorSig = "\(isMetalGPUNext)|\(wantsHDREDR)|\(wantsSDREDR)|\(toneMap)|\(gamutMap)|\(mode)|\(screen?.localizedName ?? "")|\(iccSig)"
         let previousPeak: Int? = (wantsEDR && mpvEDRActive && baseColorSig == lastAppliedBaseColorSignature) ? mpvEDRPeakNits : nil
-        let peakNits = wantsEDR ? quantizedEDRPeakNits(effectiveHeadroom: effectiveHeadroom, previousPeakNits: previousPeak) : 203
+        let peakNits = wantsEDR ? quantizedEDRPeakNits(effectiveHeadroom: effectiveHeadroomForPeak, previousPeakNits: previousPeak) : 203
         let colorSig = "\(baseColorSig)|\(peakNits)"
         if colorSig == lastAppliedColorSignature { return }
 
@@ -287,15 +295,22 @@ extension PlayerModel {
         if wantsEDR && mpvEDRActive && baseColorSig == lastAppliedBaseColorSignature && colorProfileTask == nil {
             lastAppliedColorSignature = colorSig
             if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
+            syncAdaptiveAnimeShaderParams()
             if !isMetalGPUNext {
-                view.setEDRHeadroom(effectiveHeadroom, targetPeakNits: Double(peakNits))
+                view.setEDRHeadroom(effectiveHeadroomForPeak, targetPeakNits: Double(peakNits))
             }
             command(["set", "target-peak", String(peakNits)])
-            let transferRaw = (source["gamma"] as? String ?? "").lowercased()
-            let hdrTag = isDolbyVision ? "Dolby Vision" : (["hlg", "arib-std-b67"].contains(transferRaw) ? "HLG" : "HDR10")
-            colorProfileStatus = isMetalGPUNext
-                ? String(format: "Metal gpu-next HDR (%@) · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
-                : String(format: "Metal EDR (%@) · Display P3 Linear · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+            if wantsSDREDR {
+                colorProfileStatus = isMetalGPUNext
+                    ? String(format: "Metal gpu-next SDR EDR Boost · %d nits (%.1f×)", peakNits, effectiveHeadroomForPeak)
+                    : String(format: "Metal SDR EDR Boost · Display P3 Linear · %d nits (%.1f×)", peakNits, effectiveHeadroomForPeak)
+            } else {
+                let transferRaw = (source["gamma"] as? String ?? "").lowercased()
+                let hdrTag = isDolbyVision ? "Dolby Vision" : (["hlg", "arib-std-b67"].contains(transferRaw) ? "HLG" : "HDR10")
+                colorProfileStatus = isMetalGPUNext
+                    ? String(format: "Metal gpu-next HDR (%@) · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroomForPeak)
+                    : String(format: "Metal EDR (%@) · Display P3 Linear · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroomForPeak)
+            }
             return
         }
 
@@ -309,11 +324,22 @@ extension PlayerModel {
                 view.setExtendedDynamicRangeEnabled(false)
                 if !mpvEDRActive { mpvEDRActive = true }
                 if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
-                colorProfileStatus = "Configuring Metal gpu-next HDR output…"
+                syncAdaptiveAnimeShaderParams()
+                colorProfileStatus = wantsSDREDR ? "Configuring Metal gpu-next SDR EDR output…" : "Configuring Metal gpu-next HDR output…"
                 colorProfileTask = Task { [weak self, weak view, weak session] in
                     defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
                     guard let self, let view, let session, !Task.isCancelled else { return }
-                    let commands = [
+                    let commands: [[String]] = wantsSDREDR ? [
+                        ["set", "icc-profile-auto", "no"],
+                        ["set", "icc-profile", ""],
+                        ["set", "target-colorspace-hint", "yes"],
+                        ["set", "target-prim", "bt.2020"],
+                        ["set", "target-trc", "pq"],
+                        ["set", "target-peak", String(peakNits)],
+                        ["set", "tone-mapping", "clip"],
+                        ["set", "hdr-compute-peak", "no"],
+                        ["set", "gamut-mapping-mode", gamutMap]
+                    ] : [
                         ["set", "icc-profile-auto", "no"],
                         ["set", "icc-profile", ""],
                         ["set", "target-colorspace-hint", "yes"],
@@ -331,18 +357,22 @@ extension PlayerModel {
                         self.mpvEDRActive = false
                         self.mpvEDRPeakNits = 203
                         self.lastAppliedBaseColorSignature = ""
+                        self.syncAdaptiveAnimeShaderParams()
                         self.colorProfileStatus = "Unable to configure Metal gpu-next HDR · falling back to SDR tone mapping"
                         return
                     }
-                    self.colorProfileStatus = String(format: "Metal gpu-next HDR (%@) · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+                    self.colorProfileStatus = wantsSDREDR
+                        ? String(format: "Metal gpu-next SDR EDR Boost · %d nits (%.1f×)", peakNits, effectiveHeadroomForPeak)
+                        : String(format: "Metal gpu-next HDR (%@) · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroomForPeak)
                 }
                 return
             }
-            view.setEDRHeadroom(effectiveHeadroom, targetPeakNits: Double(peakNits))
+            view.setEDRHeadroom(effectiveHeadroomForPeak, targetPeakNits: Double(peakNits))
             view.setExtendedDynamicRangeEnabled(true)
             if !mpvEDRActive { mpvEDRActive = true }
             if mpvEDRPeakNits != peakNits { mpvEDRPeakNits = peakNits }
-            colorProfileStatus = "Configuring Metal EDR output…"
+            syncAdaptiveAnimeShaderParams()
+            colorProfileStatus = wantsSDREDR ? "Configuring Metal SDR EDR output…" : "Configuring Metal EDR output…"
             colorProfileTask = Task { [weak self, weak view, weak session] in
                 defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
                 guard let self, let view, let session, !Task.isCancelled else { return }
@@ -353,7 +383,7 @@ extension PlayerModel {
                     ["set", "target-prim", "display-p3"],
                     ["set", "target-trc", "linear"],
                     ["set", "target-peak", String(peakNits)],
-                    ["set", "tone-mapping", toneMap],
+                    ["set", "tone-mapping", wantsSDREDR ? "clip" : toneMap],
                     ["set", "hdr-compute-peak", "no"],
                     ["set", "gamut-mapping-mode", gamutMap]
                 ]
@@ -364,10 +394,13 @@ extension PlayerModel {
                     self.mpvEDRActive = false
                     self.mpvEDRPeakNits = 203
                     self.lastAppliedBaseColorSignature = ""
+                    self.syncAdaptiveAnimeShaderParams()
                     self.colorProfileStatus = "Unable to configure Metal EDR · falling back to SDR tone mapping"
                     return
                 }
-                self.colorProfileStatus = String(format: "Metal EDR (%@) · Display P3 Linear · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroom)
+                self.colorProfileStatus = wantsSDREDR
+                    ? String(format: "Metal SDR EDR Boost · Display P3 Linear · %d nits (%.1f×)", peakNits, effectiveHeadroomForPeak)
+                    : String(format: "Metal EDR (%@) · Display P3 Linear · %d nits (%.1f×)", hdrTag, peakNits, effectiveHeadroomForPeak)
             }
             return
         }
@@ -375,6 +408,7 @@ extension PlayerModel {
         view.setExtendedDynamicRangeEnabled(false)
         if mpvEDRActive { mpvEDRActive = false }
         if mpvEDRPeakNits != 203 { mpvEDRPeakNits = 203 }
+        syncAdaptiveAnimeShaderParams()
 
         // Separate native parametric gamut/transfer targets (zero double ColorSync on macOS)
         // from ICC 3DLUT targets (Current Display ICC & Custom RGB ICC).
@@ -562,6 +596,21 @@ struct PictureSettings: View {
             } label: {
                 Label("EDR Highlight Headroom Cap", systemImage: "sun.max.trianglebadge.exclamationmark")
             }
+            Toggle("SDR Highlight Boost (EDR · 203-nit Anchor)", isOn: $model.sdrEDRHighlightBoost)
+            if model.sdrEDRHighlightBoost {
+                LabeledContent {
+                    HStack {
+                        Slider(value: $model.sdrEDRBoostStrength, in: 0.4...1.4, step: 0.05)
+                        Text(String(format: "%.0f%%", model.sdrEDRBoostStrength * 100))
+                            .monospacedDigit()
+                            .frame(width: 42)
+                    }
+                } label: {
+                    Label("SDR Highlight Boost Strength", systemImage: "sparkles")
+                }
+            }
+            Text("Expands SDR specular highlights into display EDR headroom while keeping midtones, skin tones, and subtitles anchored at 203 nits. Supports Split Compare.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         Picker("HDR Tone Mapping", selection: $model.mpvToneMapping) {
             Text("Spline (gpu-next Recommended)").tag("spline")

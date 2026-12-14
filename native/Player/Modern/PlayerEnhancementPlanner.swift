@@ -100,6 +100,7 @@ enum PlayerEnhancementPlanner {
         var rifeDRBAMode: String = "auto"
         var videoBitrate: Double = 0
         var sourceBitDepth: Int = 8
+        var sdrEDRHighlightBoost: Bool = false
         let autoDownsampleLowEffectiveSource: Bool
         let effectiveSourceProfile: EffectiveSourceProfile?
         let deinterlaceMode: String
@@ -990,6 +991,11 @@ enum PlayerEnhancementPlanner {
                     let hdrTag = input.isHDRSource ? " · 16-bit HDR" : ""
                     nextSrStatus = shaders.isEmpty ? "Error · shader resource missing" : input.voPassesDescription.contains(srMode == "fsrcnnx16" ? "IIVE FSRCNNX 16 / aggregation" : "IIVE FSRCNNX 8 / aggregation") ? "Active · GPU pass confirmed\(hdrTag)" : "Verifying GPU shader execution\(hdrTag)"
                 }
+            }
+
+            if input.sdr && !input.isHDRSource && input.sdrEDRHighlightBoost,
+               let edrBoost = resolveShaderPath(named: "IIVE_EDR_Highlight_Boost") {
+                shaders.append(edrBoost)
             }
 
             let fusedSRArg: String? = (fiScheduled && !rifeScheduled && srScheduled && preScaleDims == nil) ? {

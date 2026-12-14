@@ -16,7 +16,7 @@ for channels in (8, 16):
         shader = shader_path.read_text()
         shader = shader.replace('//!DESC ', f'//!DESC IIVE FSRCNNX {channels} / ')
         (shaders_dir / name).write_text(shader)
-for shader_name in ('IIVE_Anime_LineArt_x2.glsl', 'IIVE_Anime_Fidelity_x2.glsl', 'IIVE_Anime_Deblock.glsl', 'IIVE_CfL_Chroma.glsl', 'IIVE_Anime_Color_Restore.glsl'):
+for shader_name in ('IIVE_Anime_LineArt_x2.glsl', 'IIVE_Anime_Fidelity_x2.glsl', 'IIVE_Anime_Deblock.glsl', 'IIVE_CfL_Chroma.glsl', 'IIVE_Anime_Color_Restore.glsl', 'IIVE_EDR_Highlight_Boost.glsl'):
     shader_src = root / 'plugin/shaders' / shader_name
     if shader_src.exists():
         shutil.copy2(shader_src, shaders_dir / shader_src.name)

@@ -350,6 +350,30 @@ struct PlannerAndExportTests {
                "Export does not duplicate native SR filter when already present",
                "filters=\(expNoDupSR)")
 
+        // 9. SDR EDR Highlight Boost shader injection, HDR exclusion, and chaining
+        var edrStandaloneInput = makeBaseFilterInput(sr: "off", fi: "off", sdr: true, isHDRSource: false)
+        edrStandaloneInput.sdrEDRHighlightBoost = true
+        let edrStandalonePlan = PlayerEnhancementPlanner.buildPlan(edrStandaloneInput)
+        expect(edrStandalonePlan.shaders.count == 1 &&
+               edrStandalonePlan.shaders[0].contains("IIVE_EDR_Highlight_Boost.glsl"),
+               "SDR EDR Highlight Boost attaches standalone when SR/FI are off",
+               "shaders=\(edrStandalonePlan.shaders)")
+
+        var edrWithAnimeInput = makeBaseFilterInput(sr: "anime_restoration", fi: "off", isAnimeSource: true, sdr: true, isHDRSource: false)
+        edrWithAnimeInput.sdrEDRHighlightBoost = true
+        let edrWithAnimePlan = PlayerEnhancementPlanner.buildPlan(edrWithAnimeInput)
+        expect(edrWithAnimePlan.shaders.last?.contains("IIVE_EDR_Highlight_Boost.glsl") == true &&
+               edrWithAnimePlan.shaders.contains(where: { $0.contains("IIVE_Anime_LineArt_x2.glsl") }),
+               "SDR EDR Highlight Boost appends cleanly after Anime Restoration shaders",
+               "shaders=\(edrWithAnimePlan.shaders)")
+
+        var edrHDRInput = makeBaseFilterInput(sr: "off", fi: "off", sdr: false, isHDRSource: true)
+        edrHDRInput.sdrEDRHighlightBoost = true
+        let edrHDRPlan = PlayerEnhancementPlanner.buildPlan(edrHDRInput)
+        expect(!edrHDRPlan.shaders.contains(where: { $0.contains("IIVE_EDR_Highlight_Boost") }),
+               "SDR EDR Highlight Boost is excluded on HDR sources",
+               "shaders=\(edrHDRPlan.shaders)")
+
         print("=== Swift Planner & Export Tests Done | passed=\(passed) failures=\(failures) ===")
         exit(failures == 0 ? 0 : 1)
     }

@@ -288,10 +288,34 @@ struct MediaTrack: Identifiable, Equatable {
         didSet { UserDefaults.standard.set(automaticSystemHDR, forKey: "automaticSystemHDR"); broadcastSharedSettings() }
     }
     @Published var mpvEDREnabled = UserDefaults.standard.object(forKey: "mpvEDREnabled") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(mpvEDREnabled, forKey: "mpvEDREnabled"); applyColorProfile(); broadcastSharedSettings() }
+        didSet {
+            UserDefaults.standard.set(mpvEDREnabled, forKey: "mpvEDREnabled")
+            if !supportsSplitComparison && srCompare { srCompare = false }
+            applyColorProfile()
+            applySubtitleAppearance()
+            scheduleApply()
+            broadcastSharedSettings()
+        }
     }
     @Published var mpvEDRHeadroomScale = preference("mpvEDRHeadroomScale", default: 1.0, range: 0.5...1.0) {
         didSet { defaults.set(mpvEDRHeadroomScale, forKey: "mpvEDRHeadroomScale"); applyColorProfile(); broadcastSharedSettings() }
+    }
+    @Published var sdrEDRHighlightBoost = UserDefaults.standard.bool(forKey: "sdrEDRHighlightBoost") {
+        didSet {
+            UserDefaults.standard.set(sdrEDRHighlightBoost, forKey: "sdrEDRHighlightBoost")
+            if !supportsSplitComparison && srCompare { srCompare = false }
+            applyColorProfile()
+            applySubtitleAppearance()
+            scheduleApply()
+            broadcastSharedSettings()
+        }
+    }
+    @Published var sdrEDRBoostStrength = preference("sdrEDRBoostStrength", default: 1.0, range: 0.4...1.4) {
+        didSet {
+            defaults.set(sdrEDRBoostStrength, forKey: "sdrEDRBoostStrength")
+            syncAdaptiveAnimeShaderParams()
+            broadcastSharedSettings()
+        }
     }
     @Published var mpvToneMapping = UserDefaults.standard.string(forKey: "mpvToneMapping") ?? "spline" {
         didSet { UserDefaults.standard.set(mpvToneMapping, forKey: "mpvToneMapping"); applyColorProfile(); broadcastSharedSettings() }
@@ -333,6 +357,11 @@ struct MediaTrack: Identifiable, Equatable {
         guard loaded, hasMotionVideo else { return false }
         let transfer = (source["gamma"] as? String ?? "").lowercased()
         return ["pq", "hlg", "dovi", "smpte2084", "arib-std-b67"].contains(transfer) || isDolbyVision
+    }
+    var isSDREDRBoostActive: Bool {
+        !systemHDRActive && loaded && hasMotionVideo && master && !fallback && sdr && !isHDRSource &&
+            sdrEDRHighlightBoost && mpvEDREnabled && displayEDRHeadroom > 1.05 &&
+            (activeRendererBackend == "gpu-next-metal" || (videoView?.supportsExtendedDynamicRangeSurface() ?? false))
     }
     var displayEDRHeadroom: Double {
         let screen = videoView?.window?.screen ?? window?.screen ?? NSScreen.main
@@ -727,11 +756,14 @@ struct MediaTrack: Identifiable, Equatable {
         ["fsrcnnx_metal8", "fsrcnnx_metal16", "metalfx", "anime_neural", "anime_fidelity", "anime_restoration", "anime_lineart"].contains(sr)
     }
     var supportsFIComparison: Bool { fi == "apple" || fi == "rife" }
-    var supportsSplitComparison: Bool { supportsSRComparison || supportsFIComparison }
+    var supportsSplitComparison: Bool { supportsSRComparison || supportsFIComparison || isSDREDRBoostActive }
     var isSRSplitActive: Bool {
         if PlayerEnhancementPlanner.isAnimeSRMode(sr) {
             return srCompare && supportsSRComparison && master && !fallback && loaded && !miniPlayer &&
                 (!isDolbyVision || isDolbyVisionProfile8) && srEffectActive && (number("shader-split-ratio") ?? 0) > 0
+        }
+        if !supportsSRComparison && isSDREDRBoostActive {
+            return srCompare && !miniPlayer && (number("shader-split-ratio") ?? 0) > 0
         }
         let fiMeta = meta("iive-fi")
         let isFused = fiMeta["fused_sr"] == "yes"
@@ -920,6 +952,9 @@ struct MediaTrack: Identifiable, Equatable {
             case "anime_restoration", "anime_lineart": stages.append("Anime Restoration 2×")
             default: break
             }
+        }
+        if isSDREDRBoostActive {
+            stages.append("EDR Boost")
         }
         stages.append(String(localized: "Display"))
         return stages.joined(separator: " → ")
@@ -1372,6 +1407,10 @@ struct MediaTrack: Identifiable, Equatable {
         if automaticSystemHDR != nextAutoHDR { automaticSystemHDR = nextAutoHDR }
         let nextEDRScale = preference("mpvEDRHeadroomScale", default: 1.0, range: 0.5...1.0)
         if abs(mpvEDRHeadroomScale - nextEDRScale) > 0.001 { mpvEDRHeadroomScale = nextEDRScale }
+        let nextSDREDRBoost = defaults.bool(forKey: "sdrEDRHighlightBoost")
+        if sdrEDRHighlightBoost != nextSDREDRBoost { sdrEDRHighlightBoost = nextSDREDRBoost }
+        let nextSDREDRStrength = preference("sdrEDRBoostStrength", default: 1.0, range: 0.4...1.4)
+        if abs(sdrEDRBoostStrength - nextSDREDRStrength) > 0.001 { sdrEDRBoostStrength = nextSDREDRStrength }
         let nextTone = defaults.string(forKey: "mpvToneMapping") ?? "spline"
         if mpvToneMapping != nextTone { mpvToneMapping = nextTone }
         let nextGamut = defaults.string(forKey: "mpvGamutMapping") ?? "perceptual"
@@ -2752,7 +2791,7 @@ struct MediaTrack: Identifiable, Equatable {
         }
         applyAutoEnhancementProfileIfNeeded()
         apply()
-        if PlayerEnhancementPlanner.isAnimeSRMode(sr), srEffectActive {
+        if (PlayerEnhancementPlanner.isAnimeSRMode(sr) && srEffectActive) || (!supportsSRComparison && isSDREDRBoostActive) {
             let expectedSplit = srCompare ? srSplitRatio : 0.0
             let reported = number("shader-split-ratio") ?? 0.0
             if (srCompare || reported > 0.0005), abs(reported - expectedSplit) > 0.005 {
@@ -2812,12 +2851,12 @@ struct MediaTrack: Identifiable, Equatable {
         let transfer = (source["gamma"] as? String ?? "").lowercased()
         // Key base color/EDR config separately from live headroom so XDR brightness shifts
         // take the zero-rebuild target-peak fast-path without re-applying subtitle configs.
-        let edrSyncKey = "\(isHDRSource)|\(isDolbyVision)|\(transfer)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(colorProfile)"
+        let edrSyncKey = "\(isHDRSource)|\(isSDREDRBoostActive)|\(sdrEDRHighlightBoost)|\(isDolbyVision)|\(transfer)|\(systemHDRActive)|\(mpvEDREnabled)|\(Int((mpvEDRHeadroomScale * 100).rounded()))|\(mpvToneMapping)|\(mpvGamutMapping)|\(colorProfile)"
         if loaded && edrSyncKey != lastEDRConfigKey {
             lastEDRConfigKey = edrSyncKey
             applyColorProfile()
             applySubtitleAppearance()
-        } else if loaded && isHDRSource && mpvEDREnabled && !systemHDRActive {
+        } else if loaded && (isHDRSource || isSDREDRBoostActive) && mpvEDREnabled && !systemHDRActive {
             applyColorProfile()
         }
         if automaticSystemHDR, !systemHDRActive, loaded, hasMotionVideo,
@@ -3102,7 +3141,7 @@ struct MediaTrack: Identifiable, Equatable {
         // each input frame (including HDR) while this decision is deferred.
         let isKnownAudioPath = !path.isEmpty && FolderMedia.audioExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
         let waitingForInitialParams = !isKnownAudioPath && (telemetry.raw["media-started"] as? Bool != true)
-        if master && !fallback && (fi != "off" || sr != "off") && (hasMotionVideo || waitingForInitialParams) && !EnhancementInputReadiness.ready(
+        if master && !fallback && (fi != "off" || sr != "off" || sdrEDRHighlightBoost) && (hasMotionVideo || waitingForInitialParams) && !EnhancementInputReadiness.ready(
             source: source, fps: number("container-fps"), started: telemetry.raw["media-started"] as? Bool == true) {
             if fi != "off" { fiStatus = "Waiting for video parameters" }
             if sr != "off" { srStatus = "Waiting for video parameters" }
@@ -3149,6 +3188,7 @@ struct MediaTrack: Identifiable, Equatable {
             rifeDRBAMode: rifeDRBAMode,
             videoBitrate: number("video-bitrate") ?? 0,
             sourceBitDepth: sourceBitDepth,
+            sdrEDRHighlightBoost: isSDREDRBoostActive,
             autoDownsampleLowEffectiveSource: autoDownsampleLowEffectiveSource,
             effectiveSourceProfile: effectiveSourceProfile,
             deinterlaceMode: deinterlaceMode,

@@ -39215,6 +39215,54 @@
           }
         }
       }
+    },
+    "SDR Highlight Boost (EDR · 203-nit Anchor)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SDR 高光扩展（EDR · 203-nit 锚定）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SDR 高光擴展（EDR · 203-nit 錨定）"
+          }
+        }
+      }
+    },
+    "SDR Highlight Boost Strength" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SDR 高光扩展强度"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SDR 高光擴展強度"
+          }
+        }
+      }
+    },
+    "Expands SDR specular highlights into display EDR headroom while keeping midtones, skin tones, and subtitles anchored at 203 nits. Supports Split Compare." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将 SDR 镜面高光平滑扩展至显示器 EDR 余量，同时将中间调、肤色与字幕严格锚定在 203 nits。支持分屏对比。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將 SDR 鏡面高光平滑擴展至顯示器 EDR 餘量，同時將中間調、膚色與字幕嚴格錨定在 203 nits。支援分割對比。"
+          }
+        }
+      }
     }
   },
   "version" : "1.3"

@@ -461,6 +461,8 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     _splitDirty=NO;
     if (![[self property:@"path"] isEqual:_splitPath]) return NO;
     id filters=[self property:@"vf"];
+    BOOL srSplitChanged = NO;
+    BOOL handledNativeSR = NO;
     // Pass 1: SR split (standalone iive-sr or fused iive-fi with fused_sr == yes)
     if ([filters isKindOfClass:NSArray.class]) {
         for (NSDictionary *filter in filters) {
@@ -471,23 +473,30 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
             if (isSRFilter || isFusedFI) {
                 id metadata=[self property:[@"vf-metadata/" stringByAppendingString:label]];
                 if (isFusedFI && (![metadata isKindOfClass:NSDictionary.class] || ![metadata[@"fused_sr"] isEqual:@"yes"])) continue;
+                handledNativeSR = YES;
                 id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
-                if ([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005) return NO;
-                return [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
+                if (!([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005)) {
+                    srSplitChanged = [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
+                }
+                break;
             }
         }
     }
-    // Pass 1b: GLSL SR shader chain split (e.g. Anime Fidelity / Restoration + CfL on vo=gpu-next and vo=gpu)
+    // Pass 1b: GLSL shader chain split (Anime Fidelity/Restoration + CfL, EDR Highlight Boost)
     if (iiveShadersSupportSplit(_shaders)) {
-        if (fabs(_lastShaderSplit - _splitTarget) < 0.0005) return NO;
-        NSString *opt = iiveBuildShaderOpts(_splitTarget, _shaderAdaptiveParams);
-        if ([self send:@[@"set", @"glsl-shader-opts", opt]] >= 0) {
-            _lastShaderSplit = _splitTarget;
-            _lastShaderOpts = opt;
+        if (fabs(_lastShaderSplit - _splitTarget) >= 0.0005) {
+            NSString *opt = iiveBuildShaderOpts(_splitTarget, _shaderAdaptiveParams);
+            if ([self send:@[@"set", @"glsl-shader-opts", opt]] >= 0) {
+                _lastShaderSplit = _splitTarget;
+                _lastShaderOpts = opt;
+            }
+        }
+        if (!handledNativeSR) {
             // Both vo=gpu-next and vo=gpu redraw immediately on glsl-shader-opts changes without a paused exact seek.
             return NO;
         }
     }
+    if (handledNativeSR) return srSplitChanged;
     // Pass 2: Standalone FI split (Apple Optical Flow or RIFE)
     if ([filters isKindOfClass:NSArray.class]) {
         for (NSDictionary *filter in filters) {
@@ -1131,7 +1140,8 @@ static BOOL iiveShadersSupportSplit(NSArray<NSString *> *shaders) {
             [path containsString:@"IIVE_Anime_Fidelity"] ||
             [path containsString:@"IIVE_Anime_Deblock"] ||
             [path containsString:@"IIVE_CfL_Chroma"] ||
-            [path containsString:@"IIVE_Anime_Color_Restore"]) {
+            [path containsString:@"IIVE_Anime_Color_Restore"] ||
+            [path containsString:@"IIVE_EDR_Highlight_Boost"]) {
             return YES;
         }
     }

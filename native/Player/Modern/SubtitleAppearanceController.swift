@@ -19,6 +19,7 @@ struct SubtitleAppearanceCommandPlan: Equatable, Sendable {
     let hasSecondary: Bool
     let hdrPeakMode: String
     let isHDR: Bool
+    var isSDREDRBoost: Bool = false
 
     func commands() -> [[String]] {
         let trimmedFont = font.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -53,8 +54,8 @@ struct SubtitleAppearanceCommandPlan: Equatable, Sendable {
             ["set", "secondary-sub-ass-override", "strip"],
             ["set", "sub-pos", String(format: "%.1f", primaryPos)],
             ["set", "secondary-sub-pos", String(format: "%.1f", secondaryPos)],
-            ["set", "sub-hdr-peak", isHDR ? (["sdr", "200", "300", "400"].contains(hdrPeakMode) ? hdrPeakMode : "auto") : "auto"],
-            ["set", "image-subs-hdr-peak", isHDR ? (["sdr", "200", "300", "400"].contains(hdrPeakMode) ? hdrPeakMode : "video") : "video"],
+            ["set", "sub-hdr-peak", isSDREDRBoost ? "sdr" : (isHDR ? (["sdr", "200", "300", "400"].contains(hdrPeakMode) ? hdrPeakMode : "auto") : "auto")],
+            ["set", "image-subs-hdr-peak", isSDREDRBoost ? "sdr" : (isHDR ? (["sdr", "200", "300", "400"].contains(hdrPeakMode) ? hdrPeakMode : "video") : "video")],
         ]
     }
 }
@@ -76,7 +77,8 @@ extension PlayerModel {
             overrideASS: subtitleOverrideASS,
             hasSecondary: secondarySubtitleID != "no" || liveCaptionPlacement == "top",
             hdrPeakMode: subtitleHDRPeakMode,
-            isHDR: isHDRSource
+            isHDR: isHDRSource,
+            isSDREDRBoost: isSDREDRBoostActive
         )
         guard plan != lastAppliedSubtitlePlan else { return }
         lastAppliedSubtitlePlan = plan
