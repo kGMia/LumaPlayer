@@ -377,8 +377,10 @@ struct MediaTrack: Identifiable, Equatable {
         let transfer = (source["gamma"] as? String ?? "").lowercased()
         return ["pq", "hlg", "dovi", "smpte2084", "arib-std-b67"].contains(transfer) || isDolbyVision
     }
+    static let sdrEDRHighlightBoostAvailable = false
     var isSDREDRBoostActive: Bool {
-        !systemHDRActive && loaded && hasMotionVideo && master && !fallback && sdr && !isHDRSource &&
+        Self.sdrEDRHighlightBoostAvailable &&
+            !systemHDRActive && loaded && hasMotionVideo && master && !fallback && sdr && !isHDRSource &&
             sdrEDRHighlightBoost && mpvEDREnabled && displayEDRHeadroom > 1.05 &&
             (activeRendererBackend == "gpu-next-metal" || (videoView?.supportsExtendedDynamicRangeSurface() ?? false))
     }
@@ -3174,7 +3176,7 @@ struct MediaTrack: Identifiable, Equatable {
         // each input frame (including HDR) while this decision is deferred.
         let isKnownAudioPath = !path.isEmpty && FolderMedia.audioExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
         let waitingForInitialParams = !isKnownAudioPath && (telemetry.raw["media-started"] as? Bool != true)
-        if master && !fallback && (fi != "off" || sr != "off" || sdrEDRHighlightBoost) && (hasMotionVideo || waitingForInitialParams) && !EnhancementInputReadiness.ready(
+        if master && !fallback && (fi != "off" || sr != "off" || (Self.sdrEDRHighlightBoostAvailable && sdrEDRHighlightBoost)) && (hasMotionVideo || waitingForInitialParams) && !EnhancementInputReadiness.ready(
             source: source, fps: number("container-fps"), started: telemetry.raw["media-started"] as? Bool == true) {
             if fi != "off" { fiStatus = "Waiting for video parameters" }
             if sr != "off" { srStatus = "Waiting for video parameters" }
