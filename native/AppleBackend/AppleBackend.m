@@ -105,26 +105,34 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "        cbCoeff = float3(-0.114572f, -0.385428f,  0.500000f);\n"
 "        crCoeff = float3( 0.500000f, -0.454153f, -0.045847f);\n"
 "    }\n"
-"    float yScale = params.is10Bit ? (56064.0f / 65535.0f) : (219.0f / 255.0f);\n"
-"    float yBias  = params.is10Bit ? (4096.0f / 65535.0f)  : (16.0f / 255.0f);\n"
-"    float yMin   = yBias;\n"
-"    float yMax   = params.is10Bit ? (60160.0f / 65535.0f) : (235.0f / 255.0f);\n"
-"    float uvScale = params.is10Bit ? (57344.0f / 65535.0f) : (224.0f / 255.0f);\n"
-"    float uvMid   = params.is10Bit ? (32768.0f / 65535.0f) : (128.0f / 255.0f);\n"
-"    float uvMin   = params.is10Bit ? (4096.0f / 65535.0f)  : (16.0f / 255.0f);\n"
-"    float uvMax   = params.is10Bit ? (61440.0f / 65535.0f) : (240.0f / 255.0f);\n"
-"    if (base.x < yW && base.y < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p00) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
-"    if (base.x + 1 < yW && base.y < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p10) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));\n"
-"    if (base.x < yW && base.y + 1 < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p01) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1));\n"
-"    if (base.x + 1 < yW && base.y + 1 < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p11) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));\n"
 "    float3 avg = 0.25f * (p00 + p10 + p01 + p11);\n"
-"    float cbOut = clamp(dot(cbCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
-"    float crOut = clamp(dot(crCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
-"    uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    if (params.is10Bit != 0u) {\n"
+"        if (base.x < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p00) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
+"        if (base.x + 1 < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p10) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));\n"
+"        if (base.x < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p01) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1));\n"
+"        if (base.x + 1 < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p11) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));\n"
+"        float cbOut = clamp(rint(512.0f + dot(cbCoeff, avg) * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);\n"
+"        float crOut = clamp(rint(512.0f + dot(crCoeff, avg) * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);\n"
+"        uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    } else {\n"
+"        const float yScale = 219.0f / 255.0f, yBias = 16.0f / 255.0f, yMin = 16.0f / 255.0f, yMax = 235.0f / 255.0f;\n"
+"        const float uvScale = 224.0f / 255.0f, uvMid = 128.0f / 255.0f, uvMin = 16.0f / 255.0f, uvMax = 240.0f / 255.0f;\n"
+"        if (base.x < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p00) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
+"        if (base.x + 1 < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p10) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));\n"
+"        if (base.x < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p01) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1));\n"
+"        if (base.x + 1 < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p11) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));\n"
+"        float cbOut = clamp(dot(cbCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
+"        float crOut = clamp(dot(crCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
+"        uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    }\n"
 "}\n"
 "\n"
 "struct FRCSplitParams {\n"
@@ -181,26 +189,34 @@ static NSString *const kFRCConvertShaderSource = @"\n"
 "        cbCoeff = float3(-0.114572f, -0.385428f,  0.500000f);\n"
 "        crCoeff = float3( 0.500000f, -0.454153f, -0.045847f);\n"
 "    }\n"
-"    float yScale = params.is10Bit ? (56064.0f / 65535.0f) : (219.0f / 255.0f);\n"
-"    float yBias  = params.is10Bit ? (4096.0f / 65535.0f)  : (16.0f / 255.0f);\n"
-"    float yMin   = yBias;\n"
-"    float yMax   = params.is10Bit ? (60160.0f / 65535.0f) : (235.0f / 255.0f);\n"
-"    float uvScale = params.is10Bit ? (57344.0f / 65535.0f) : (224.0f / 255.0f);\n"
-"    float uvMid   = params.is10Bit ? (32768.0f / 65535.0f) : (128.0f / 255.0f);\n"
-"    float uvMin   = params.is10Bit ? (4096.0f / 65535.0f)  : (16.0f / 255.0f);\n"
-"    float uvMax   = params.is10Bit ? (61440.0f / 65535.0f) : (240.0f / 255.0f);\n"
-"    if (base.x < yW && base.y < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p00) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
-"    if (base.x + 1 < yW && base.y < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p10) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));\n"
-"    if (base.x < yW && base.y + 1 < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p01) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1));\n"
-"    if (base.x + 1 < yW && base.y + 1 < yH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p11) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));\n"
 "    float3 avg = 0.25f * (p00 + p10 + p01 + p11);\n"
-"    float cbOut = clamp(dot(cbCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
-"    float crOut = clamp(dot(crCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
-"    uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    if (params.is10Bit != 0u) {\n"
+"        if (base.x < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p00) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
+"        if (base.x + 1 < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p10) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));\n"
+"        if (base.x < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p01) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1));\n"
+"        if (base.x + 1 < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p11) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));\n"
+"        float cbOut = clamp(rint(512.0f + dot(cbCoeff, avg) * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);\n"
+"        float crOut = clamp(rint(512.0f + dot(crCoeff, avg) * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);\n"
+"        uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    } else {\n"
+"        const float yScale = 219.0f / 255.0f, yBias = 16.0f / 255.0f, yMin = 16.0f / 255.0f, yMax = 235.0f / 255.0f;\n"
+"        const float uvScale = 224.0f / 255.0f, uvMid = 128.0f / 255.0f, uvMin = 16.0f / 255.0f, uvMax = 240.0f / 255.0f;\n"
+"        if (base.x < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p00) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
+"        if (base.x + 1 < yW && base.y < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p10) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));\n"
+"        if (base.x < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p01) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1));\n"
+"        if (base.x + 1 < yW && base.y + 1 < yH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p11) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));\n"
+"        float cbOut = clamp(dot(cbCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
+"        float crOut = clamp(dot(crCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
+"        uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    }\n"
 "}\n"
 "\n"
 "// Zero-lock GPU split copy for 8-bit/10-bit bi-planar NV12/P010 FI compare.\n"
@@ -644,29 +660,44 @@ static NSDictionary *withMetalCompatibility(NSDictionary *attrs) {
     return dict;
 }
 
+static BOOL p010HasHDRHints(CVPixelBufferRef buf) {
+    CFTypeRef trc = CVBufferCopyAttachment(buf, kCVImageBufferTransferFunctionKey, NULL);
+    BOOL isHDRTrc = trc && (CFEqual(trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
+                            CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_2100_HLG));
+    if (trc) CFRelease(trc);
+    if (isHDRTrc) return YES;
+    CFTypeRef prim = CVBufferCopyAttachment(buf, kCVImageBufferColorPrimariesKey, NULL);
+    BOOL isBT2020Prim = prim && CFEqual(prim, kCVImageBufferColorPrimaries_ITU_R_2020);
+    if (prim) CFRelease(prim);
+    return isBT2020Prim;
+}
+
 static uint32_t detectYCbCrMatrixCode(CVPixelBufferRef buf) {
     if (!buf) return 0;
     BOOL is10Bit = (CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
     CFTypeRef mat = CVBufferCopyAttachment(buf, kCVImageBufferYCbCrMatrixKey, NULL);
-    if (!mat) {
-        return is10Bit ? 2 : 0;
+    if (mat) {
+        uint32_t code = 0;
+        if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
+            code = 0;
+        } else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+            code = 1;
+        } else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+            code = 2;
+        } else if (is10Bit && p010HasHDRHints(buf)) {
+            code = 2;
+        }
+        CFRelease(mat);
+        return code;
     }
-    uint32_t code = is10Bit ? 2 : 0;
-    if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
-        code = 0;
-    } else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
-        code = 1;
-    } else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
-        code = 2;
-    }
-    CFRelease(mat);
-    return code;
+    return (is10Bit && p010HasHDRHints(buf)) ? 2u : 0u;
 }
 
 static uint32_t detectLeftChroma(CVPixelBufferRef buf) {
     if (!buf) return 0;
+    BOOL is10Bit = (CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
     CFTypeRef loc = CVBufferCopyAttachment(buf, kCVImageBufferChromaLocationTopFieldKey, NULL);
-    if (!loc) return 0;
+    if (!loc) return is10Bit ? 1u : 0u;
     uint32_t isLeft = CFEqual(loc, kCVImageBufferChromaLocation_Left) ? 1u : 0u;
     CFRelease(loc);
     return isLeft;
@@ -676,6 +707,23 @@ static void tagCenteredChroma(CVPixelBufferRef dst) {
     if (!dst) return;
     CVBufferSetAttachment(dst, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(dst, kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
+}
+
+static void stampResolvedMatrixIfMissing(CVPixelBufferRef dst, uint32_t matrixCode) {
+    if (!dst) return;
+    if (!CVBufferHasAttachment(dst, kCVImageBufferYCbCrMatrixKey)) {
+        CFStringRef mat = (matrixCode == 2u) ? kCVImageBufferYCbCrMatrix_ITU_R_2020
+                        : (matrixCode == 1u ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+        CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, mat, kCVAttachmentMode_ShouldPropagate);
+    }
+    if (!CVBufferHasAttachment(dst, kCVImageBufferColorPrimariesKey)) {
+        CFStringRef prim = (matrixCode == 2u) ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2;
+        CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, prim, kCVAttachmentMode_ShouldPropagate);
+    }
+    if (!CVBufferHasAttachment(dst, kCVImageBufferTransferFunctionKey)) {
+        CFStringRef trc = (matrixCode == 2u) ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2;
+        CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, trc, kCVAttachmentMode_ShouldPropagate);
+    }
 }
 
 static BOOL encodeYUVToTexture(AppleMetalBridge *bridge,
@@ -1521,6 +1569,7 @@ int iive_apple_process_fi_split(void *handle, CVPixelBufferRef current, CVPixelB
         engine.timingValid = YES;
         for (int i = 0; i < reqCount; i++) {
             CVBufferPropagateAttachments(current, nv12Outs[i]);
+            stampResolvedMatrixIfMissing(nv12Outs[i], matrixCode);
             tagCenteredChroma(nv12Outs[i]);
             outputs[i] = nv12Outs[i];
         }
@@ -1943,11 +1992,13 @@ int iive_apple_process_fi_metalfx(void *fi_handle, void *mfx_handle,
     engine.timingValid = YES;
     if (currOut && out_curr) {
         CVBufferPropagateAttachments(current, currOut);
+        stampResolvedMatrixIfMissing(currOut, matrixCode);
         tagCenteredChroma(currOut);
         *out_curr = currOut;
     }
     for (int i = 0; i < reqCount; i++) {
         CVBufferPropagateAttachments(current, srOuts[i]);
+        stampResolvedMatrixIfMissing(srOuts[i], matrixCode);
         tagCenteredChroma(srOuts[i]);
         outputs[i] = srOuts[i];
     }
@@ -2003,6 +2054,7 @@ CVPixelBufferRef iive_apple_process_split(void *handle, CVPixelBufferRef current
     }
     if (!ok) { CVPixelBufferRelease(output); return NULL; }
     CVBufferPropagateAttachments(current, output);
+    stampResolvedMatrixIfMissing(output, matrixCode);
     tagCenteredChroma(output);
     return output;
 }}

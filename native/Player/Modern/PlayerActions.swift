@@ -998,6 +998,12 @@ struct SavedExportPreset: Codable, Identifiable, Equatable {
 // MARK: - Live A-B / Split Comparison & Export Helpers
 
 extension PlayerModel {
+    private var canExportAnimeRestorationViaANE: Bool {
+        let rawW = Int((number("video-params/w") ?? 0).rounded())
+        let rawH = Int((number("video-params/h") ?? 0).rounded())
+        return !isDolbyVisionProfile8 && rawW >= 64 && rawW <= 1920 && rawH >= 64 && rawH <= 1080 && (sdr || hdrSRColorSupported)
+    }
+
     var exportableFilters: [String] {
         // Reuse the active enhancement filter chain, forcing split=0 and fallback=no so offline encoding never silently degrades.
         var result = activeAppliedFilters.map { filter -> String in
@@ -1017,13 +1023,21 @@ extension PlayerModel {
             return out
         }
         // Offline mpv --o encoding does not execute vo_gpu GLSL user shaders; map active GLSL SR/Anime shaders
-        // to their native Metal SR equivalent (and SDR old-anime color restore) so export matches preview.
+        // to their native Metal/ANE SR equivalent (and SDR old-anime color restore) so export matches preview.
         let hasNativeSR = result.contains { $0.contains("iive-fsrcnnx") || $0.contains("mode=sr") || $0.contains("mode=metalfx") || $0.contains("mode=animesr") || $0.contains(":sr=") }
         let normSR = PlayerEnhancementPlanner.normalizedSRMode(sr)
         if master && !activeAppliedShaders.isEmpty && !hasNativeSR {
             let dv8Arg = isDolbyVisionProfile8 ? ":dv8=yes" : ""
             switch normSR {
-            case "anime_fidelity", "anime_restoration", "anime_lineart", "fsrcnnx16":
+            case "anime_restoration", "anime_lineart":
+                if canExportAnimeRestorationViaANE {
+                    result.append("@iive-sr:iive-apple=mode=animesr:split=0.0:fallback=no")
+                } else if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
+                    result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
+                } else {
+                    result.append("@iive-sr:iive-apple=mode=metalfx:scale=2.0:split=0.0:fallback=no")
+                }
+            case "anime_fidelity", "fsrcnnx16":
                 if sdr || appleFIHDRSupported || isDolbyVisionProfile8 {
                     result.append("@iive-sr:iive-fsrcnnx=tier=quality:split=0.0\(dv8Arg):fallback=no")
                 } else {
@@ -1060,6 +1074,7 @@ extension PlayerModel {
             let normSR = PlayerEnhancementPlanner.normalizedSRMode(sr)
             if normSR != "off" {
                 let hasColorRestore = sdr && activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") })
+                let animeRestoreBackend = canExportAnimeRestorationViaANE ? "Anime Neural 2× ANE" : "FSRCNNX 16 Metal 2×"
                 switch normSR {
                 case "fsrcnnx_metal8": parts.append("FSRCNNX 8 Metal 2×")
                 case "fsrcnnx_metal16": parts.append("FSRCNNX 16 Metal 2×")
@@ -1067,8 +1082,8 @@ extension PlayerModel {
                 case "metalfx": parts.append("MetalFX Spatial")
                 case "anime_neural": parts.append("Anime Neural 2× ANE")
                 case "anime_fidelity": parts.append("Anime Fidelity → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
-                case "anime_restoration": parts.append("Anime Restore → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
-                case "anime_lineart": parts.append("Anime LineArt → FSRCNNX 16 Metal 2×" + (hasColorRestore ? " + Color" : ""))
+                case "anime_restoration": parts.append("Anime Restore → \(animeRestoreBackend)" + (hasColorRestore ? " + Color" : ""))
+                case "anime_lineart": parts.append("Anime LineArt → \(animeRestoreBackend)" + (hasColorRestore ? " + Color" : ""))
                 case "fsrcnnx16": parts.append("FSRCNNX 16 → Metal 2×")
                 case "fsrcnnx8": parts.append("FSRCNNX 8 → Metal 2×")
                 default: parts.append(normSR.uppercased())

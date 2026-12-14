@@ -12,10 +12,16 @@ kernel void fsrReadLuma(texture2d<half,access::read> y [[texture(0)]],
 // Fused 2x2-block output kernel: 1 thread per input pixel writes 4 luma + 1 chroma.
 // chromaParams: .x = input UV shift, .y = input scale (1.0 for 8-bit, 257/256 for P010),
 // .z = splitRatio in [0, 1], .w = origUV shift.
+static inline float fsrEncodeOut(float v, bool is10Bit) {
+    if (is10Bit) {
+        return clamp(rint(v * 1020.0f), 0.0f, 1023.0f) * (64.0f / 65535.0f);
+    }
+    return clamp(v, 0.0f, 1.0f);
+}
 kernel void fsrWriteNV12(device const half4 *subpixel [[buffer(0)]],
                          texture2d<half,access::sample> sourceUV [[texture(0)]],
-                         texture2d<half,access::write> y [[texture(1)]],
-                         texture2d<half,access::write> uv [[texture(2)]],
+                         texture2d<float,access::write> y [[texture(1)]],
+                         texture2d<float,access::write> uv [[texture(2)]],
                          texture2d<half,access::sample> origY [[texture(3)]],
                          texture2d<half,access::sample> origUV [[texture(4)]],
                          texture2d<half,access::sample> sourceY [[texture(5)]],
@@ -69,10 +75,11 @@ kernel void fsrWriteNV12(device const half4 *subpixel [[buffer(0)]],
             y11 = half(clamp(float(origY.sample(s, float2(u1, v1)).r) * chromaParams.y, 0.0f, 1.0f));
         }
     }
-    y.write(half4(y00, 0, 0, 1), uint2(base.x,     base.y));
-    y.write(half4(y01, 0, 0, 1), uint2(base.x,     base.y + 1));
-    y.write(half4(y10, 0, 0, 1), uint2(base.x + 1, base.y));
-    y.write(half4(y11, 0, 0, 1), uint2(base.x + 1, base.y + 1));
+    bool is10Bit = (chromaParams.y > 1.001f);
+    y.write(float4(fsrEncodeOut(float(y00), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x,     base.y));
+    y.write(float4(fsrEncodeOut(float(y01), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x,     base.y + 1));
+    y.write(float4(fsrEncodeOut(float(y10), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));
+    y.write(float4(fsrEncodeOut(float(y11), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));
     float2 pos = blockCenter;
     bool useOrigUV = (splitRatio > 0.0f && pos.x < splitRatio);
     float2 chroma;
@@ -111,5 +118,5 @@ kernel void fsrWriteNV12(device const half4 *subpixel [[buffer(0)]],
         float2 maxC = max(cC, max(max(cL, cR), max(cT, cB)));
         chroma = clamp(cPred, minC, maxC);
     }
-    uv.write(half4(half2(chroma), 0, 1), gid);
+    uv.write(float4(fsrEncodeOut(chroma.x, is10Bit), fsrEncodeOut(chroma.y, is10Bit), 0.0f, 1.0f), gid);
 }

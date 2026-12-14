@@ -270,10 +270,16 @@ public final class FSRCNNXModel {
         // Fused 2x2-block output kernel: 1 thread per input pixel writes 4 luma + 1 chroma.
         // chromaParams: .x = input UV shift, .y = input scale (1.0 for 8-bit, 257/256 for P010),
         // .z = splitRatio in [0, 1], .w = origUV shift.
+        static inline float fsrEncodeOut(float v, bool is10Bit) {
+            if (is10Bit) {
+                return clamp(rint(v * 1020.0f), 0.0f, 1023.0f) * (64.0f / 65535.0f);
+            }
+            return clamp(v, 0.0f, 1.0f);
+        }
         kernel void fsrWriteNV12(device const half4 *subpixel [[buffer(0)]],
                                  texture2d<half,access::sample> sourceUV [[texture(0)]],
-                                 texture2d<half,access::write> y [[texture(1)]],
-                                 texture2d<half,access::write> uv [[texture(2)]],
+                                 texture2d<float,access::write> y [[texture(1)]],
+                                 texture2d<float,access::write> uv [[texture(2)]],
                                  texture2d<half,access::sample> origY [[texture(3)]],
                                  texture2d<half,access::sample> origUV [[texture(4)]],
                                  texture2d<half,access::sample> sourceY [[texture(5)]],
@@ -324,10 +330,11 @@ public final class FSRCNNXModel {
                     y11 = half(clamp(float(origY.sample(s, float2(u1, v1)).r) * chromaParams.y, 0.0f, 1.0f));
                 }
             }
-            y.write(half4(y00, 0, 0, 1), uint2(base.x,     base.y));
-            y.write(half4(y01, 0, 0, 1), uint2(base.x,     base.y + 1));
-            y.write(half4(y10, 0, 0, 1), uint2(base.x + 1, base.y));
-            y.write(half4(y11, 0, 0, 1), uint2(base.x + 1, base.y + 1));
+            bool is10Bit = (chromaParams.y > 1.001f);
+            y.write(float4(fsrEncodeOut(float(y00), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x,     base.y));
+            y.write(float4(fsrEncodeOut(float(y01), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x,     base.y + 1));
+            y.write(float4(fsrEncodeOut(float(y10), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y));
+            y.write(float4(fsrEncodeOut(float(y11), is10Bit), 0.0f, 0.0f, 1.0f), uint2(base.x + 1, base.y + 1));
             float2 pos = blockCenter;
             bool useOrigUV = (splitRatio > 0.0f && pos.x < splitRatio);
             float2 chroma;
@@ -364,7 +371,7 @@ public final class FSRCNNXModel {
                 float2 maxC = max(cC, max(max(cL, cR), max(cT, cB)));
                 chroma = clamp(cPred, minC, maxC);
             }
-            uv.write(half4(half2(chroma), 0, 1), gid);
+            uv.write(float4(fsrEncodeOut(chroma.x, is10Bit), fsrEncodeOut(chroma.y, is10Bit), 0.0f, 1.0f), gid);
         }
         """
         (readLuma, writeNV12) = try FSRKernelCache.pipelines(device: device, source: shaderSource, fallback: Self.locateMetallib())
@@ -614,12 +621,12 @@ public final class FSRCNNXModel {
                 write.setTexture(origUVPair?.1 ?? uv.1, index: 4)
                 write.setTexture(y.1, index: 5)
                 let frameLeft: Bool = chromaLeft || {
-                    guard let loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, nil) else { return false }
+                    guard let loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, nil) else { return isTenBit }
                     return CFEqual(loc, kCVImageBufferChromaLocation_Left)
                 }()
                 let origFrameLeft: Bool = if let orig = origForFrame, origYPair != nil {
                     originalChromaLeft || {
-                        guard let loc = CVBufferCopyAttachment(orig, kCVImageBufferChromaLocationTopFieldKey, nil) else { return false }
+                        guard let loc = CVBufferCopyAttachment(orig, kCVImageBufferChromaLocationTopFieldKey, nil) else { return isTenBit }
                         return CFEqual(loc, kCVImageBufferChromaLocation_Left)
                     }()
                 } else {
@@ -659,6 +666,17 @@ public final class FSRCNNXModel {
         for item in pending {
             CVBufferRemoveAllAttachments(item.dst)
             CVBufferPropagateAttachments(item.src, item.dst)
+            if CVPixelBufferGetPixelFormatType(item.dst) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+               !CVBufferHasAttachment(item.dst, kCVImageBufferYCbCrMatrixKey) {
+                let trc = CVBufferCopyAttachment(item.dst, kCVImageBufferTransferFunctionKey, nil) as? String
+                let prim = CVBufferCopyAttachment(item.dst, kCVImageBufferColorPrimariesKey, nil) as? String
+                let isHDR = (trc == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
+                         || (trc == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+                         || (prim == kCVImageBufferColorPrimaries_ITU_R_2020 as String)
+                CVBufferSetAttachment(item.dst, kCVImageBufferYCbCrMatrixKey,
+                                      isHDR ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                                      .shouldPropagate)
+            }
             CVBufferSetAttachment(item.dst, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, .shouldPropagate)
             CVBufferSetAttachment(item.dst, kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocation_Center, .shouldPropagate)
             results.append(item.dst)

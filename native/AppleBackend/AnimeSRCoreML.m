@@ -211,18 +211,32 @@ static NSString *const kAnimeSRMetalSource = @"\n"
 "        p01 = clamp(p01 - lumaBias, 0.0f, 1.0f);\n"
 "        p11 = clamp(p11 - lumaBias, 0.0f, 1.0f);\n"
 "    }\n"
-"    if (base.x < p.outW && base.y < p.outH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p00) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
-"    if (base.x + 1u < p.outW && base.y < p.outH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p10) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1u, base.y));\n"
-"    if (base.x < p.outW && base.y + 1u < p.outH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p01) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1u));\n"
-"    if (base.x + 1u < p.outW && base.y + 1u < p.outH)\n"
-"        yTex.write(float4(clamp(dot(yCoeff, p11) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1u, base.y + 1u));\n"
 "    float3 avg = 0.25f * (p00 + p10 + p01 + p11);\n"
-"    float cbOut = clamp(dot(cbCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
-"    float crOut = clamp(dot(crCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
-"    uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    if (p.is10Bit != 0u) {\n"
+"        if (base.x < p.outW && base.y < p.outH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p00) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
+"        if (base.x + 1u < p.outW && base.y < p.outH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p10) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x + 1u, base.y));\n"
+"        if (base.x < p.outW && base.y + 1u < p.outH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p01) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1u));\n"
+"        if (base.x + 1u < p.outW && base.y + 1u < p.outH)\n"
+"            yTex.write(float4(clamp(rint(64.0f + dot(yCoeff, p11) * 876.0f), 64.0f, 940.0f) * (64.0f / 65535.0f), 0.0f, 0.0f, 1.0f), uint2(base.x + 1u, base.y + 1u));\n"
+"        float cbOut = clamp(rint(512.0f + dot(cbCoeff, avg) * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);\n"
+"        float crOut = clamp(rint(512.0f + dot(crCoeff, avg) * 896.0f), 64.0f, 960.0f) * (64.0f / 65535.0f);\n"
+"        uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    } else {\n"
+"        if (base.x < p.outW && base.y < p.outH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p00) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y));\n"
+"        if (base.x + 1u < p.outW && base.y < p.outH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p10) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1u, base.y));\n"
+"        if (base.x < p.outW && base.y + 1u < p.outH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p01) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x, base.y + 1u));\n"
+"        if (base.x + 1u < p.outW && base.y + 1u < p.outH)\n"
+"            yTex.write(float4(clamp(dot(yCoeff, p11) * yScale + yBias, yMin, yMax), 0.0f, 0.0f, 1.0f), uint2(base.x + 1u, base.y + 1u));\n"
+"        float cbOut = clamp(dot(cbCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
+"        float crOut = clamp(dot(crCoeff, avg) * uvScale + uvMid, uvMin, uvMax);\n"
+"        uvTex.write(float4(cbOut, crOut, 0.0f, 1.0f), gid);\n"
+"    }\n"
 "}\n";
 
 typedef struct {
@@ -524,23 +538,39 @@ static NSDictionary *makeAnimeSRYUVAttrs(int w, int h, BOOL is10Bit) {
     };
 }
 
+static BOOL animeSRP010HasHDRHints(CVPixelBufferRef buf) {
+    CFTypeRef trc = CVBufferCopyAttachment(buf, kCVImageBufferTransferFunctionKey, NULL);
+    BOOL isHDRTrc = trc && (CFEqual(trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) ||
+                            CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_2100_HLG));
+    if (trc) CFRelease(trc);
+    if (isHDRTrc) return YES;
+    CFTypeRef prim = CVBufferCopyAttachment(buf, kCVImageBufferColorPrimariesKey, NULL);
+    BOOL isBT2020Prim = prim && CFEqual(prim, kCVImageBufferColorPrimaries_ITU_R_2020);
+    if (prim) CFRelease(prim);
+    return isBT2020Prim;
+}
+
 static uint32_t detectAnimeSRMatrixCode(CVPixelBufferRef buf) {
     if (!buf) return 0;
     BOOL is10Bit = (CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
     CFTypeRef mat = CVBufferCopyAttachment(buf, kCVImageBufferYCbCrMatrixKey, NULL);
-    if (!mat) return is10Bit ? 2u : 0u;
-    uint32_t code = is10Bit ? 2u : 0u;
-    if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) code = 0u;
-    else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) code = 1u;
-    else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_2020)) code = 2u;
-    CFRelease(mat);
-    return code;
+    if (mat) {
+        uint32_t code = 0u;
+        if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) code = 0u;
+        else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) code = 1u;
+        else if (CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_2020)) code = 2u;
+        else if (is10Bit && animeSRP010HasHDRHints(buf)) code = 2u;
+        CFRelease(mat);
+        return code;
+    }
+    return (is10Bit && animeSRP010HasHDRHints(buf)) ? 2u : 0u;
 }
 
 static uint32_t detectAnimeSRLeftChroma(CVPixelBufferRef buf) {
     if (!buf) return 0u;
+    BOOL is10Bit = (CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
     CFTypeRef loc = CVBufferCopyAttachment(buf, kCVImageBufferChromaLocationTopFieldKey, NULL);
-    if (!loc) return 0u;
+    if (!loc) return is10Bit ? 1u : 0u;
     uint32_t isLeft = CFEqual(loc, kCVImageBufferChromaLocation_Left) ? 1u : 0u;
     CFRelease(loc);
     return isLeft;
@@ -684,20 +714,10 @@ void *iive_animesr_try_acquire(int width, int height, int is_10bit, const char *
         });
         dispatch_async(warmQueue, ^{
             @autoreleasepool {
+                // iive_animesr_create already runs the 1-shot dummy warmup prediction to compile the ANE plan.
                 void *handle = iive_animesr_create(width, height, is_10bit, pathCopy ? pathCopy.UTF8String : NULL);
                 if (handle) {
-                    // Run 1 dummy inference off the playback thread so ANE compiles the static bucket plan cleanly.
-                    AnimeSREngine *eng = (__bridge AnimeSREngine *)handle;
-                    memset(eng.inBuffer.contents, 0, eng.inBuffer.length);
-                    NSError *warmErr = nil;
-                    id<MLFeatureProvider> res = [eng.model predictionFromFeatures:eng.inputProvider options:eng.predOptions error:&warmErr];
-                    if (res) {
-                        iive_animesr_destroy(handle);
-                    } else {
-                        NSLog(@"IIVE AnimeSR warmup inference failed: %@", warmErr);
-                        CFBridgingRelease(handle);
-                        @synchronized(failed) { [failed addObject:key]; }
-                    }
+                    iive_animesr_destroy(handle);
                 } else {
                     @synchronized(failed) { [failed addObject:key]; }
                 }
@@ -852,6 +872,19 @@ CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef curre
     }
 
     CVBufferPropagateAttachments(current, output);
+    if (!CVBufferHasAttachment(output, kCVImageBufferYCbCrMatrixKey)) {
+        CFStringRef mat = (matrixCode == 2u) ? kCVImageBufferYCbCrMatrix_ITU_R_2020
+                        : (matrixCode == 1u ? kCVImageBufferYCbCrMatrix_ITU_R_601_4 : kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+        CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, mat, kCVAttachmentMode_ShouldPropagate);
+    }
+    if (!CVBufferHasAttachment(output, kCVImageBufferColorPrimariesKey)) {
+        CFStringRef prim = (matrixCode == 2u) ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2;
+        CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, prim, kCVAttachmentMode_ShouldPropagate);
+    }
+    if (!CVBufferHasAttachment(output, kCVImageBufferTransferFunctionKey)) {
+        CFStringRef trc = (matrixCode == 2u) ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2;
+        CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, trc, kCVAttachmentMode_ShouldPropagate);
+    }
     CVBufferSetAttachment(output, kCVImageBufferChromaLocationTopFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(output, kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocation_Center, kCVAttachmentMode_ShouldPropagate);
     return output;

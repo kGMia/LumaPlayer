@@ -1255,6 +1255,287 @@ static void test_animesr_720p_benchmark(void) {
     CVPixelBufferRelease(src);
 }
 
+// Phase 20: verify untagged VideoToolbox 10-bit SDR P010 (zero YCbCrMatrix/Primaries/Transfer/ChromaLocation
+// attachments, BT.709 coefficients, left-sited chroma) across Apple FRC, MetalFX, FSRCNNX8, RIFE, and AnimeSR-ANE:
+//   - Defaults matrix to BT.709 (not BT.2020) and stamps YCbCrMatrix = ITU_R_709_2
+//   - Defaults chroma siting to Left and preserves centered output edge alignment
+//   - Quantizes P010 writeback to exact 10-bit codes (low 6 bits strictly 0)
+static CVPixelBufferRef make_bt709_p010_buffer(int w, int h, int shiftX, BOOL leftSited, BOOL stripAttachments) {
+    OSType fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    NSDictionary *attrs = @{
+        (NSString *)kCVPixelBufferWidthKey: @(w),
+        (NSString *)kCVPixelBufferHeightKey: @(h),
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(fmt),
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    CVPixelBufferRef pb = NULL;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, w, h, fmt, (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess || !pb) {
+        return NULL;
+    }
+    CVPixelBufferLockBaseAddress(pb, 0);
+    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    int uvW = w / 2, uvH = h / 2;
+    const double kr = 0.212600, kg = 0.715200, kb = 0.072200;
+    const double cbScale = 0.5 / (1.0 - kb);
+    const double crScale = 0.5 / (1.0 - kr);
+    uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    for (int by = 0; by < uvH; by++) {
+        for (int bx = 0; bx < uvW; bx++) {
+            double cbAcc = 0.0, crAcc = 0.0;
+            for (int dy = 0; dy < 2; dy++) {
+                int y = by * 2 + dy;
+                double gy = (double)y / (double)(h - 1);
+                for (int dx = 0; dx < 2; dx++) {
+                    int x = bx * 2 + dx;
+                    int sx = (x + shiftX + w) % w;
+                    double gx = (double)sx / (double)(w - 1);
+                    BOOL inside = (sx >= w / 4 && sx < (3 * w) / 4);
+                    BOOL midBand = (by >= uvH / 4 && by < (3 * uvH) / 4);
+                    double r = (inside ? 0.22 : 0.30) + 0.24 * gx + (midBand ? 0.04 : 0.0);
+                    double g = (inside ? 0.46 : 0.22) + 0.22 * gx + 0.14 * gy;
+                    double b = (inside ? 0.62 : 0.16) + 0.20 * gx;
+                    double yLin = kr * r + kg * g + kb * b;
+                    cbAcc += (b - yLin) * cbScale;
+                    crAcc += (r - yLin) * crScale;
+                    int cY = (int)llround(64.0 + fmin(1.0, fmax(0.0, yLin)) * 876.0);
+                    ((uint16_t *)(yBase + y * yStride))[x] = (uint16_t)(cY << 6);
+                }
+            }
+            double cbAvg = fmin(0.5, fmax(-0.5, 0.25 * cbAcc));
+            double crAvg = fmin(0.5, fmax(-0.5, 0.25 * crAcc));
+            uint16_t *uvRow = (uint16_t *)(uvBase + by * uvStride);
+            uvRow[bx * 2]     = (uint16_t)((int)llround(512.0 + cbAvg * 896.0) << 6);
+            uvRow[bx * 2 + 1] = (uint16_t)((int)llround(512.0 + crAvg * 896.0) << 6);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    if (leftSited) {
+        convert_buffer_to_left_sited(pb, YES);
+    }
+    if (stripAttachments) {
+        CVBufferRemoveAllAttachments(pb);
+    } else {
+        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
+                              leftSited ? kCVImageBufferChromaLocation_Left : kCVImageBufferChromaLocation_Center,
+                              kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey,
+                              leftSited ? kCVImageBufferChromaLocation_Left : kCVImageBufferChromaLocation_Center,
+                              kCVAttachmentMode_ShouldPropagate);
+    }
+    return pb;
+}
+
+static BOOL check_p010_low6_zero(CVPixelBufferRef pb) {
+    if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) return NO;
+    int w = (int)CVPixelBufferGetWidth(pb);
+    int h = (int)CVPixelBufferGetHeight(pb);
+    int uvW = (int)CVPixelBufferGetWidthOfPlane(pb, 1);
+    int uvH = (int)CVPixelBufferGetHeightOfPlane(pb, 1);
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    size_t yS = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    size_t uvS = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    const uint8_t *yB = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    const uint8_t *uvB = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    BOOL ok = YES;
+    for (int y = 0; y < h && ok; y++) {
+        const uint16_t *row = (const uint16_t *)(yB + y * yS);
+        for (int x = 0; x < w; x++) {
+            if ((row[x] & 0x3F) != 0) { ok = NO; break; }
+        }
+    }
+    for (int y = 0; y < uvH && ok; y++) {
+        const uint16_t *row = (const uint16_t *)(uvB + y * uvS);
+        for (int x = 0; x < uvW * 2; x++) {
+            if ((row[x] & 0x3F) != 0) { ok = NO; break; }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return ok;
+}
+
+static BOOL has_bt709_matrix_tag(CVPixelBufferRef pb) {
+    if (!pb) return NO;
+    CFTypeRef mat = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+    BOOL ok = (mat != NULL && CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    if (mat) CFRelease(mat);
+    return ok;
+}
+
+static void test_untagged_sdr_p010(void) {
+    int w = 160, h = 90;
+    CVPixelBufferRef refCentered = make_bt709_p010_buffer(w, h, 0, NO, NO);
+    CVPixelBufferRef untagged = make_bt709_p010_buffer(w, h, 0, YES, YES);
+    if (!refCentered || !untagged) {
+        if (refCentered) CVPixelBufferRelease(refCentered);
+        if (untagged) CVPixelBufferRelease(untagged);
+        check_cond(NO, "Untagged SDR-P010 alloc", "null buffer");
+        return;
+    }
+    char detail[180];
+
+    // 1. Apple FRC
+    void *fiEng = iive_apple_create_fi_hdr(w, h, 2, 1, 1);
+    if (fiEng) {
+        CVPixelBufferRef out = NULL;
+        int got = iive_apple_process_fi_split(fiEng, untagged, untagged, 1.0 / 24.0, 0.0, true, 0.0f, &out, 1);
+        if (got == 1 && out) {
+            DiffMetrics m = compare_region(refCentered, out, 0, w, 4);
+            double shift = measure_chroma_edge_shift(out);
+            BOOL mat709 = has_bt709_matrix_tag(out);
+            BOOL low6 = check_p010_low6_zero(out);
+            snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx bt709=%d low6=%d",
+                     m.psnrY, m.psnrUV, shift, mat709 ? 1 : 0, low6 ? 1 : 0);
+            check_cond(m.psnrY > 42.0 && m.psnrUV > 40.0 && shift < 0.25 && mat709 && low6,
+                       "Untagged P010 AppleFI FRC BT.709/low6", detail);
+            CVPixelBufferRelease(out);
+        } else {
+            check_cond(NO, "Untagged P010 AppleFI FRC output", "got != 1");
+        }
+        iive_apple_destroy(fiEng);
+    } else {
+        check_cond(NO, "Untagged P010 AppleFI FRC create", "null");
+    }
+
+    // 2. MetalFX
+    void *mfxEng = iive_apple_create_metalfx(w, h, 2.0f, 1);
+    if (mfxEng) {
+        CVPixelBufferRef out = iive_apple_process_split(mfxEng, untagged, 0.0f);
+        if (out) {
+            double shift = measure_chroma_edge_shift(out);
+            BOOL mat709 = has_bt709_matrix_tag(out);
+            BOOL low6 = check_p010_low6_zero(out);
+            snprintf(detail, sizeof(detail), "uvShift=%.3fpx bt709=%d low6=%d",
+                     shift, mat709 ? 1 : 0, low6 ? 1 : 0);
+            check_cond(shift < 0.25 && mat709 && low6,
+                       "Untagged P010 MetalFX BT.709/low6", detail);
+            CVPixelBufferRelease(out);
+        } else {
+            check_cond(NO, "Untagged P010 MetalFX output", "null");
+        }
+        iive_apple_destroy(mfxEng);
+    } else {
+        check_cond(NO, "Untagged P010 MetalFX create", "null");
+    }
+
+    // 3. FSRCNNX8
+    void *fsrEng = iive_fsr_create(w, h, 8);
+    if (fsrEng) {
+        CVPixelBufferRef out = (CVPixelBufferRef)iive_fsr_process_split(fsrEng, untagged, 0, 0.0f);
+        if (out) {
+            double shift = measure_chroma_edge_shift(out);
+            BOOL mat709 = has_bt709_matrix_tag(out);
+            BOOL low6 = check_p010_low6_zero(out);
+            snprintf(detail, sizeof(detail), "uvShift=%.3fpx bt709=%d low6=%d",
+                     shift, mat709 ? 1 : 0, low6 ? 1 : 0);
+            check_cond(shift < 0.25 && mat709 && low6,
+                       "Untagged P010 FSRCNNX8 BT.709/low6", detail);
+            CVPixelBufferRelease(out);
+        } else {
+            check_cond(NO, "Untagged P010 FSRCNNX8 output", "null");
+        }
+        iive_fsr_destroy(fsrEng);
+    } else {
+        check_cond(NO, "Untagged P010 FSRCNNX8 create", "null");
+    }
+
+    // 4. RIFE
+    {
+        int rw = 320, rh = 180;
+        CVPixelBufferRef rRef = make_bt709_p010_buffer(rw, rh, 0, NO, NO);
+        CVPixelBufferRef rA = make_bt709_p010_buffer(rw, rh, 0, YES, YES);
+        CVPixelBufferRef rA2 = make_bt709_p010_buffer(rw, rh, 0, YES, NO);
+        if (rA2) {
+            // Perturb localized right-side interior patch [3w/4, 7w/8) so GPU inference runs.
+            CVPixelBufferLockBaseAddress(rA2, 0);
+            size_t yS = CVPixelBufferGetBytesPerRowOfPlane(rA2, 0);
+            uint8_t *yB = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(rA2, 0);
+            for (int y = rh / 4; y < (rh * 3) / 4; y++) {
+                uint16_t *row = (uint16_t *)(yB + y * yS);
+                for (int x = (rw * 3) / 4; x < (rw * 7) / 8; x++) {
+                    int c10 = (int)(row[x] >> 6) + (((y / 4) & 1) ? 112 : -112);
+                    c10 = c10 < 64 ? 64 : (c10 > 940 ? 940 : c10);
+                    row[x] = (uint16_t)(c10 << 6);
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(rA2, 0);
+            CVBufferRemoveAllAttachments(rA2);
+        }
+        if (rRef && rA && rA2) {
+            int32_t rErr = 0;
+            void *rStream = iive_stream_create_cancellable_ex(rw, rh, 48, 2, 0 /* fast */, 0, NULL, NULL, &rErr);
+            if (rStream) {
+                double rPts = 0; int32_t rSynth = 0; void *rp = NULL;
+                iive_stream_push_preroll_sig_split(rStream, rA, 0.0, 0, NULL, 0, 0.0f);
+                while ((rp = iive_stream_pop(rStream, &rPts, &rSynth)) != NULL) iive_rife_release_frame(rp);
+                iive_stream_push_preroll_sig_split(rStream, rA2, 1.0 / 24.0, 0, NULL, 0, 0.0f);
+                CVPixelBufferRef rOut = NULL;
+                while ((rp = iive_stream_pop(rStream, &rPts, &rSynth)) != NULL) {
+                    if (rSynth && !rOut) rOut = (CVPixelBufferRef)rp;
+                    else iive_rife_release_frame(rp);
+                }
+                if (rOut) {
+                    DiffMetrics rm = compare_region(rRef, rOut, 0, (rw * 3) / 4 - 16, 4);
+                    double rShift = measure_chroma_edge_shift(rOut);
+                    BOOL mat709 = has_bt709_matrix_tag(rOut);
+                    BOOL low6 = check_p010_low6_zero(rOut);
+                    snprintf(detail, sizeof(detail), "Y=%.2fdB UV=%.2fdB uvShift=%.3fpx bt709=%d low6=%d",
+                             rm.psnrY, rm.psnrUV, rShift, mat709 ? 1 : 0, low6 ? 1 : 0);
+                    check_cond(rm.psnrY > 42.0 && rm.psnrUV > 40.0 && rShift < 0.25 && mat709 && low6,
+                               "Untagged P010 RIFE BT.709/low6", detail);
+                    iive_rife_release_frame(rOut);
+                } else {
+                    check_cond(NO, "Untagged P010 RIFE output", "no synthesized frame");
+                }
+                iive_stream_destroy(rStream);
+            } else {
+                snprintf(detail, sizeof(detail), "err=%d", rErr);
+                check_cond(NO, "Untagged P010 RIFE create", detail);
+            }
+        }
+        if (rRef) CVPixelBufferRelease(rRef);
+        if (rA) CVPixelBufferRelease(rA);
+        if (rA2) CVPixelBufferRelease(rA2);
+    }
+
+    // 5. AnimeSR-ANE
+    {
+        int aw = 320, ah = 180;
+        CVPixelBufferRef aSrc = make_bt709_p010_buffer(aw, ah, 0, YES, YES);
+        void *aEng = iive_animesr_create(aw, ah, 1, NULL);
+        if (aSrc && aEng) {
+            CVPixelBufferRef out = iive_animesr_process_split(aEng, aSrc, 0.0f);
+            if (out) {
+                int outW = (int)CVPixelBufferGetWidth(out);
+                int outH = (int)CVPixelBufferGetHeight(out);
+                double shift = measure_chroma_edge_shift(out);
+                double dY = measure_mean_luma_norm(out) - measure_mean_luma_norm(aSrc);
+                BOOL mat709 = has_bt709_matrix_tag(out);
+                BOOL low6 = check_p010_low6_zero(out);
+                snprintf(detail, sizeof(detail), "%dx%d uvShift=%.3fpx dY=%+.4f bt709=%d low6=%d",
+                         outW, outH, shift, dY, mat709 ? 1 : 0, low6 ? 1 : 0);
+                check_cond(outW == aw * 2 && outH == ah * 2 && shift < 0.35 && fabs(dY) < 0.012 && mat709 && low6,
+                           "Untagged P010 AnimeSR-ANE BT.709/low6", detail);
+                CVPixelBufferRelease(out);
+            } else {
+                check_cond(NO, "Untagged P010 AnimeSR-ANE output", "null");
+            }
+        } else {
+            check_cond(NO, "Untagged P010 AnimeSR-ANE create", "null");
+        }
+        if (aEng) iive_animesr_destroy(aEng);
+        if (aSrc) CVPixelBufferRelease(aSrc);
+    }
+
+    CVPixelBufferRelease(refCentered);
+    CVPixelBufferRelease(untagged);
+}
+
 int main(void) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -1275,6 +1556,7 @@ int main(void) {
         test_fused_fi_metalfx(YES);
         test_fused_fi_fsrcnnx(YES);
         test_sdr_p010_bt709();
+        test_untagged_sdr_p010();
         test_animesr_coreml(NO);
         test_animesr_coreml(YES);
         test_animesr_720p_benchmark();
