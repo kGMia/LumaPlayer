@@ -6,9 +6,9 @@
 #import "IIVEApple.h"
 
 // Quality-first Vintage Anime 2x Neural Super-Resolution & Restoration (SPAN FP16 on Core ML / ANE).
-// Uses unified-memory MTLBuffer-backed MLMultiArray (zero-copy Metal <-> Core ML),
-// edge-clamped bucket padding for static ANE execution plans, and fused 2x2 NV12/P010 output
-// with live A/B split-screen comparison.
+// Uses IOSurface-backed CVPixelBuffer MLMultiArray + persistent CVMetalTexture (true zero-copy
+// Metal <-> Core ML / ANE), edge-clamped bucket padding for static ANE execution plans, and fused
+// 2x2 NV12/P010 output with live A/B split-screen comparison.
 
 static NSString *const kAnimeSRMetalSource = @"\n"
 "#include <metal_stdlib>\n"
@@ -25,12 +25,13 @@ static NSString *const kAnimeSRMetalSource = @"\n"
 "    uint _pad;\n"
 "};\n"
 "\n"
-"// Reads NV12/P010 with exact center/left chroma siting and writes edge-clamped planar FP16 RGB [1,3,dstH,dstW].\n"
+"// Reads NV12/P010 with exact center/left chroma siting and writes edge-clamped planar FP16 RGB\n"
+"// directly into an IOSurface-backed R16Float texture of size (dstW, 3 * dstH) for zero-copy ANE input.\n"
 "kernel void nv12ToPlanarHalfPadded(\n"
 "    texture2d<float, access::read> yTex [[texture(0)]],\n"
 "    texture2d<float, access::sample> uvTex [[texture(1)]],\n"
-"    device half *outRGB [[buffer(0)]],\n"
-"    constant AnimeSRInParams &p [[buffer(1)]],\n"
+"    texture2d<float, access::write> outRGB [[texture(2)]],\n"
+"    constant AnimeSRInParams &p [[buffer(0)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
 "    if (gid.x >= p.dstW || gid.y >= p.dstH) return;\n"
 "    constexpr sampler uvLin(coord::pixel, address::clamp_to_edge, filter::linear);\n"
@@ -59,18 +60,16 @@ static NSString *const kAnimeSRMetalSource = @"\n"
 "        dg = -0.187324f * cb - 0.468124f * cr;\n"
 "        db =  1.855600f * cb;\n"
 "    }\n"
-"    uint plane = p.dstW * p.dstH;\n"
-"    uint idx = gid.y * p.dstW + gid.x;\n"
-"    outRGB[idx]             = half(clamp(y + dr, 0.0f, 1.0f));\n"
-"    outRGB[plane + idx]     = half(clamp(y + dg, 0.0f, 1.0f));\n"
-"    outRGB[2u * plane + idx]= half(clamp(y + db, 0.0f, 1.0f));\n"
+"    outRGB.write(float4(clamp(y + dr, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f), uint2(gid.x, gid.y));\n"
+"    outRGB.write(float4(clamp(y + dg, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f), uint2(gid.x, p.dstH + gid.y));\n"
+"    outRGB.write(float4(clamp(y + db, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f), uint2(gid.x, 2u * p.dstH + gid.y));\n"
 "}\n"
 "\n"
 "struct AnimeSROutParams {\n"
-"    uint outW;      // cropped 2x output width (srcW * 2)\n"
-"    uint outH;      // cropped 2x output height (srcH * 2)\n"
-"    uint strideW;   // padded 2x bucket width (bucketW * 2)\n"
-"    uint planeSize; // strideW * bucketH * 2\n"
+"    uint outW;       // cropped 2x output width (srcW * 2)\n"
+"    uint outH;       // cropped 2x output height (srcH * 2)\n"
+"    uint bucketOutH; // padded 2x bucket height (bucketH * 2)\n"
+"    uint _pad;\n"
 "    uint matrixCode;\n"
 "    uint is10Bit;\n"
 "    uint leftChroma;\n"
@@ -111,37 +110,44 @@ static NSString *const kAnimeSRMetalSource = @"\n"
 "    return clamp(float3(y + dr, y + dg, y + db), 0.0f, 1.0f);\n"
 "}\n"
 "\n"
-"static inline float3 readPlanarRGB(device const half *buf, uint px, uint py, constant AnimeSROutParams &p) {\n"
-"    uint idx = py * p.strideW + px;\n"
-"    return clamp(float3(float(buf[idx]), float(buf[p.planeSize + idx]), float(buf[2u * p.planeSize + idx])), 0.0f, 1.0f);\n"
+"static inline float3 readPlanarRGB(texture2d<float, access::sample> tex, uint px, uint py, constant AnimeSROutParams &p) {\n"
+"    float r = tex.read(uint2(px, py)).r;\n"
+"    float g = tex.read(uint2(px, p.bucketOutH + py)).r;\n"
+"    float b = tex.read(uint2(px, 2u * p.bucketOutH + py)).r;\n"
+"    return clamp(float3(r, g, b), 0.0f, 1.0f);\n"
 "}\n"
 "\n"
-"static inline float sampleSRBlockLuma(device const half *buf, uint sx, uint sy, float3 yCoeff, constant AnimeSROutParams &p) {\n"
-"    uint bx0 = min(sx << 1, p.outW - 1u);\n"
-"    uint bx1 = min(bx0 + 1u, p.outW - 1u);\n"
-"    uint by0 = min(sy << 1, p.outH - 1u);\n"
-"    uint by1 = min(by0 + 1u, p.outH - 1u);\n"
-"    float3 s = readPlanarRGB(buf, bx0, by0, p) + readPlanarRGB(buf, bx1, by0, p)\n"
-"             + readPlanarRGB(buf, bx0, by1, p) + readPlanarRGB(buf, bx1, by1, p);\n"
-"    return 0.25f * dot(yCoeff, s);\n"
+"// Hardware 2x2 bilinear average per channel (3 L1-cached taps instead of 12 scalar reads).\n"
+"static inline float sampleSRBlockLuma(texture2d<float, access::sample> tex, uint sx, uint sy, float3 yCoeff, constant AnimeSROutParams &p) {\n"
+"    constexpr sampler lin(coord::pixel, address::clamp_to_edge, filter::linear);\n"
+"    uint bx0 = min(sx << 1, p.outW - 2u);\n"
+"    uint by0 = min(sy << 1, p.outH - 2u);\n"
+"    float fx = float(bx0) + 1.0f;\n"
+"    float fy = float(by0) + 1.0f;\n"
+"    float bh = float(p.bucketOutH);\n"
+"    float3 rgb = clamp(float3(\n"
+"        tex.sample(lin, float2(fx, fy)).r,\n"
+"        tex.sample(lin, float2(fx, bh + fy)).r,\n"
+"        tex.sample(lin, float2(fx, 2.0f * bh + fy)).r\n"
+"    ), 0.0f, 1.0f);\n"
+"    return dot(yCoeff, rgb);\n"
 "}\n"
 "\n"
-"static inline float sampleOrigNormY(texture2d<float, access::sample> origY, uint sx, uint sy, float invW, float invH, float yBias, float yInvSpan) {\n"
-"    constexpr sampler pt(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
-"    float raw = origY.sample(pt, float2((float(sx) + 0.5f) * invW, (float(sy) + 0.5f) * invH)).r;\n"
+"static inline float sampleOrigNormY(texture2d<float, access::sample> origY, uint sx, uint sy, float yBias, float yInvSpan) {\n"
+"    float raw = origY.read(uint2(sx, sy)).r;\n"
 "    return clamp((raw - yBias) * yInvSpan, 0.0f, 1.0f);\n"
 "}\n"
 "\n"
-"// Fused 2x2-block planar FP16 RGB -> cropped NV12/P010 with local low-frequency exposure anchoring\n"
-"// (cancels AniSD SPAN's ~+0.032 DC brightness/black-level lift while preserving high-frequency line art)\n"
-"// and optional live split-screen wipe.\n"
+"// Fused 2x2-block planar FP16 RGB (IOSurface R16Float texture) -> cropped NV12/P010 with local\n"
+"// low-frequency exposure anchoring (cancels AniSD SPAN's ~+0.032 DC brightness/black-level lift\n"
+"// while preserving high-frequency line art) and optional live split-screen wipe.\n"
 "kernel void planarHalfToNV12CroppedSplit(\n"
-"    device const half *inRGB [[buffer(0)]],\n"
 "    texture2d<float, access::sample> origY [[texture(0)]],\n"
 "    texture2d<float, access::sample> origUV [[texture(1)]],\n"
 "    texture2d<float, access::write> yTex [[texture(2)]],\n"
 "    texture2d<float, access::write> uvTex [[texture(3)]],\n"
-"    constant AnimeSROutParams &p [[buffer(1)]],\n"
+"    texture2d<float, access::sample> inRGB [[texture(4)]],\n"
+"    constant AnimeSROutParams &p [[buffer(0)]],\n"
 "    uint2 gid [[thread_position_in_grid]]) {\n"
 "    if (gid.x >= uvTex.get_width() || gid.y >= uvTex.get_height()) return;\n"
 "    uint2 base = gid << 1;\n"
@@ -186,8 +192,6 @@ static NSString *const kAnimeSRMetalSource = @"\n"
 "        // 5-tap source-grid low-frequency luma anchor (center 0.40 + 4 cardinal neighbors at +-2px 0.15 each).\n"
 "        uint srcW = max(1u, origY.get_width());\n"
 "        uint srcH = max(1u, origY.get_height());\n"
-"        float invW = 1.0f / float(srcW);\n"
-"        float invH = 1.0f / float(srcH);\n"
 "        uint sx  = min(gid.x, srcW - 1u);\n"
 "        uint sy  = min(gid.y, srcH - 1u);\n"
 "        uint sxL = (sx >= 2u) ? (sx - 2u) : 0u;\n"
@@ -200,11 +204,11 @@ static NSString *const kAnimeSRMetalSource = @"\n"
 "                    + 0.15f * sampleSRBlockLuma(inRGB, sxR, sy,  yCoeff, p)\n"
 "                    + 0.15f * sampleSRBlockLuma(inRGB, sx,  syU, yCoeff, p)\n"
 "                    + 0.15f * sampleSRBlockLuma(inRGB, sx,  syD, yCoeff, p);\n"
-"        float origLow = 0.40f * sampleOrigNormY(origY, sx,  sy,  invW, invH, yBias, yInvSpan)\n"
-"                      + 0.15f * sampleOrigNormY(origY, sxL, sy,  invW, invH, yBias, yInvSpan)\n"
-"                      + 0.15f * sampleOrigNormY(origY, sxR, sy,  invW, invH, yBias, yInvSpan)\n"
-"                      + 0.15f * sampleOrigNormY(origY, sx,  syU, invW, invH, yBias, yInvSpan)\n"
-"                      + 0.15f * sampleOrigNormY(origY, sx,  syD, invW, invH, yBias, yInvSpan);\n"
+"        float origLow = 0.40f * sampleOrigNormY(origY, sx,  sy,  yBias, yInvSpan)\n"
+"                      + 0.15f * sampleOrigNormY(origY, sxL, sy,  yBias, yInvSpan)\n"
+"                      + 0.15f * sampleOrigNormY(origY, sxR, sy,  yBias, yInvSpan)\n"
+"                      + 0.15f * sampleOrigNormY(origY, sx,  syU, yBias, yInvSpan)\n"
+"                      + 0.15f * sampleOrigNormY(origY, sx,  syD, yBias, yInvSpan);\n"
 "        float lumaBias = clamp(srLow - origLow, -0.06f, 0.08f);\n"
 "        p00 = clamp(p00 - lumaBias, 0.0f, 1.0f);\n"
 "        p10 = clamp(p10 - lumaBias, 0.0f, 1.0f);\n"
@@ -245,7 +249,7 @@ typedef struct {
 } AnimeSRInParamsHost;
 
 typedef struct {
-    uint32_t outW, outH, strideW, planeSize;
+    uint32_t outW, outH, bucketOutH, _pad;
     uint32_t matrixCode, is10Bit, leftChroma, splitX;
 } AnimeSROutParamsHost;
 
@@ -420,8 +424,10 @@ static MLModel *shared_animesr_model(const char *explicitPath) {
 @interface AnimeSREngine : NSObject
 @property (nonatomic, copy) NSString *cacheKey;
 @property (nonatomic, strong) MLModel *model;
-@property (nonatomic, strong) id<MTLBuffer> inBuffer;
-@property (nonatomic, strong) id<MTLBuffer> outBuffer;
+@property CVPixelBufferRef inTensorPB;
+@property CVPixelBufferRef outTensorPB;
+@property CVMetalTextureRef inTensorTexRef;
+@property CVMetalTextureRef outTensorTexRef;
 @property (nonatomic, strong) MLMultiArray *inArray;
 @property (nonatomic, strong) MLMultiArray *outArray;
 @property (nonatomic, strong) MLPredictionOptions *predOptions;
@@ -455,6 +461,10 @@ static CVPixelBufferPoolRef ensureAnimeSRPool(CVPixelBufferPoolRef *poolSlot, NS
     return ensureAnimeSRPool(&_outputPool, self.outputPoolAttrs, self.is10Bit ? 0.15 : 0.25);
 }
 - (void)dealloc {
+    if (_inTensorTexRef) CFRelease(_inTensorTexRef);
+    if (_outTensorTexRef) CFRelease(_outTensorTexRef);
+    if (_inTensorPB) CVPixelBufferRelease(_inTensorPB);
+    if (_outTensorPB) CVPixelBufferRelease(_outTensorPB);
     if (_textureCache) CFRelease(_textureCache);
     if (_inputPool) CFRelease(_inputPool);
     if (_outputPool) CFRelease(_outputPool);
@@ -591,6 +601,23 @@ static CVPixelBufferPoolRef ensureAnimeSRPool(CVPixelBufferPoolRef *poolSlot, NS
     return pool;
 }
 
+static CVPixelBufferRef makeAnimeSRTensorPixelBuffer(int width, int height) {
+    NSDictionary *attrs = @{
+        (NSString *)kCVPixelBufferWidthKey: @(width),
+        (NSString *)kCVPixelBufferHeightKey: @(height),
+        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_OneComponent16Half),
+        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    CVPixelBufferRef pb = NULL;
+    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)width, (size_t)height,
+                            kCVPixelFormatType_OneComponent16Half,
+                            (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess) {
+        return NULL;
+    }
+    return pb;
+}
+
 void *iive_animesr_create(int width, int height, int is_10bit, const char *model_path) { @autoreleasepool {
     int bw = 0, bh = 0;
     if (!pick_animesr_bucket(width, height, &bw, &bh)) return NULL;
@@ -604,65 +631,84 @@ void *iive_animesr_create(int width, int height, int is_10bit, const char *model
     MLModel *model = shared_animesr_model(model_path);
     if (!model) return NULL;
 
-    size_t inElems = (size_t)3 * (size_t)bh * (size_t)bw;
-    size_t outW = (size_t)bw * 2;
-    size_t outH = (size_t)bh * 2;
-    size_t outElems = (size_t)3 * outH * outW;
-
-    id<MTLBuffer> inBuf = [bridge.device newBufferWithLength:inElems * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> outBuf = [bridge.device newBufferWithLength:outElems * sizeof(uint16_t) options:MTLResourceStorageModeShared];
-    if (!inBuf || !outBuf) return NULL;
+    int outW = bw * 2;
+    int outH = bh * 2;
+    CVPixelBufferRef inPB = makeAnimeSRTensorPixelBuffer(bw, 3 * bh);
+    CVPixelBufferRef outPB = makeAnimeSRTensorPixelBuffer(outW, 3 * outH);
+    if (!inPB || !outPB) {
+        if (inPB) CVPixelBufferRelease(inPB);
+        if (outPB) CVPixelBufferRelease(outPB);
+        return NULL;
+    }
 
     NSError *err = nil;
     NSArray<NSNumber *> *inShape = @[@1, @3, @(bh), @(bw)];
-    NSArray<NSNumber *> *inStrides = @[@(3 * bh * bw), @(bh * bw), @(bw), @1];
-    MLMultiArray *inArr = [[MLMultiArray alloc] initWithDataPointer:inBuf.contents
-                                                              shape:inShape
-                                                           dataType:MLMultiArrayDataTypeFloat16
-                                                            strides:inStrides
-                                                        deallocator:nil
-                                                              error:&err];
     NSArray<NSNumber *> *outShape = @[@1, @3, @(outH), @(outW)];
-    NSArray<NSNumber *> *outStrides = @[@(3 * outH * outW), @(outH * outW), @(outW), @1];
-    MLMultiArray *outArr = [[MLMultiArray alloc] initWithDataPointer:outBuf.contents
-                                                               shape:outShape
-                                                            dataType:MLMultiArrayDataTypeFloat16
-                                                             strides:outStrides
-                                                         deallocator:nil
-                                                               error:&err];
+    MLMultiArray *inArr = [[MLMultiArray alloc] initWithPixelBuffer:inPB shape:inShape];
+    MLMultiArray *outArr = [[MLMultiArray alloc] initWithPixelBuffer:outPB shape:outShape];
     if (!inArr || !outArr) {
-        NSLog(@"IIVE AnimeSR MLMultiArray wrap failed: %@", err);
+        NSLog(@"IIVE AnimeSR IOSurface MLMultiArray wrap failed (%dx%d)", bw, bh);
+        CVPixelBufferRelease(inPB);
+        CVPixelBufferRelease(outPB);
         return NULL;
     }
 
     MLDictionaryFeatureProvider *provider = [[MLDictionaryFeatureProvider alloc]
         initWithDictionary:@{ @"input": [MLFeatureValue featureValueWithMultiArray:inArr] }
                      error:&err];
-    if (!provider) return NULL;
+    if (!provider) {
+        CVPixelBufferRelease(inPB);
+        CVPixelBufferRelease(outPB);
+        return NULL;
+    }
 
     MLPredictionOptions *opts = [MLPredictionOptions new];
     opts.outputBackings = @{ @"output": outArr };
 
     CVMetalTextureCacheRef cache = NULL;
     if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, bridge.device, NULL, &cache) != kCVReturnSuccess || !cache) {
+        CVPixelBufferRelease(inPB);
+        CVPixelBufferRelease(outPB);
+        return NULL;
+    }
+
+    CVMetalTextureRef inTexRef = NULL, outTexRef = NULL;
+    if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, inPB, NULL, MTLPixelFormatR16Float, (size_t)bw, (size_t)(3 * bh), 0, &inTexRef) != kCVReturnSuccess || !inTexRef ||
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, outPB, NULL, MTLPixelFormatR16Float, (size_t)outW, (size_t)(3 * outH), 0, &outTexRef) != kCVReturnSuccess || !outTexRef) {
+        if (inTexRef) CFRelease(inTexRef);
+        if (outTexRef) CFRelease(outTexRef);
+        CFRelease(cache);
+        CVPixelBufferRelease(inPB);
+        CVPixelBufferRelease(outPB);
         return NULL;
     }
 
     // Run a 1-shot dummy prediction during engine creation (off-thread in try_acquire/prewarm)
     // so Core ML compiles the ANE plan before Frame 0, eliminating the ~1.2s first-frame stall.
-    memset(inBuf.contents, 0, inElems * sizeof(uint16_t));
+    CVPixelBufferLockBaseAddress(inPB, 0);
+    void *inBase = CVPixelBufferGetBaseAddress(inPB);
+    size_t inBpr = CVPixelBufferGetBytesPerRow(inPB);
+    if (inBase && inBpr > 0) memset(inBase, 0, inBpr * (size_t)(3 * bh));
+    CVPixelBufferUnlockBaseAddress(inPB, 0);
+
     id<MLFeatureProvider> warmupOut = [model predictionFromFeatures:provider options:opts error:&err];
     if (!warmupOut) {
         NSLog(@"IIVE AnimeSR warmup prediction failed (%dx%d bucket %dx%d): %@", width, height, bw, bh, err);
+        CFRelease(inTexRef);
+        CFRelease(outTexRef);
         CFRelease(cache);
+        CVPixelBufferRelease(inPB);
+        CVPixelBufferRelease(outPB);
         return NULL;
     }
 
     AnimeSREngine *engine = [AnimeSREngine new];
     engine.cacheKey = key;
     engine.model = model;
-    engine.inBuffer = inBuf;
-    engine.outBuffer = outBuf;
+    engine.inTensorPB = inPB;
+    engine.outTensorPB = outPB;
+    engine.inTensorTexRef = inTexRef;
+    engine.outTensorTexRef = outTexRef;
     engine.inArray = inArr;
     engine.outArray = outArr;
     engine.predOptions = opts;
@@ -787,7 +833,7 @@ CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef curre
     uint32_t leftChroma = detectAnimeSRLeftChroma(current);
     CFAbsoluteTime tTotal0 = CFAbsoluteTimeGetCurrent();
 
-    // Pass 1: Metal NV12/P010 -> edge-padded planar FP16 RGB in unified memory.
+    // Pass 1: Metal NV12/P010 -> edge-padded planar FP16 RGB directly into ANE IOSurface texture.
     id<MTLCommandBuffer> inCmd = [bridge.queue commandBuffer];
     BOOL ok = (inCmd != nil);
     if (ok) {
@@ -800,8 +846,8 @@ CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef curre
         [enc setComputePipelineState:bridge.nv12ToPlanar];
         [enc setTexture:CVMetalTextureGetTexture(sYRef) atIndex:0];
         [enc setTexture:CVMetalTextureGetTexture(sUVRef) atIndex:1];
-        [enc setBuffer:engine.inBuffer offset:0 atIndex:0];
-        [enc setBytes:&inP length:sizeof(inP) atIndex:1];
+        [enc setTexture:CVMetalTextureGetTexture(engine.inTensorTexRef) atIndex:2];
+        [enc setBytes:&inP length:sizeof(inP) atIndex:0];
         [enc dispatchThreads:MTLSizeMake((NSUInteger)engine.bucketW, (NSUInteger)engine.bucketH, 1)
        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         [enc endEncoding];
@@ -810,7 +856,7 @@ CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef curre
         ok = (inCmd.status == MTLCommandBufferStatusCompleted && !inCmd.error);
     }
 
-    // Pass 2: Core ML / ANE SPAN 2x restoration directly into unified-memory outBuffer.
+    // Pass 2: Core ML / ANE SPAN 2x restoration directly into IOSurface-backed outTensorPB.
     double modelMs = 0.0;
     if (ok) {
         CFAbsoluteTime tModel0 = CFAbsoluteTimeGetCurrent();
@@ -823,27 +869,25 @@ CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef curre
         }
     }
 
-    // Pass 3: Metal cropped planar FP16 RGB -> NV12/P010 with optional live split-screen wipe.
+    // Pass 3: Metal cropped planar FP16 RGB (IOSurface R16Float texture) -> NV12/P010 with optional live split-screen wipe.
     if (ok) {
         id<MTLCommandBuffer> outCmd = [bridge.queue commandBuffer];
         ok = (outCmd != nil);
         if (ok) {
             float clampedSplit = fminf(1.0f, fmaxf(0.0f, split));
             uint32_t splitX = (clampedSplit > 0.001f) ? (((uint32_t)lroundf((float)dstW * clampedSplit)) & ~1u) : 0u;
-            uint32_t strideW = (uint32_t)(engine.bucketW * 2);
-            uint32_t planeSize = strideW * (uint32_t)(engine.bucketH * 2);
             AnimeSROutParamsHost outP = {
-                (uint32_t)dstW, (uint32_t)dstH, strideW, planeSize,
+                (uint32_t)dstW, (uint32_t)dstH, (uint32_t)(engine.bucketH * 2), 0u,
                 matrixCode, dst10 ? 1u : 0u, leftChroma, splitX
             };
             id<MTLComputeCommandEncoder> enc = [outCmd computeCommandEncoder];
             [enc setComputePipelineState:bridge.planarToNV12];
-            [enc setBuffer:engine.outBuffer offset:0 atIndex:0];
             [enc setTexture:CVMetalTextureGetTexture(sYRef) atIndex:0];
             [enc setTexture:CVMetalTextureGetTexture(sUVRef) atIndex:1];
             [enc setTexture:CVMetalTextureGetTexture(dYRef) atIndex:2];
             [enc setTexture:CVMetalTextureGetTexture(dUVRef) atIndex:3];
-            [enc setBytes:&outP length:sizeof(outP) atIndex:1];
+            [enc setTexture:CVMetalTextureGetTexture(engine.outTensorTexRef) atIndex:4];
+            [enc setBytes:&outP length:sizeof(outP) atIndex:0];
             [enc dispatchThreads:MTLSizeMake(dstUVW, dstUVH, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
             [enc endEncoding];
             [outCmd commit];

@@ -1237,17 +1237,29 @@ static void test_animesr_720p_benchmark(void) {
     check_cond(eng != NULL, label, eng ? "ok" : "null");
     if (!eng) { CVPixelBufferRelease(src); return; }
 
-    CVPixelBufferRef out = iive_animesr_process_split(eng, src, 0.0f);
-    double gpuMs = -1.0, waitMs = -1.0;
-    iive_animesr_timing(eng, &gpuMs, &waitMs);
-    if (out) {
-        int outW = (int)CVPixelBufferGetWidth(out);
-        int outH = (int)CVPixelBufferGetHeight(out);
-        double shift = measure_chroma_edge_shift(out);
-        snprintf(label, sizeof(label), "AnimeSR-ANE 720p->1440p steady latency & chroma");
-        snprintf(detail, sizeof(detail), "%dx%d uvShift=%.3fpx wall=%.2fms", outW, outH, shift, waitMs);
-        check_cond(outW == 2560 && outH == 1440 && shift < 0.35, label, detail);
+    double bestModel = 1e9, bestWall = 1e9;
+    double lastShift = 99.0;
+    int outW = 0, outH = 0;
+    BOOL allOK = YES;
+    for (int iter = 0; iter < 3; iter++) {
+        CVPixelBufferRef out = iive_animesr_process_split(eng, src, 0.0f);
+        if (!out) { allOK = NO; break; }
+        double gpuMs = -1.0, waitMs = -1.0;
+        iive_animesr_timing(eng, &gpuMs, &waitMs);
+        if (gpuMs >= 0.0 && gpuMs < bestModel) bestModel = gpuMs;
+        if (waitMs >= 0.0 && waitMs < bestWall) bestWall = waitMs;
+        if (iter == 2) {
+            outW = (int)CVPixelBufferGetWidth(out);
+            outH = (int)CVPixelBufferGetHeight(out);
+            lastShift = measure_chroma_edge_shift(out);
+        }
         CVPixelBufferRelease(out);
+    }
+    if (allOK) {
+        snprintf(label, sizeof(label), "AnimeSR-ANE 720p->1440p steady latency & chroma");
+        snprintf(detail, sizeof(detail), "%dx%d uvShift=%.3fpx model=%.2fms wall=%.2fms",
+                 outW, outH, lastShift, bestModel, bestWall);
+        check_cond(outW == 2560 && outH == 1440 && lastShift < 0.35, label, detail);
     } else {
         check_cond(NO, "AnimeSR-ANE 720p process", "output null");
     }
