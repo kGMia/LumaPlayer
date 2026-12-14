@@ -15,6 +15,8 @@ struct PlayerSettings: View {
     @State private var analysisCacheHasEntries = false
     @State private var selectedDestination: String? = "general"
     @State private var activeSectionID: String? = nil
+    @State private var scrollRequestTarget: String? = nil
+    @State private var scrollRequestNonce = 0
     @State private var vlmProbeStatus = ""
     @State private var vlmProbeReachable: Bool? = nil
     @State private var vlmProbeBusy = false
@@ -92,34 +94,42 @@ struct PlayerSettings: View {
                 }
             }
         } detail: {
-            ScrollViewReader { proxy in
-                VStack(spacing: 0) {
-                    let sections = jumpBarSections
-                    if sections.count > 1 {
-                        sectionJumpBar(sections: sections, proxy: proxy)
-                        Divider()
-                    }
+            VStack(spacing: 0) {
+                let sections = jumpBarSections
+                if sections.count > 1 {
+                    sectionJumpBar(sections: sections)
+                    Divider()
+                }
+                // Keep ScrollViewReader scoped strictly to the Form so the horizontal jump bar's
+                // ScrollView cannot hijack proxy.scrollTo(_:anchor:).
+                ScrollViewReader { proxy in
                     settingsContent(selectedPage)
                         .scrollEdgeEffectStyle(.soft, for: .top)
-                }
-                .navigationTitle(selectedPage.title)
-                .frame(minWidth: 480)
-                .task(id: selectedDestination) {
-                    // Let the newly selected Form mount before resolving its section anchor.
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    if let destination = PlayerSettingsDestination.find(selectedDestination),
-                       destination.section != nil {
-                        activeSectionID = destination.id
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(destination.id, anchor: .top)
+                        .onChange(of: scrollRequestNonce) { _, _ in
+                            guard let target = scrollRequestTarget else { return }
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(target, anchor: .top)
+                            }
                         }
-                    } else {
-                        activeSectionID = jumpBarSections.first?.id
-                    }
+                        .task(id: selectedDestination) {
+                            // Let the newly selected Form mount before resolving its section anchor.
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            if let destination = PlayerSettingsDestination.find(selectedDestination),
+                               destination.section != nil {
+                                activeSectionID = destination.id
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    proxy.scrollTo(destination.id, anchor: .top)
+                                }
+                            } else {
+                                activeSectionID = jumpBarSections.first?.id
+                            }
+                        }
                 }
+                .id(selectedPage)
             }
-            .id(selectedPage)
+            .navigationTitle(selectedPage.title)
+            .frame(minWidth: 480)
         }
         .frame(minWidth: 740, idealWidth: 860, minHeight: 580, idealHeight: 680)
         .confirmationDialog("Clear Recent Videos & Saved Positions?", isPresented: $confirmClearHistory,
@@ -151,16 +161,15 @@ struct PlayerSettings: View {
             .background(tint.gradient, in: RoundedRectangle(cornerRadius: 5.5, style: .continuous))
     }
 
-    private func sectionJumpBar(sections: [PlayerSettingsDestination], proxy: ScrollViewProxy) -> some View {
+    private func sectionJumpBar(sections: [PlayerSettingsDestination]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 ForEach(sections) { section in
                     let isSelected = activeSectionID == section.id || (activeSectionID == nil && section.id == sections.first?.id)
                     Button {
                         activeSectionID = section.id
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(section.id, anchor: .top)
-                        }
+                        scrollRequestTarget = section.id
+                        scrollRequestNonce &+= 1
                     } label: {
                         Text(section.title)
                             .font(.caption.weight(isSelected ? .semibold : .regular))
