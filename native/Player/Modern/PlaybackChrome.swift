@@ -444,7 +444,7 @@ private struct PlaybackOptionsMenu: View {
                     Button("Later +0.1 s (X)") { model.stepSubtitleDelay(later: true) }
                     Button("Reset Delay (0 s)") {
                         model.command(["set", "sub-delay", "0"])
-                        model.osd.show(String(localized: "Subtitle Delay 0.0 s"), symbol: "captions.bubble")
+                        model.osd.show("Subtitle Delay 0.0 s", symbol: "captions.bubble")
                     }
                     .disabled(abs(currentSubDelay) < 0.01)
                 } label: {
