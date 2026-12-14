@@ -133,14 +133,11 @@ extension PlayerModel {
         colorStrength = (min(1.25, max(0.55, colorStrength)) * 20.0).rounded() / 20.0
         deblockStrength = (min(1.35, max(0.35, deblockStrength)) * 20.0).rounded() / 20.0
 
-        let isMetalGPUNext = (videoView?.isMetalGPUNextActive == true) || activeRendererBackend == "gpu-next-metal"
-        let edrMode = isMetalGPUNext ? 1.0 : 0.0
+        let edrMode = 0.0 // Extended Linear Display P3 (1.0 == exact desktop SDR white on both gpu-next & OpenGL)
         let edrBaseNits = sdrEDRBaseNits()
         let edrHeadroom: Double = {
             guard isSDREDRBoostActive else { return 1.0 }
-            let denom = isMetalGPUNext ? edrBaseNits : 203.0
-            let maxCap = isMetalGPUNext ? 4.8 : 3.5
-            return min(maxCap, max(1.0, Double(mpvEDRPeakNits) / denom))
+            return min(3.5, max(1.0, Double(mpvEDRPeakNits) / 203.0))
         }()
         let edrStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : 0.0
 
@@ -355,12 +352,15 @@ extension PlayerModel {
                 colorProfileTask = Task { [weak self, weak view, weak session] in
                     defer { if !Task.isCancelled { self?.colorProfileTask = nil } }
                     guard let self, let view, let session, !Task.isCancelled else { return }
+                    // Use Extended Linear Display P3 (VK_COLOR_SPACE_DISPLAY_P3_LINEAR_EXT -> kCGColorSpaceExtendedLinearDisplayP3)
+                    // for SDR EDR Boost so [0..1] tracks the user's macOS brightness slider 1:1 (zero whole-frame brightness jump),
+                    // while only boosted specular highlights (>1.0) extend into XDR headroom.
                     let commands: [[String]] = wantsSDREDR ? [
                         ["set", "icc-profile-auto", "no"],
                         ["set", "icc-profile", ""],
                         ["set", "target-colorspace-hint", "yes"],
-                        ["set", "target-prim", "bt.2020"],
-                        ["set", "target-trc", "pq"],
+                        ["set", "target-prim", "display-p3"],
+                        ["set", "target-trc", "linear"],
                         ["set", "target-peak", String(peakNits)],
                         ["set", "tone-mapping", "clip"],
                         ["set", "hdr-compute-peak", "no"],

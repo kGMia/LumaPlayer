@@ -188,66 +188,79 @@ static inline float3 applyAnimeGrid(float3 rgb, float gx, float gy, float streng
     return clamp(rgb + delta * strength, 0.0f, 1.0f);
 }
 
-static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy,
+static inline float readLimitedYNorm(texture2d<float, access::read> srcY, int sx, int sy,
+                                     int maxX, int maxY, float srcScale)
+{
+    float raw = srcY.read(uint2(uint(clamp(sx, 0, maxX)), uint(clamp(sy, 0, maxY)))).r * srcScale;
+    return clamp((raw - 16.0f / 255.0f) * (255.0f / 219.0f), 0.0f, 1.0f);
+}
+
+static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy, float localAvgY,
                                       float strength, float baseNits, float peakNits,
                                       bool applyBoost, device const float *hdrGrid)
 {
-    // Match macOS ColorSync / sRGB / Display P3 SDR display gamma (~2.2) with BT.2408
-    // 203-nit reference white so unboosted midtones/shadows match native SDR 1:1.
+    // Exact 203-nit BT.2408 reference white + gamma 2.2 maps [0..1] SDR -> [0..1.0] in
+    // Extended Linear Display P3 (1.0 == exact current macOS desktop SDR white).
     float3 lin709 = pow(max(rgb, float3(0.0f)), float3(2.2f));
     float3 nits709 = lin709 * baseNits;
 
     if (applyBoost && strength > 0.001f) {
         float luma = clamp(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
-        float gz = luma * 7.0f;
-        float specBoost = sampleGrid(hdrGrid, 4, 0, gx, gy, gz);
-        float chromaBoost = sampleGrid(hdrGrid, 4, 1, gx, gy, gz);
-        float highlightGate = sampleGrid(hdrGrid, 4, 3, gx, gy, gz);
-
-        // Smooth highlight envelope: midtones & diffuse surfaces (< 0.58) stay strictly 1:1 at baseNits
         float maxC = max(rgb.r, max(rgb.g, rgb.b));
         float minC = min(rgb.r, min(rgb.g, rgb.b));
         float sat = (maxC - minC) / max(maxC, 1e-4f);
-        float emissive = mix(luma, maxC, mix(0.25f, 0.60f, smoothstep(0.30f, 0.80f, sat)));
-        float hEnv = smoothstep(0.58f, 0.94f, emissive);
+        float emissive = mix(luma, maxC, mix(0.25f, 0.62f, smoothstep(0.32f, 0.82f, sat)));
 
-        // Belt-and-suspenders warm skin-tone protection
-        float skinMask = 0.0f;
-        if (rgb.r > rgb.g && rgb.g > rgb.b) {
-            float rg = rgb.r - rgb.g;
-            float rb = rgb.r - rgb.b;
-            skinMask = smoothstep(0.06f, 0.14f, rb) * (1.0f - smoothstep(0.28f, 0.42f, rg));
+        // Strict diffuse anchor: everything <= 0.76 stays 100% locked at 1.0x native SDR white.
+        float hEnv = smoothstep(0.76f, 0.98f, emissive);
+        if (hEnv > 1e-4f) {
+            float gz = luma * 7.0f;
+            float specBoost = sampleGrid(hdrGrid, 4, 0, gx, gy, gz);
+            float chromaBoost = sampleGrid(hdrGrid, 4, 1, gx, gy, gz);
+            float highlightGate = sampleGrid(hdrGrid, 4, 3, gx, gy, gz);
+
+            // Pixel-exact local specular prominence: separates true light sources & specular glints
+            // from flat bright diffuse surfaces (white walls, daylight skies, shirts, subtitles).
+            float localDelta = max(emissive - localAvgY, 0.0f);
+            float localProminence = smoothstep(0.08f, 0.34f, localDelta);
+            float flatGlare = smoothstep(0.68f, 0.88f, localAvgY) * (1.0f - smoothstep(0.08f, 0.24f, sat));
+
+            // Warm skin-tone protection
+            float skinMask = 0.0f;
+            if (rgb.r > rgb.g && rgb.g > rgb.b) {
+                float rg = rgb.r - rgb.g;
+                float rb = rgb.r - rgb.b;
+                skinMask = smoothstep(0.06f, 0.14f, rb) * (1.0f - smoothstep(0.28f, 0.42f, rg));
+            }
+            float skinGuard = 1.0f - 0.90f * skinMask;
+
+            // Hybrid gate: ANE semantic scene gate x pixel-exact local contrast x super-linear highlight curve
+            float neuralGate = clamp(max(specBoost * 1.65f, 0.35f * highlightGate), 0.0f, 1.0f);
+            float curve = hEnv * hEnv;
+            float effSpec = clamp(localProminence * (1.0f - 0.88f * flatGlare) * neuralGate * skinGuard * curve, 0.0f, 1.0f);
+
+            float maxRatio = max(1.0f, peakNits / max(baseNits, 100.0f));
+            float gain = 1.0f + strength * effSpec * (maxRatio - 1.0f);
+            nits709 = nits709 * gain;
+
+            // Preserve highlight chromatic richness (prevent neon/fire washout)
+            if (effSpec > 0.02f && chromaBoost > 0.02f) {
+                float lumNits = dot(nits709, float3(0.2126f, 0.7152f, 0.0722f));
+                float satGain = 1.0f + 0.20f * chromaBoost * effSpec * min(strength, 1.2f);
+                nits709 = max(float3(0.0f), float3(lumNits) + (nits709 - float3(lumNits)) * satGain);
+            }
+
+            // Smooth Reinhard-like shoulder into peakNits
+            float knee = peakNits * 0.88f;
+            float maxN = max(nits709.r, max(nits709.g, nits709.b));
+            if (maxN > knee) {
+                float excess = maxN - knee;
+                float head = max(peakNits - knee, 1.0f);
+                float compressed = knee + head * (excess / (excess + head));
+                nits709 *= (compressed / maxN);
+            }
+            nits709 = clamp(nits709, 0.0f, peakNits);
         }
-        float skinGuard = 1.0f - 0.85f * skinMask;
-
-        // Avoid double-attenuating specBoost*highlightGate, and preserve tiny sub-grid specular glints
-        float neuralSpec = clamp(specBoost * 1.45f * mix(0.55f, 1.0f, highlightGate), 0.0f, 1.0f);
-        float pinpointFloor = smoothstep(0.88f, 0.98f, emissive) * 0.35f * clamp(highlightGate, 0.25f, 1.0f);
-        float effSpec = clamp(max(neuralSpec, pinpointFloor) * skinGuard * hEnv, 0.0f, 1.0f);
-
-        float maxRatio = max(1.0f, peakNits / max(baseNits, 100.0f));
-        float gain = 1.0f + strength * effSpec * (maxRatio - 1.0f);
-
-        // Strictly non-dimming: gain >= 1.0 guarantees darks & midtones are never darker than SDR
-        nits709 = nits709 * gain;
-
-        // Preserve highlight chromatic richness (prevent neon/fire washout)
-        if (effSpec > 0.02f && chromaBoost > 0.02f) {
-            float lumNits = dot(nits709, float3(0.2126f, 0.7152f, 0.0722f));
-            float satGain = 1.0f + 0.18f * chromaBoost * effSpec * min(strength, 1.2f);
-            nits709 = max(float3(0.0f), float3(lumNits) + (nits709 - float3(lumNits)) * satGain);
-        }
-
-        // Smooth Reinhard-like shoulder into peakNits
-        float knee = peakNits * 0.86f;
-        float maxN = max(nits709.r, max(nits709.g, nits709.b));
-        if (maxN > knee) {
-            float excess = maxN - knee;
-            float head = max(peakNits - knee, 1.0f);
-            float compressed = knee + head * (excess / (excess + head));
-            nits709 *= (compressed / maxN);
-        }
-        nits709 = clamp(nits709, 0.0f, peakNits);
     }
 
     float3 nits2020 = max(float3(0.0f), linear709To2020(nits709));
@@ -301,6 +314,24 @@ kernel void bilateral_slice_yuv(
         return;
     }
 
+    // Two-ring local neighborhood luma (once per 2x2 quad) for pixel-exact specular isolation
+    float localAvgY = 0.0f;
+    if (isHDR) {
+        int cx = int(x0), cy = int(y0);
+        int maxX = int(p.width) - 1, maxY = int(p.height) - 1;
+        int r1 = max(12, int(p.width) / 64);
+        int r2 = max(36, int(p.width) / 24);
+        float ring1 = 0.25f * (readLimitedYNorm(srcY, cx - r1, cy - r1, maxX, maxY, srcScale) +
+                               readLimitedYNorm(srcY, cx + r1, cy - r1, maxX, maxY, srcScale) +
+                               readLimitedYNorm(srcY, cx - r1, cy + r1, maxX, maxY, srcScale) +
+                               readLimitedYNorm(srcY, cx + r1, cy + r1, maxX, maxY, srcScale));
+        float ring2 = 0.25f * (readLimitedYNorm(srcY, cx - r2, cy, maxX, maxY, srcScale) +
+                               readLimitedYNorm(srcY, cx + r2, cy, maxX, maxY, srcScale) +
+                               readLimitedYNorm(srcY, cx, cy - r2, maxX, maxY, srcScale) +
+                               readLimitedYNorm(srcY, cx, cy + r2, maxX, maxY, srcScale));
+        localAvgY = 0.5f * (ring1 + ring2);
+    }
+
     float2 uvAccum = float2(0.0f);
     float uvWeight = 0.0f;
 
@@ -327,7 +358,7 @@ kernel void bilateral_slice_yuv(
                 float3 baseRGB = (doAnime && !leftSide)
                     ? applyAnimeGrid(rgb, gx, gy, p.strength, animeGrid)
                     : rgb;
-                outRGB = applyHDRGridToPQ(baseRGB, gx, gy, p.strength, p.baseNits, p.peakNits,
+                outRGB = applyHDRGridToPQ(baseRGB, gx, gy, localAvgY, p.strength, p.baseNits, p.peakNits,
                                           !leftSide, hdrGrid);
             } else {
                 outRGB = leftSide ? rgb : applyAnimeGrid(rgb, gx, gy, p.strength, animeGrid);
