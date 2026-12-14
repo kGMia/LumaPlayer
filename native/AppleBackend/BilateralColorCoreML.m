@@ -192,7 +192,9 @@ static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy,
                                       float strength, float baseNits, float peakNits,
                                       bool applyBoost, device const float *hdrGrid)
 {
-    float3 lin709 = pow(max(rgb, float3(0.0f)), float3(2.4f));
+    // Match macOS ColorSync / sRGB / Display P3 SDR display gamma (~2.2) with BT.2408
+    // 203-nit reference white so unboosted midtones/shadows match native SDR 1:1.
+    float3 lin709 = pow(max(rgb, float3(0.0f)), float3(2.2f));
     float3 nits709 = lin709 * baseNits;
 
     if (applyBoost && strength > 0.001f) {
@@ -200,12 +202,14 @@ static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy,
         float gz = luma * 7.0f;
         float specBoost = sampleGrid(hdrGrid, 4, 0, gx, gy, gz);
         float chromaBoost = sampleGrid(hdrGrid, 4, 1, gx, gy, gz);
-        float shadowAnchor = sampleGrid(hdrGrid, 4, 2, gx, gy, gz);
         float highlightGate = sampleGrid(hdrGrid, 4, 3, gx, gy, gz);
 
-        // Smooth highlight envelope: guarantees midtones/diffuse < 0.55 stay 100% anchored at baseNits
+        // Smooth highlight envelope: midtones & diffuse surfaces (< 0.58) stay strictly 1:1 at baseNits
         float maxC = max(rgb.r, max(rgb.g, rgb.b));
-        float hEnv = smoothstep(0.55f, 0.95f, maxC);
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = (maxC - minC) / max(maxC, 1e-4f);
+        float emissive = mix(luma, maxC, mix(0.25f, 0.60f, smoothstep(0.30f, 0.80f, sat)));
+        float hEnv = smoothstep(0.58f, 0.94f, emissive);
 
         // Belt-and-suspenders warm skin-tone protection
         float skinMask = 0.0f;
@@ -216,15 +220,16 @@ static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy,
         }
         float skinGuard = 1.0f - 0.85f * skinMask;
 
-        float effSpec = clamp(specBoost * highlightGate * skinGuard * hEnv, 0.0f, 1.0f);
-        float maxRatio = max(1.0f, peakNits / max(baseNits, 80.0f));
+        // Avoid double-attenuating specBoost*highlightGate, and preserve tiny sub-grid specular glints
+        float neuralSpec = clamp(specBoost * 1.45f * mix(0.55f, 1.0f, highlightGate), 0.0f, 1.0f);
+        float pinpointFloor = smoothstep(0.88f, 0.98f, emissive) * 0.35f * clamp(highlightGate, 0.25f, 1.0f);
+        float effSpec = clamp(max(neuralSpec, pinpointFloor) * skinGuard * hEnv, 0.0f, 1.0f);
+
+        float maxRatio = max(1.0f, peakNits / max(baseNits, 100.0f));
         float gain = 1.0f + strength * effSpec * (maxRatio - 1.0f);
 
-        // Subtle local shadow depth anchor only in dark tones (luma < 0.25)
-        float shadowW = (1.0f - smoothstep(0.05f, 0.25f, luma)) * clamp(strength, 0.0f, 1.2f);
-        float shadowFactor = clamp(1.0f + shadowAnchor * 0.08f * shadowW, 0.90f, 1.05f);
-
-        nits709 = nits709 * gain * shadowFactor;
+        // Strictly non-dimming: gain >= 1.0 guarantees darks & midtones are never darker than SDR
+        nits709 = nits709 * gain;
 
         // Preserve highlight chromatic richness (prevent neon/fire washout)
         if (effSpec > 0.02f && chromaBoost > 0.02f) {
@@ -234,7 +239,7 @@ static inline float3 applyHDRGridToPQ(float3 rgb, float gx, float gy,
         }
 
         // Smooth Reinhard-like shoulder into peakNits
-        float knee = peakNits * 0.82f;
+        float knee = peakNits * 0.86f;
         float maxN = max(nits709.r, max(nits709.g, nits709.b));
         if (maxN > knee) {
             float excess = maxN - knee;
@@ -612,7 +617,7 @@ void *iive_bilateral_create(int width, int height, int is_10bit, int color_mode,
         ctx->is_10bit = is_10bit ? 1 : 0;
         ctx->color_mode = color_mode;
         atomic_store(&ctx->strength, strength);
-        atomic_store(&ctx->base_nits, base_nits > 50.0f ? base_nits : 115.0f);
+        atomic_store(&ctx->base_nits, base_nits > 50.0f ? base_nits : 203.0f);
         atomic_store(&ctx->peak_nits, peak_nits > 200.0f ? peak_nits : 1000.0f);
 
         ctx->device = device;

@@ -393,7 +393,7 @@ struct PlannerAndExportTests {
         let expBilateral = PlayerEnhancementPlanner.buildExportableFilters(.init(
             master: true,
             sr: "anime_restoration",
-            activeAppliedFilters: ["@iive-color:iive-apple=mode=bilateral:color_mode=both:strength=1.00:base_nits=115.0:peak_nits=600.0:split=0.500:fallback=yes"],
+            activeAppliedFilters: ["@iive-color:iive-apple=mode=bilateral:color_mode=both:strength=1.00:base_nits=203.0:peak_nits=600.0:split=0.500:fallback=yes"],
             activeAppliedShaders: ["/Shaders/IIVE_Anime_LineArt_x2.glsl"],
             lastAppliedRifeDRBA: 0.0,
             rawWidth: 1280,

@@ -15,7 +15,7 @@
 //!TYPE float
 //!MINIMUM 80.0
 //!MAXIMUM 250.0
-115.0
+203.0
 //!PARAM edr_headroom
 //!TYPE float
 //!MINIMUM 1.0

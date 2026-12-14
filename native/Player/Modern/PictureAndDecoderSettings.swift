@@ -167,16 +167,11 @@ extension PlayerModel {
         ])
     }
 
-    /// Reference SDR white in PQ nits for macOS displays: built-in XDR maps ~100–115 nits PQ
-    /// to desktop SDR white, while external HDR monitors typically anchor closer to 190–203 nits.
+    /// Reference SDR white in PQ nits: ITU-R BT.2408 & libplacebo PL_COLOR_SDR_WHITE anchor
+    /// SDR 1.0 at 203 nits PQ (matching quantizedEDRPeakNits = headroom * 203), so macOS EDR
+    /// compositing keeps unboosted SDR midtones/whites 1:1 with native SDR desktop brightness.
     func sdrEDRBaseNits() -> Double {
-        let screen = videoView?.window?.screen ?? window?.screen ?? NSApp.keyWindow?.screen ?? NSScreen.main
-        if let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-            if CGDisplayIsBuiltin(CGDirectDisplayID(num.uint32Value)) != 0 {
-                return 115.0
-            }
-        }
-        return 190.0
+        return 203.0
     }
 
     /// Reads the active display's refresh rate (ProMotion / VRR ceiling) for integer cadence snapping.
