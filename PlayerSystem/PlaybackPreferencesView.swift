@@ -3,7 +3,7 @@ import SwiftUI
 
 struct AudioOutputSettingsSection: View {
     @ObservedObject var model: PlayerModel
-    @ObservedObject private var preferences: PlaybackPreferences
+    let preferences: PlaybackPreferences
 
     init(model: PlayerModel) {
         self.model = model
