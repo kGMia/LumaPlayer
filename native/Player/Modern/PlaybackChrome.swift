@@ -238,9 +238,18 @@ struct CleanWhiteVolumeBar: View {
 
 private struct PlaybackSpeedMenu: View {
     @ObservedObject var model: PlayerModel
+    static let presets: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0]
     var body: some View {
         Menu {
-            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { value in
+            if abs(model.speed - 1.0) >= 0.01 {
+                Button {
+                    model.setSpeed(1.0)
+                } label: {
+                    Label("Normal Speed (1×)", systemImage: "arrow.counterclockwise")
+                }
+                Divider()
+            }
+            ForEach(Self.presets, id: \.self) { value in
                 Button {
                     model.setSpeed(value)
                 } label: {
@@ -322,26 +331,21 @@ private struct PlaybackOptionsMenu: View {
     var compact = false
     @Environment(\.openSettings) private var openSettings
     @ObservedObject var model: PlayerModel
+    private var currentAudioDelay: Double { model.number("audio-delay") ?? 0 }
+    private var currentSubDelay: Double { model.number("sub-delay") ?? 0 }
     var body: some View {
         Menu {
-            Button {
-                model.previousFile()
-            } label: {
-                Label("Previous Item", systemImage: "backward.end")
-            }
-            .disabled(!model.canPrevious)
-            Button {
-                model.nextFile()
-            } label: {
-                Label("Next Item", systemImage: "forward.end")
-            }
-            .disabled(!model.canNext)
-
             TimelineNavigationMenu(model: model)
             ABLoopMenu(model: model)
             if compact {
                 Menu {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { speed in
+                    if abs(model.speed - 1.0) >= 0.01 {
+                        Button("Normal Speed (1×)", systemImage: "arrow.counterclockwise") {
+                            model.setSpeed(1.0)
+                        }
+                        Divider()
+                    }
+                    ForEach(PlaybackSpeedMenu.presets, id: \.self) { speed in
                         Button("\(speed.formatted())×", systemImage: abs(model.speed - speed) < 0.01 ? "checkmark" : "speedometer") {
                             model.setSpeed(speed)
                         }
@@ -370,49 +374,47 @@ private struct PlaybackOptionsMenu: View {
 
             Divider()
 
-            Toggle(isOn: Binding(get: { model.abCompareActive }, set: { _ in model.toggleABCompare() })) {
-                Label("A/B Live Compare", systemImage: "rectangle.2.swap")
-            }
-            .disabled(!model.loaded || !model.hasMotionVideo)
-
             Menu {
-                Picker(selection: $model.rotation) {
-                    Text("0°").tag(0)
-                    Text("90°").tag(90)
-                    Text("180°").tag(180)
-                    Text("270°").tag(270)
-                } label: {
-                    Label("Rotation", systemImage: "rotate.right")
+                Picker("Audio Track", selection: Binding(get: { model.audioID }, set: { model.selectTrack("aid", $0) })) {
+                    Text("None").tag("no")
+                    ForEach(model.audioTracks) { Text($0.title).tag(String($0.id)) }
                 }
-                VideoGeometryControls(model: model)
-                Divider()
                 Menu {
-                    Button("Neutral") { model.applyLook("neutral") }
-                    Button("Vivid") { model.applyLook("vivid") }
-                    Button("Soft") { model.applyLook("soft") }
-                    Button("Monochrome") { model.applyLook("mono") }
+                    Text(String(format: "%+.0f ms", currentAudioDelay * 1000))
+                    Divider()
+                    Button("−100 ms") { model.setAudioDelay(currentAudioDelay - 0.1) }
+                    Button("−50 ms") { model.setAudioDelay(currentAudioDelay - 0.05) }
+                    Button("Reset (0 ms)") { model.setAudioDelay(0) }
+                        .disabled(abs(currentAudioDelay) < 0.001)
+                    Button("+50 ms") { model.setAudioDelay(currentAudioDelay + 0.05) }
+                    Button("+100 ms") { model.setAudioDelay(currentAudioDelay + 0.1) }
                 } label: {
-                    Label("Video Looks", systemImage: "camera.filters")
+                    Label("Audio Delay", systemImage: "metronome")
                 }
-                Picker(selection: $model.colorProfile) {
-                    Text("Automatic · Source Metadata").tag("auto")
-                    Text("Rec. 709 (BT.1886)").tag("bt709")
-                    Text("sRGB").tag("srgb")
-                    Text("Display P3").tag("p3")
-                    Text("BT.2020 (SDR)").tag("bt2020")
-                    Text("Current Display ICC").tag("display")
-                    if UserDefaults.standard.data(forKey: "customICCData") != nil {
-                        Text("Custom ICC").tag("custom")
+                .disabled(!model.loaded)
+                if !model.systemHDRActive {
+                    Divider()
+                    Picker("Audio Preset", selection: Binding(
+                        get: { model.audioPreset },
+                        set: { model.applyAudioPreset($0) }
+                    )) {
+                        Text("Off").tag("off")
+                        Text("Cinema").tag("cinema")
+                        Text("Dialogue").tag("dialogue")
+                        Text("Night").tag("night")
+                        Text("Music").tag("music")
+                        Text("Custom").tag("custom")
                     }
-                } label: {
-                    Label("Output Color Gamut", systemImage: "paintpalette")
+                    Picker("Native Spatial Audio", selection: $model.nativeSpatialAudioMode) {
+                        Text("Multichannel").tag("multichannel")
+                        Text("All Audio").tag("all")
+                        Text("Off").tag("off")
+                    }
                 }
-                .disabled(model.systemHDRActive)
             } label: {
-                Label("Picture", systemImage: "aspectratio")
+                Label("Audio", systemImage: "speaker.wave.3")
             }
 
-            Divider()
             Menu {
                 Picker("Primary Subtitles", selection: Binding(get: { !model.systemHDRActive && model.liveCaptionPlacement == "bottom" ? "live" : model.subtitleID }, set: { model.selectSubtitle($0, secondary: false) })) {
                     Text("Off").tag("no")
@@ -435,6 +437,20 @@ private struct PlaybackOptionsMenu: View {
                     }
                 }
                 Divider()
+                Menu {
+                    Text(String(format: "%+.1f s", currentSubDelay))
+                    Divider()
+                    Button("Earlier −0.1 s (Z)") { model.stepSubtitleDelay(later: false) }
+                    Button("Later +0.1 s (X)") { model.stepSubtitleDelay(later: true) }
+                    Button("Reset Delay (0 s)") {
+                        model.command(["set", "sub-delay", "0"])
+                        model.osd.show(String(localized: "Subtitle Delay 0.0 s"), symbol: "captions.bubble")
+                    }
+                    .disabled(abs(currentSubDelay) < 0.01)
+                } label: {
+                    Label("Subtitle Delay", systemImage: "clock.arrow.2.circlepath")
+                }
+                .disabled(!model.loaded)
                 Menu("Subtitle Style") {
                     Picker("Subtitle Font", selection: $model.subtitleFont) {
                         ForEach(SubtitleAppearance.fontPresets) { preset in
@@ -472,34 +488,130 @@ private struct PlaybackOptionsMenu: View {
                     Toggle("Apply Style to ASS / Styled Subtitles", isOn: $model.subtitleOverrideASS)
                 }
                 Divider()
+                Button("Copy Current Subtitle", systemImage: "doc.on.doc") { model.copyCurrentSubtitle() }
+                    .disabled(!model.hasActiveSubtitleText)
                 Button("Load Subtitles…", systemImage: "doc.badge.plus") { model.openPanel(subtitle: true) }
                 Button("Load Second Subtitles…", systemImage: "captions.bubble") { model.openPanel(subtitle: true, secondary: true) }
                 Button("Search Online Subtitles…", systemImage: "magnifyingglass") { model.showOnlineSubtitleSheet = true }
                     .disabled(!model.loaded && model.path.isEmpty)
             } label: { Label("Subtitles", systemImage: "captions.bubble") }
 
+            Menu {
+                Picker(selection: $model.rotation) {
+                    Text("0°").tag(0)
+                    Text("90°").tag(90)
+                    Text("180°").tag(180)
+                    Text("270°").tag(270)
+                } label: {
+                    Label("Rotation", systemImage: "rotate.right")
+                }
+                VideoGeometryControls(model: model)
+                Divider()
+                Toggle("Debanding Filter", isOn: $model.mpvDebandEnabled)
+                    .disabled(model.systemHDRActive)
+                Menu {
+                    Button("Neutral") { model.applyLook("neutral") }
+                    Button("Vivid") { model.applyLook("vivid") }
+                    Button("Soft") { model.applyLook("soft") }
+                    Button("Monochrome") { model.applyLook("mono") }
+                } label: {
+                    Label("Video Looks", systemImage: "camera.filters")
+                }
+                Picker(selection: $model.colorProfile) {
+                    Text("Automatic · Source Metadata").tag("auto")
+                    Text("Rec. 709 (BT.1886)").tag("bt709")
+                    Text("sRGB").tag("srgb")
+                    Text("Display P3").tag("p3")
+                    Text("BT.2020 (SDR)").tag("bt2020")
+                    Text("Current Display ICC").tag("display")
+                    if UserDefaults.standard.data(forKey: "customICCData") != nil {
+                        Text("Custom ICC").tag("custom")
+                    }
+                } label: {
+                    Label("Output Color Gamut", systemImage: "paintpalette")
+                }
+                .disabled(model.systemHDRActive)
+            } label: {
+                Label("Picture", systemImage: "aspectratio")
+            }
+
+            Menu {
+                Toggle(isOn: $model.master) {
+                    Label("AI Enhancement", systemImage: "sparkles")
+                }
+                .disabled(model.systemHDRActive)
+                Picker("Content Type", selection: Binding(
+                    get: { model.animeClassificationOverride },
+                    set: { model.setAnimeClassificationOverride($0) }
+                )) {
+                    Text("Auto").tag(PlayerEnhancementPlanner.AnimeClassificationOverride.auto)
+                    Text("Anime").tag(PlayerEnhancementPlanner.AnimeClassificationOverride.anime)
+                    Text("Live-Action").tag(PlayerEnhancementPlanner.AnimeClassificationOverride.liveAction)
+                }
+                .disabled(model.systemHDRActive)
+                Divider()
+                Toggle(isOn: $model.srCompare) {
+                    Label("Split-Screen Compare", systemImage: "rectangle.split.2x1")
+                }
+                .disabled(model.systemHDRActive || (!model.supportsSRComparison && model.fi == "off"))
+                Toggle(isOn: Binding(get: { model.abCompareActive }, set: { _ in model.toggleABCompare() })) {
+                    Label("A/B Live Compare", systemImage: "rectangle.2.swap")
+                }
+                .disabled(!model.loaded || !model.hasMotionVideo)
+            } label: {
+                Label("Enhancement & Compare", systemImage: "sparkles")
+            }
+
             Divider()
 
-            Button {
-                model.stepFrame()
+            Menu {
+                Button {
+                    model.stepFrame(backward: true)
+                } label: {
+                    Label("Step Backward One Frame", systemImage: "backward.frame")
+                }
+                .disabled(!model.loaded)
+                Button {
+                    model.stepFrame()
+                } label: {
+                    Label("Step Forward One Frame", systemImage: "forward.frame")
+                }
+                .disabled(!model.loaded)
+                Divider()
+                Button {
+                    model.saveScreenshot()
+                } label: {
+                    Label("Save Screenshot", systemImage: "camera")
+                }
+                .disabled(!model.loaded)
+                Button {
+                    model.frameActions.copyFrame()
+                } label: {
+                    Label("Copy Frame", systemImage: "doc.on.clipboard")
+                }
+                .disabled(!model.loaded)
+                Divider()
+                Button {
+                    model.openExportSheet()
+                } label: {
+                    Label("Export Enhanced Video / Clip…", systemImage: "film.stack")
+                }
+                .disabled(!model.loaded || model.path.isEmpty)
             } label: {
-                Label("Step Forward One Frame", systemImage: "forward.frame")
+                Label("Frame & Capture", systemImage: "camera")
             }
-            .disabled(!model.loaded)
 
-            Button {
-                model.saveScreenshot()
-            } label: {
-                Label("Save Screenshot", systemImage: "camera")
+            Toggle(isOn: $model.mainWindowFloatOnTop) {
+                Label("Float on Top", systemImage: "pin")
             }
-            .disabled(!model.loaded)
 
-            Button {
-                model.openExportSheet()
-            } label: {
-                Label("Export Enhanced Video / Clip…", systemImage: "film.stack")
+            if model.path.hasPrefix("/") {
+                Button {
+                    model.showInFinder()
+                } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }
             }
-            .disabled(!model.loaded || model.path.isEmpty)
 
             Divider()
 

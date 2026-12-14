@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import SwiftUI
 
-struct PlaybackPreferencesView: View {
+struct AudioOutputSettingsSection: View {
     @ObservedObject var model: PlayerModel
-    let preferences: PlaybackPreferences
-    @State private var audio: String
-    @State private var subtitles: String
-    @State private var automatic: Bool
-    @State private var validation = ""
+    @ObservedObject private var preferences: PlaybackPreferences
+
     init(model: PlayerModel) {
         self.model = model
-        preferences = model.playbackPreferences
-        _audio = State(initialValue: model.playbackPreferences.audioLanguages)
-        _subtitles = State(initialValue: model.playbackPreferences.subtitleLanguages)
-        _automatic = State(initialValue: model.playbackPreferences.automaticSubtitles)
+        self.preferences = model.playbackPreferences
     }
-    private var changed: Bool {
-        audio != preferences.audioLanguages || subtitles != preferences.subtitleLanguages || automatic != preferences.automaticSubtitles
-    }
+
     var body: some View {
         Section("Audio Output") {
             SystemPlaybackNotice(model: model)
@@ -34,6 +26,30 @@ struct PlaybackPreferencesView: View {
             Text("Follows the system default when the saved device is unavailable, and returns to the saved device when it reconnects. Switching may briefly interrupt audio.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+struct PreferredTrackLanguagesSection: View {
+    @ObservedObject var model: PlayerModel
+    let preferences: PlaybackPreferences
+    @State private var audio: String
+    @State private var subtitles: String
+    @State private var automatic: Bool
+    @State private var validation = ""
+
+    init(model: PlayerModel) {
+        self.model = model
+        preferences = model.playbackPreferences
+        _audio = State(initialValue: model.playbackPreferences.audioLanguages)
+        _subtitles = State(initialValue: model.playbackPreferences.subtitleLanguages)
+        _automatic = State(initialValue: model.playbackPreferences.automaticSubtitles)
+    }
+
+    private var changed: Bool {
+        audio != preferences.audioLanguages || subtitles != preferences.subtitleLanguages || automatic != preferences.automaticSubtitles
+    }
+
+    var body: some View {
         Section("Preferred Track Languages") {
             Text("Language preferences also apply to new system HDR sessions. System track selections are independent of mpv per-file track memory.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -53,6 +69,7 @@ struct PlaybackPreferencesView: View {
                 .font(.caption).foregroundStyle(.secondary)
         }.onSubmit(save)
     }
+
     private func save() {
         guard preferences.saveLanguages(audio: audio, subtitles: subtitles, automatic: automatic) else {
             validation = String(localized: "Use up to 12 language tags, such as en, jpn, zh-Hans or pt-BR, separated by commas.")
@@ -60,6 +77,14 @@ struct PlaybackPreferencesView: View {
         }
         audio = preferences.audioLanguages; subtitles = preferences.subtitleLanguages; validation = ""
         model.session?.configureTrackPreferences(preferences.trackOptions)
+    }
+}
+
+struct PlaybackPreferencesView: View {
+    @ObservedObject var model: PlayerModel
+    var body: some View {
+        AudioOutputSettingsSection(model: model)
+        PreferredTrackLanguagesSection(model: model)
     }
 }
 
