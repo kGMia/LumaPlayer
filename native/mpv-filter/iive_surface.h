@@ -24,6 +24,8 @@ CVPixelBufferRef iive_surface_acquire_fsr_left(const struct mp_image *image);
 CVPixelBufferRef iive_surface_acquire_fsr_nv12(const struct mp_image *image, bool *out_left);
 // Returns true if the input is a limited-range BT.709-matrix SDR 10-bit P010 VT IOSurface.
 bool iive_surface_is_sdr_p010(const struct mp_image *image);
+// Returns true if the input is a limited-range BT.709-matrix SDR 10-bit+ frame (VT P010 or software 10-bit YUV such as H.264 High 10).
+bool iive_surface_is_sdr_10bit(const struct mp_image *image);
 // Retains a 10-bit limited-range BT.709-matrix SDR x420 VT frame (centered or left chroma) for direct 10-bit Metal input.
 CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *image, bool *out_left);
 // Retains a 10-bit limited-range HDR10 (PQ/HLG) x420 VT frame for zero-copy Apple FRC 10-bit interpolation.

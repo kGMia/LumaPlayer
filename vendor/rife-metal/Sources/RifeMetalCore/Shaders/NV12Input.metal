@@ -16,9 +16,14 @@ kernel void rifeNV12ToRGB(texture2d<float, access::sample> yPlane [[texture(0)]]
                        float2(0.5f), float2(yPlane.get_width(), yPlane.get_height()) - 0.5f);
     float y = (yPlane.sample(s, pos).r * 255.0f - 16.0f) / 219.0f;
     float2 uv = (uvPlane.sample(s, float2(pos.x * 0.5f + uvXOffset, pos.y * 0.5f)).rg * 255.0f - 128.0f) / 224.0f;
+    // Preserve full unclipped YCbCr-to-RGB gamut [-1.5, 2.5] on full-res warp sources (inverseScale <= 1.01)
+    // so dark out-of-gamut chroma and BTB/WTW levels round-trip without lifting luma or shifting hue;
+    // keep downsampled network-input tensors clamped to [0, 1].
+    float lo = (inverseScale <= 1.01f) ? -1.5f : 0.0f;
+    float hi = (inverseScale <= 1.01f) ?  2.5f : 1.0f;
     float3 rgb = clamp(float3(y + 1.5748f * uv.y,
                              y - 0.187324f * uv.x - 0.468124f * uv.y,
-                             y + 1.8556f * uv.x), 0.0f, 1.0f);
+                             y + 1.8556f * uv.x), lo, hi);
     uint i = (gid.y * size.x + gid.x) * 3;
     out[i] = half(rgb.r); out[i+1] = half(rgb.g); out[i+2] = half(rgb.b);
 }
@@ -39,15 +44,17 @@ kernel void rifeP010ToRGB(texture2d<float, access::sample> yPlane [[texture(0)]]
                        float2(0.5f), float2(yPlane.get_width(), yPlane.get_height()) - 0.5f);
     float y = (yPlane.sample(s, pos).r * 65535.0f - 4096.0f) / 56064.0f;
     float2 uv = (uvPlane.sample(s, float2(pos.x * 0.5f + uvParams.x, pos.y * 0.5f)).rg * 65535.0f - 32768.0f) / 57344.0f;
+    float lo = (inverseScale <= 1.01f) ? -1.5f : 0.0f;
+    float hi = (inverseScale <= 1.01f) ?  2.5f : 1.0f;
     float3 rgb;
     if (uvParams.y > 0.5f) {
         rgb = clamp(float3(y + 1.574800f * uv.y,
                            y - 0.187324f * uv.x - 0.468124f * uv.y,
-                           y + 1.855600f * uv.x), 0.0f, 1.0f);
+                           y + 1.855600f * uv.x), lo, hi);
     } else {
         rgb = clamp(float3(y + 1.474600f * uv.y,
                            y - 0.164553f * uv.x - 0.571353f * uv.y,
-                           y + 1.881400f * uv.x), 0.0f, 1.0f);
+                           y + 1.881400f * uv.x), lo, hi);
     }
     uint i = (gid.y * size.x + gid.x) * 3;
     out[i] = half(rgb.r); out[i+1] = half(rgb.g); out[i+2] = half(rgb.b);

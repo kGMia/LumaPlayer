@@ -431,6 +431,15 @@ bool iive_surface_is_sdr_p010(const struct mp_image *img) {
         CVPixelBufferGetPlaneCount(pixels)==2 && CVPixelBufferGetIOSurface(pixels)!=NULL &&
         img->w==(int)CVPixelBufferGetWidth(pixels) && img->h==(int)CVPixelBufferGetHeight(pixels);
 }
+bool iive_surface_is_sdr_10bit(const struct mp_image *img) {
+    if (iive_surface_is_sdr_p010(img)) return true;
+    if (!img || (img->fields & MP_IMGFIELD_INTERLACED) ||
+        (mp_imgfmt_get_desc(img->imgfmt).flags & MP_IMGFLAG_HWACCEL) ||
+        img->params.repr.levels != PL_COLOR_LEVELS_LIMITED ||
+        !iive_is_sdr_bt709_matrix(img))
+        return false;
+    return img->params.repr.bits.color_depth >= 10;
+}
 CVPixelBufferRef iive_surface_acquire_fsr_p010(const struct mp_image *img, bool *out_left) {
     if(!iive_surface_is_sdr_p010(img))return NULL;
     CVPixelBufferRef pixels=(CVPixelBufferRef)img->planes[3];

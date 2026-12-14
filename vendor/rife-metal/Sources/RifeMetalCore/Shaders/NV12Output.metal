@@ -49,13 +49,14 @@ kernel void rifeBlendToP010(device const half *a [[buffer(0)]], device const hal
         uint2 p=gid*2+uint2(x,y);
         float3 rgb=blendedRGB(p,a,b,mask,fullDim,maskDim);
         float luma=dot(rgb,float3(0.2627f,0.6780f,0.0593f));
-        yPlane.write(float4(clamp((4096.0f+56064.0f*luma)/65535.0f, 4096.0f/65535.0f, 60160.0f/65535.0f),0,0,1),p);
+        float y10=clamp(rint(64.0f+876.0f*luma),64.0f,940.0f);
+        yPlane.write(float4((y10*64.0f)/65535.0f,0,0,1),p);
         average+=rgb*0.25f;
     }
     float luma=dot(average,float3(0.2627f,0.6780f,0.0593f));
     float2 chroma=float2((average.b-luma)/1.8814f,(average.r-luma)/1.4746f);
-    float2 uvOut=clamp((float2(32768.0f)+57344.0f*chroma)/65535.0f, float2(4096.0f/65535.0f), float2(61440.0f/65535.0f));
-    uvPlane.write(float4(uvOut,0,1),gid);
+    float2 uv10=clamp(rint(float2(512.0f)+896.0f*chroma),float2(64.0f),float2(960.0f));
+    uvPlane.write(float4((uv10*64.0f)/65535.0f,0,1),gid);
 }
 
 // Bilinearly sample scaled bidirectional flow (d0.xy, d1.zw) at an arbitrary full-res pixel coordinate.
@@ -138,7 +139,7 @@ static float3 finalWarpedBlendedRGB(uint2 p,
     }
 
     half factor = 1.0h / (1.0h + exp(-half(m)));
-    float3 blended = clamp(float3(w0 * factor + w1 * (1.0h - factor)), 0.0f, 1.0f);
+    float3 blended = clamp(float3(w0 * factor + w1 * (1.0h - factor)), -1.5f, 2.5f);
 
     // Phase 4 + 6: Forward-backward flow consistency + motion-boundary + occlusion-aware Anime DRBA.
     // Combines four control signals:
@@ -194,10 +195,17 @@ static float3 finalWarpedBlendedRGB(uint2 p,
                            (abs(t - 0.5f) <= 0.08f && (eFB0 + 0.35f < eFB1 || (abs(eFB0 - eFB1) <= 0.35f && t < 0.5f)));
             half3 nearest = useSrc0 ? src0.sample(nearestSampler, center).rgb
                                     : src1.sample(nearestSampler, center).rgb;
-            blended = mix(blended, clamp(float3(nearest), 0.0f, 1.0f), snapWeight);
+            blended = mix(blended, clamp(float3(nearest), -1.5f, 2.5f), snapWeight);
         }
     }
     return blended;
+}
+
+// Sub-LSB interleaved gradient noise in [-0.495, +0.495] LSB: eliminates uniform half-LSB
+// rounding bias on synthesized 8-bit NV12 dark tones while leaving exact integer values bit-exact.
+static inline float ignSubLSBDither(uint2 p) {
+    float n = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));
+    return (n - 0.5f) * 0.99f;
 }
 
 kernel void rifeFinalWarpBlendToNV12(texture2d<half, access::sample> src0 [[texture(0)]],
@@ -211,22 +219,32 @@ kernel void rifeFinalWarpBlendToNV12(texture2d<half, access::sample> src0 [[text
                                      constant float &valueScale [[buffer(4)]],
                                      constant uint &splitX [[buffer(5)]],
                                      constant float2 &drbaParams [[buffer(6)]],
+                                     constant uint &isLeftChroma [[buffer(7)]],
                                      uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= uvPlane.get_width() || gid.y >= uvPlane.get_height()) return;
     constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
+    bool leftSited = (isLeftChroma != 0u);
     float3 average = 0;
     for (uint y = 0; y < 2; y++) for (uint x = 0; x < 2; x++) {
         uint2 p = gid * 2 + uint2(x, y);
-        float3 rgb = (splitX > 0u && p.x < splitX)
-            ? clamp(float3(src0.sample(nearestSampler, float2(p) + 0.5f).rgb), 0.0f, 1.0f)
+        bool isSplitSrc = (splitX > 0u && p.x < splitX);
+        float3 rgb = isSplitSrc
+            ? clamp(float3(src0.sample(nearestSampler, float2(p) + 0.5f).rgb), -1.5f, 2.5f)
             : finalWarpedBlendedRGB(p, src0, src1, flow, mask, fullDim, intDim, valueScale, drbaParams);
         float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-        yPlane.write(float4((16.0f + 219.0f * luma) / 255.0f, 0, 0, 1), p);
-        average += rgb * 0.25f;
+        float yDither = isSplitSrc ? 0.0f : ignSubLSBDither(p);
+        yPlane.write(float4(clamp((16.0f + 219.0f * luma + yDither) / 255.0f, 0.0f, 1.0f), 0, 0, 1), p);
+        if (leftSited) {
+            if (x == 0u) average += rgb * 0.5f;
+        } else {
+            average += rgb * 0.25f;
+        }
     }
     float luma = dot(average, float3(0.2126f, 0.7152f, 0.0722f));
     float2 chroma = float2((average.b - luma) / 1.8556f, (average.r - luma) / 1.5748f);
-    uvPlane.write(float4((float2(128.0f) + 224.0f * chroma) / 255.0f, 0, 1), gid);
+    bool isSplitUV = (splitX > 0u && (gid.x * 2u + 1u) < splitX);
+    float2 uvDither = isSplitUV ? float2(0.0f) : float2(ignSubLSBDither(gid), ignSubLSBDither(gid + uint2(17u, 31u)));
+    uvPlane.write(float4(clamp((float2(128.0f) + 224.0f * chroma + uvDither) / 255.0f, 0.0f, 1.0f), 0, 1), gid);
 }
 
 kernel void rifeFinalWarpBlendToP010(texture2d<half, access::sample> src0 [[texture(0)]],
@@ -240,25 +258,34 @@ kernel void rifeFinalWarpBlendToP010(texture2d<half, access::sample> src0 [[text
                                      constant float &valueScale [[buffer(4)]],
                                      constant uint &splitX [[buffer(5)]],
                                      constant float2 &drbaParams [[buffer(6)]],
-                                     constant uint &useBT709 [[buffer(7)]],
+                                     constant uint &outputFlags [[buffer(7)]],
                                      uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= uvPlane.get_width() || gid.y >= uvPlane.get_height()) return;
     constexpr sampler nearestSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
-    float3 yCoeff = (useBT709 != 0u) ? float3(0.2126f, 0.7152f, 0.0722f) : float3(0.2627f, 0.6780f, 0.0593f);
-    float cbDiv = (useBT709 != 0u) ? 1.8556f : 1.8814f;
-    float crDiv = (useBT709 != 0u) ? 1.5748f : 1.4746f;
+    bool useBT709 = (outputFlags & 1u) != 0u;
+    bool leftSited = (outputFlags & 2u) != 0u;
+    float3 yCoeff = useBT709 ? float3(0.2126f, 0.7152f, 0.0722f) : float3(0.2627f, 0.6780f, 0.0593f);
+    float cbDiv = useBT709 ? 1.8556f : 1.8814f;
+    float crDiv = useBT709 ? 1.5748f : 1.4746f;
     float3 average = 0;
     for (uint y = 0; y < 2; y++) for (uint x = 0; x < 2; x++) {
         uint2 p = gid * 2 + uint2(x, y);
         float3 rgb = (splitX > 0u && p.x < splitX)
-            ? clamp(float3(src0.sample(nearestSampler, float2(p) + 0.5f).rgb), 0.0f, 1.0f)
+            ? clamp(float3(src0.sample(nearestSampler, float2(p) + 0.5f).rgb), -1.5f, 2.5f)
             : finalWarpedBlendedRGB(p, src0, src1, flow, mask, fullDim, intDim, valueScale, drbaParams);
         float luma = dot(rgb, yCoeff);
-        yPlane.write(float4(clamp((4096.0f + 56064.0f * luma) / 65535.0f, 4096.0f / 65535.0f, 60160.0f / 65535.0f), 0, 0, 1), p);
-        average += rgb * 0.25f;
+        // Quantize to exact 10-bit P010 codes (top 10 bits, bottom 6 bits = 0) so synthesized frames
+        // match swscale/VideoToolbox P010 bit layout with zero sub-LSB drift in libplacebo/swscale.
+        float y10 = clamp(rint(64.0f + 876.0f * luma), 0.0f, 1023.0f);
+        yPlane.write(float4((y10 * 64.0f) / 65535.0f, 0, 0, 1), p);
+        if (leftSited) {
+            if (x == 0u) average += rgb * 0.5f;
+        } else {
+            average += rgb * 0.25f;
+        }
     }
     float luma = dot(average, yCoeff);
     float2 chroma = float2((average.b - luma) / cbDiv, (average.r - luma) / crDiv);
-    float2 uvOut = clamp((float2(32768.0f) + 57344.0f * chroma) / 65535.0f, float2(4096.0f / 65535.0f), float2(61440.0f / 65535.0f));
-    uvPlane.write(float4(uvOut, 0, 1), gid);
+    float2 uv10 = clamp(rint(float2(512.0f) + 896.0f * chroma), float2(0.0f), float2(1023.0f));
+    uvPlane.write(float4((uv10 * 64.0f) / 65535.0f, 0, 1), gid);
 }

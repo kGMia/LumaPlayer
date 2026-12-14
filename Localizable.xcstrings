@@ -5316,6 +5316,9 @@
         }
       }
     },
+    "Automatic uses native macOS ColorSync tagging without double conversion. Rec. 709, sRGB, Display P3, and BT.2020 switch the parametric output gamut/transfer directly; Display ICC and Custom ICC apply a 3DLUT profile." : {
+
+    },
     "Automatically alternate Original and Enhanced on each A-B loop" : {
       "localizations" : {
         "zh-Hans" : {
@@ -6512,6 +6515,9 @@
           }
         }
       }
+    },
+    "BT.2020 (SDR)" : {
+
     },
     "BT.2390" : {
       "localizations" : {
@@ -10777,7 +10783,11 @@
         }
       }
     },
+    "Display P3" : {
+
+    },
     "Display P3 ICC" : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
@@ -15542,6 +15552,7 @@
       }
     },
     "ICC describes the output display, not the source. Choose a profile matching your display; sRGB/P3 are manual overrides, not HDR upgrades. Existing HDR enhancement restrictions still apply." : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
@@ -17514,6 +17525,7 @@
       }
     },
     "Low Latency" : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
@@ -22114,6 +22126,9 @@
         }
       }
     },
+    "Output Color Gamut" : {
+
+    },
     "Output Color Profile" : {
       "localizations" : {
         "zh-Hans" : {
@@ -25227,6 +25242,9 @@
           }
         }
       }
+    },
+    "Rec. 709 (BT.1886)" : {
+
     },
     "Recent" : {
       "localizations" : {
@@ -32103,7 +32121,11 @@
         }
       }
     },
+    "sRGB" : {
+
+    },
     "sRGB ICC" : {
+      "extractionState" : "stale",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {

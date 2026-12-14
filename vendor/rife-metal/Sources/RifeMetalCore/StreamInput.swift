@@ -19,8 +19,9 @@ public final class StreamInput {
         if nv12 || p010 {
             let chromaLoc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
             let matrix = CVBufferCopyAttachment(pixels, kCVImageBufferYCbCrMatrixKey, nil) as? String
-            let isLeft = (chromaLoc == kCVImageBufferChromaLocation_Left as String)
+            let isLeft: Bool
             if nv12 {
+                isLeft = (chromaLoc == kCVImageBufferChromaLocation_Left as String)
                 let validChroma = (chromaLoc == kCVImageBufferChromaLocation_Center as String) || isLeft
                 guard CVPixelBufferGetPlaneCount(pixels) == 2,
                       matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String,
@@ -32,7 +33,24 @@ public final class StreamInput {
                 guard CVPixelBufferGetPlaneCount(pixels) == 2 else {
                     throw IFNetError.commandBufferFailed("P010 input requires 2 planes")
                 }
-                p010IsBT709 = (matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
+                // Untagged VideoToolbox SDR P010 buffers omit YCbCrMatrix/ChromaLocation.
+                // Treat P010 as BT.2020 only when explicitly tagged BT.2020 or paired with
+                // HDR transfer (PQ/HLG) / BT.2020 primaries; otherwise default to BT.709 + Left.
+                let isBT2020: Bool
+                if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String {
+                    isBT2020 = true
+                } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String {
+                    isBT2020 = false
+                } else {
+                    let trc = CVBufferCopyAttachment(pixels, kCVImageBufferTransferFunctionKey, nil) as? String
+                    let prim = CVBufferCopyAttachment(pixels, kCVImageBufferColorPrimariesKey, nil) as? String
+                    let isHDRTrc = (trc == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
+                                || (trc == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String)
+                    let isBT2020Prim = (prim == kCVImageBufferColorPrimaries_ITU_R_2020 as String)
+                    isBT2020 = isHDRTrc || isBT2020Prim
+                }
+                p010IsBT709 = !isBT2020
+                isLeft = (chromaLoc != kCVImageBufferChromaLocation_Center as String)
             }
             uvXOffset = isLeft ? 0.25 : 0.0
             var refs: [CVMetalTexture] = []

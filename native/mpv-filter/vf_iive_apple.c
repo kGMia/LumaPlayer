@@ -183,7 +183,9 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
         e->copied_inputs++; e->input_surface="swscale-hdr-p010";
         if (CVPixelBufferLockBaseAddress(pixels, 0)) { CVPixelBufferRelease(pixels); return NULL; }
         struct mp_image view={0}; mp_image_setfmt(&view, IMGFMT_P010); mp_image_set_size(&view, img->w, img->h);
+        struct pl_bit_encoding dst_bits = view.params.repr.bits;
         view.params.color = img->params.color; view.params.repr = img->params.repr;
+        view.params.repr.bits = dst_bits;
         view.params.chroma_location = img->params.chroma_location != PL_CHROMA_UNKNOWN ? img->params.chroma_location : PL_CHROMA_CENTER;
         if (view.params.repr.sys == PL_COLOR_SYSTEM_UNKNOWN || view.params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) view.params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
         view.params.repr.levels = PL_COLOR_LEVELS_LIMITED;
@@ -196,7 +198,9 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
         CFStringRef cvTrc = (img->params.color.transfer == PL_COLOR_TRC_HLG) ? kCVImageBufferTransferFunction_ITU_R_2100_HLG
             : (img->params.color.transfer == PL_COLOR_TRC_PQ ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
             : (img->params.color.transfer == PL_COLOR_TRC_SRGB ? kCVImageBufferTransferFunction_sRGB : kCVImageBufferTransferFunction_ITU_R_709_2));
+        CFStringRef cvLoc = (view.params.chroma_location == PL_CHROMA_LEFT) ? kCVImageBufferChromaLocation_Left : kCVImageBufferChromaLocation_Center;
         CVBufferSetAttachment(pixels, kCVImageBufferYCbCrMatrixKey, cvMat, kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, cvLoc, kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(pixels, kCVImageBufferColorPrimariesKey, cvPrim, kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(pixels, kCVImageBufferTransferFunctionKey, cvTrc, kCVAttachmentMode_ShouldPropagate);
         return pixels;
@@ -227,7 +231,9 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
     e->copied_inputs++;e->input_surface="swscale-copy";
     if(CVPixelBufferLockBaseAddress(pixels,0)){CVPixelBufferRelease(pixels);return NULL;}
     struct mp_image view={0};mp_image_setfmt(&view,IMGFMT_NV12);mp_image_set_size(&view,img->w,img->h);
+    struct pl_bit_encoding dst_bits=view.params.repr.bits;
     view.params.color=img->params.color;view.params.repr=img->params.repr;
+    view.params.repr.bits=dst_bits;
     view.params.chroma_location=PL_CHROMA_CENTER;
     view.params.repr.sys=PL_COLOR_SYSTEM_BT_709;view.params.repr.levels=PL_COLOR_LEVELS_LIMITED;
     for(int i=0;i<2;i++){view.planes[i]=CVPixelBufferGetBaseAddressOfPlane(pixels,i);view.stride[i]=CVPixelBufferGetBytesPerRowOfPlane(pixels,i);}
@@ -250,8 +256,10 @@ static CVPixelBufferRef convert_input_scaled(struct engine *e, struct mp_image *
     struct mp_image view = {0};
     mp_image_setfmt(&view, e->is_10bit ? IMGFMT_P010 : IMGFMT_NV12);
     mp_image_set_size(&view, target_w, target_h);
+    struct pl_bit_encoding dst_bits = view.params.repr.bits;
     view.params.color = img->params.color;
     view.params.repr = img->params.repr;
+    view.params.repr.bits = dst_bits;
     view.params.chroma_location = PL_CHROMA_CENTER;
     if (e->is_10bit) {
         if (view.params.repr.sys == PL_COLOR_SYSTEM_UNKNOWN || view.params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) view.params.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
@@ -336,7 +344,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     int mult = (fi && o->factor == 4) ? 4 : 2;
     struct mp_image *img=frame.data;bool usable=supported(img,fi,e->mode,o->dv8);
     bool is_hdr_trc = (img->params.color.transfer == PL_COLOR_TRC_PQ || img->params.color.transfer == PL_COLOR_TRC_HLG);
-    bool is_sdr_10bit = !is_hdr_trc && ((fi && o->quality > 0) || is_mfx || is_fsr || is_animesr) && iive_surface_is_sdr_p010(img);
+    bool is_sdr_10bit = !is_hdr_trc && ((fi && o->quality > 0) || is_mfx || is_fsr || is_animesr) && iive_surface_is_sdr_10bit(img);
     bool use_hdr_p010 = ((fi || is_mfx || is_fsr || is_animesr) && is_hdr_trc) || is_sdr_10bit;
     bool use_pre = (is_fsr && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
     int sr_w = use_pre ? o->pre_w : img->w;

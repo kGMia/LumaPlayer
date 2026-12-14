@@ -162,7 +162,19 @@ static CVPixelBufferRef convert_input(struct engine *p, struct mp_image *img)
         if(shared){p->shared_inputs++;p->input_surface="shared-hdr-p010";return shared;}
         bool is_left=false;
         shared=iive_surface_acquire_fsr_p010(img,&is_left);
-        if(shared){p->shared_inputs++;p->input_surface=is_left?"shared-p010-left":"shared-p010-iosurface";return shared;}
+        if(shared){
+            CFTypeRef mat=CVBufferCopyAttachment(shared,kCVImageBufferYCbCrMatrixKey,NULL);
+            bool mat_conflict=mat && !CFEqual(mat,kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+            if(mat)CFRelease(mat);
+            CFTypeRef loc=CVBufferCopyAttachment(shared,kCVImageBufferChromaLocationTopFieldKey,NULL);
+            CFStringRef expected_loc=is_left?kCVImageBufferChromaLocation_Left:kCVImageBufferChromaLocation_Center;
+            bool loc_conflict=loc && !CFEqual(loc,expected_loc);
+            if(loc)CFRelease(loc);
+            if(!mat_conflict && !loc_conflict && (is_left || loc)){
+                p->shared_inputs++;p->input_surface=is_left?"shared-p010-left":"shared-p010-iosurface";return shared;
+            }
+            CVPixelBufferRelease(shared);
+        }
     } else if(p->nv12) {
         bool is_left=false;
         CVPixelBufferRef shared=iive_surface_acquire_rife_nv12(img,&is_left);
@@ -189,7 +201,9 @@ static CVPixelBufferRef convert_input(struct engine *p, struct mp_image *img)
     p->copied_inputs++;p->input_surface=p->is_10bit?"swscale-hdr-p010":"swscale-copy";
     if(CVPixelBufferLockBaseAddress(buffer,0)){p->input_error=302;CVPixelBufferRelease(buffer);return NULL;}
     struct mp_image view={0};mp_image_setfmt(&view,p->is_10bit?IMGFMT_P010:(p->nv12?IMGFMT_NV12:IMGFMT_BGRA));mp_image_set_size(&view,img->w,img->h);
+    struct pl_bit_encoding dst_bits=view.params.repr.bits;
     view.params.color=img->params.color;view.params.repr=img->params.repr;
+    view.params.repr.bits=dst_bits;
     view.params.repr.sys=p->is_10bit?(img->params.repr.sys==PL_COLOR_SYSTEM_BT_709?PL_COLOR_SYSTEM_BT_709:PL_COLOR_SYSTEM_BT_2020_NC):(p->nv12?PL_COLOR_SYSTEM_BT_709:PL_COLOR_SYSTEM_RGB);
     view.params.repr.levels=(p->is_10bit||p->nv12)?PL_COLOR_LEVELS_LIMITED:PL_COLOR_LEVELS_FULL;
     view.params.chroma_location=p->is_10bit&&img->params.chroma_location!=PL_CHROMA_UNKNOWN?img->params.chroma_location:PL_CHROMA_CENTER;
@@ -198,7 +212,9 @@ static CVPixelBufferRef convert_input(struct engine *p, struct mp_image *img)
         CFStringRef cvMat=(img->params.repr.sys==PL_COLOR_SYSTEM_BT_709)?kCVImageBufferYCbCrMatrix_ITU_R_709_2:kCVImageBufferYCbCrMatrix_ITU_R_2020;
         CFStringRef cvPrim=(img->params.color.primaries==PL_COLOR_PRIM_DISPLAY_P3)?kCVImageBufferColorPrimaries_P3_D65:(img->params.color.primaries==PL_COLOR_PRIM_BT_709?kCVImageBufferColorPrimaries_ITU_R_709_2:kCVImageBufferColorPrimaries_ITU_R_2020);
         CFStringRef cvTrc=(img->params.color.transfer==PL_COLOR_TRC_HLG)?kCVImageBufferTransferFunction_ITU_R_2100_HLG:(img->params.color.transfer==PL_COLOR_TRC_PQ?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:(img->params.color.transfer==PL_COLOR_TRC_SRGB?kCVImageBufferTransferFunction_sRGB:kCVImageBufferTransferFunction_ITU_R_709_2));
+        CFStringRef cvLoc=(view.params.chroma_location==PL_CHROMA_LEFT)?kCVImageBufferChromaLocation_Left:kCVImageBufferChromaLocation_Center;
         CVBufferSetAttachment(buffer,kCVImageBufferYCbCrMatrixKey,cvMat,kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(buffer,kCVImageBufferChromaLocationTopFieldKey,cvLoc,kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(buffer,kCVImageBufferColorPrimariesKey,cvPrim,kCVAttachmentMode_ShouldPropagate);
         CVBufferSetAttachment(buffer,kCVImageBufferTransferFunctionKey,cvTrc,kCVAttachmentMode_ShouldPropagate);
     }else if(p->nv12){
@@ -354,7 +370,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         e->width=img->w;e->height=img->h;
         bool is_hdr_trc=(img->params.color.transfer==PL_COLOR_TRC_PQ ||
                          img->params.color.transfer==PL_COLOR_TRC_HLG);
-        bool is_sdr_10bit=!is_hdr_trc && iive_surface_is_sdr_p010(img);
+        bool is_sdr_10bit=!is_hdr_trc && iive_surface_is_sdr_10bit(img);
         e->is_10bit=!(img->w%2) && !(img->h%2) && (is_hdr_trc || is_sdr_10bit);
         e->nv12=e->is_10bit || (!(img->w%2) && !(img->h%2) &&
             (img->params.repr.sys==PL_COLOR_SYSTEM_BT_709 ||

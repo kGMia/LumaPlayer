@@ -175,7 +175,9 @@ public final class FrameProcessor {
   let result=schedule.map { t -> VideoFrame in
    if t.fraction<=0.000001 || cut || duplicate {return VideoFrame(pixels:prev,pts:t.pts,synthesized:false)}
    let out=outputs[i];i+=1
-   CVBufferPropagateAttachments(prev,out)
+   // NV12Output.allocate already propagates source primaries/transfer/HDR metadata and stamps
+   // RIFE's Center chroma location; avoid overwriting Center back to Left on YUV outputs.
+   if !useYUVOut { CVBufferPropagateAttachments(prev,out) }
    return VideoFrame(pixels:out,pts:t.pts,synthesized:true)
   }
   previous=(pixels,pts);previousSignature=signature

@@ -1551,8 +1551,9 @@ struct MediaTrack: Identifiable, Equatable {
             appleFIFactor = [2, 4].contains(savedFactor) ? savedFactor : 2
         }
         let savedAppleQuality = defaults.string(forKey: "appleFIQuality") ?? "normal"
-        appleFIQuality = ["normal", "quality"].contains(savedAppleQuality) ? savedAppleQuality : "normal"
-        if savedAppleQuality != appleFIQuality { defaults.set(appleFIQuality, forKey: "appleFIQuality") }
+        let normalizedAppleQuality = ["normal", "quality"].contains(savedAppleQuality) ? savedAppleQuality : "normal"
+        appleFIQuality = normalizedAppleQuality
+        if savedAppleQuality != normalizedAppleQuality { defaults.set(normalizedAppleQuality, forKey: "appleFIQuality") }
         automatic = defaults.object(forKey: "automatic") as? Bool ?? true
         recent = (defaults.stringArray(forKey: "recent") ?? []).filter { $0.hasPrefix("/") }
         defaults.set(recent, forKey: "recent")
