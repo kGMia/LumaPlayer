@@ -45,7 +45,7 @@ struct engine {
     CVPixelBufferRef cached_pre_sr;
     bool cached_left;
     float cached_split;
-    uint8_t cached_sig[384];
+    uint8_t cached_sig[IIVE_SIG_BYTES];
     bool has_cached_sig;
     struct iive_temporal_state temporal;
     enum iive_cadence_state last_cadence;
@@ -93,6 +93,14 @@ struct priv {
     const char *input_surface;
     const char *state;
 };
+static inline int img_bpp_half(const struct mp_image *img) {
+    if (!img) return 8;
+    enum mp_imgfmt fmt = (img->imgfmt == IMGFMT_VIDEOTOOLBOX && img->params.hw_subfmt)
+        ? img->params.hw_subfmt : img->imgfmt;
+    if (fmt == IMGFMT_NV12) return 3;
+    if (fmt == IMGFMT_P010) return 6;
+    return 8;
+}
 static double seconds(void) {struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec/1e9;}
 static void discard(struct batch *b) {for(int i=0;i<b->count;i++)mp_frame_unref(&b->frames[i]);memset(b,0,sizeof(*b));}
 static bool append(struct batch *b, struct mp_frame frame, bool synthesized) {
@@ -447,7 +455,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     if(!e->stream){e->fallback=true;e->state="unsupported-or-model-unavailable";append(b,frame,false);return;}
     if(job_canceled(p,generation)){mp_frame_unref(&frame);return;}
     bool backstep_preroll = fi && img->iive_backstep_preroll;
-    uint8_t curr_sig[384];
+    uint8_t curr_sig[IIVE_SIG_BYTES];
     bool has_curr_sig = false;
     double phase=seconds();
     bool pre_sr_hit = (use_pre && e->cached_pre_sr && fabsf(split - e->cached_split) < 1e-4f && img->pts != MP_NOPTS_VALUE && e->cached_pre_pts != MP_NOPTS_VALUE && fabs(img->pts - e->cached_pre_pts) < 1e-5);
@@ -464,7 +472,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
         if (e->previous && pair_dt > 0.35) {
             dup = true;
             if (has_curr_sig) {
-                memcpy(e->temporal.prev_sig, curr_sig, 384);
+                memcpy(e->temporal.prev_sig, curr_sig, IIVE_SIG_BYTES);
                 e->temporal.has_prev = true;
                 e->temporal.dropped_streak = 0;
             }
@@ -475,8 +483,8 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             }
             if (has_curr_sig) {
                 int eff_dec = o->pre_decimate > 0 ? o->pre_decimate : 1;
-                struct iive_temporal_result tr = iive_temporal_analyze(
-                    &e->temporal, curr_sig, eff_dec, pair_dt, max_drop);
+                struct iive_temporal_result tr = iive_temporal_analyze_ex(
+                    &e->temporal, curr_sig, IIVE_SIG_BYTES, eff_dec, pair_dt, max_drop);
                 e->last_cadence = tr.cadence;
                 e->last_scene_event = tr.scene_event;
                 e->last_noise_floor = (float)tr.noise_floor;
@@ -585,16 +593,21 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             if (is_animesr && input) {
                 if (!has_curr_sig) has_curr_sig = iive_surface_luma_sig(&e->normalizer, input, curr_sig);
                 if (e->cached_output && e->has_cached_sig && has_curr_sig && fabsf(split - e->cached_split) < 1e-4f) {
-                    int sum_abs = 0, max_abs = 0, outliers = 0;
+                    int sum_abs = 0, max_abs = 0, outliers = 0, chroma_sum_abs = 0;
                     for (int i = 0; i < 384; i++) {
                         int d = abs((int)curr_sig[i] - (int)e->cached_sig[i]);
                         sum_abs += d;
                         if (d > max_abs) max_abs = d;
                         if (d >= 5) outliers++;
                     }
+                    if (curr_sig[IIVE_SIG_CHROMA_FLAG_OFF] == 1 && e->cached_sig[IIVE_SIG_CHROMA_FLAG_OFF] == 1) {
+                        for (int i = 0; i < 48; i++) {
+                            chroma_sum_abs += abs((int)curr_sig[IIVE_SIG_CHROMA_CB_OFF + i] - (int)e->cached_sig[IIVE_SIG_CHROMA_CB_OFF + i]);
+                        }
+                    }
                     // Tolerate mild DVD/WebRip compression noise across the 24x16 grid
-                    // while preserving fresh ANE inference for localized eye/mouth/subtitle motion.
-                    if (sum_abs <= 420 && max_abs <= 6 && outliers <= 3) animesr_sig_reuse = true;
+                    // while preserving fresh ANE inference for localized eye/mouth/subtitle/chroma motion.
+                    if (sum_abs <= 420 && max_abs <= 6 && outliers <= 3 && chroma_sum_abs <= 96) animesr_sig_reuse = true;
                 }
             }
             if(pre_sr_hit) {
@@ -646,7 +659,7 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
                         if (is_shared_surf) e->cached_input=CVPixelBufferRetain(input);
                         e->cached_output=CVPixelBufferRetain(pixels);e->cached_left=e->input_left;e->cached_split=split;
                         if (is_animesr && has_curr_sig) {
-                            memcpy(e->cached_sig, curr_sig, 384);
+                            memcpy(e->cached_sig, curr_sig, IIVE_SIG_BYTES);
                             e->has_cached_sig = true;
                         }
                     }
@@ -830,7 +843,7 @@ static void *worker(void *arg)
             uint64_t output_bytes=0;
             for(int i=0;i<b.count;i++)if(b.frames[i].type==MP_FRAME_VIDEO) {
                 struct mp_image *img=b.frames[i].data;
-                uint64_t bytes=iive_queue_frame_estimate(img->w,img->h);
+                uint64_t bytes=iive_queue_frame_estimate_bpp_half(img->w,img->h,img_bpp_half(img));
                 if(bytes>output_bytes)output_bytes=bytes;
             }
             if(output_bytes)p->output_frame_bytes=output_bytes;
@@ -929,7 +942,7 @@ static void process(struct mp_filter *f)
     // A resolution change may leave larger old frames in the ready queue.
     for(int i=0;i<p->ready.count;i++)if(p->ready.frames[i].type==MP_FRAME_VIDEO) {
         struct mp_image *img=p->ready.frames[i].data;
-        uint64_t bytes=iive_queue_frame_estimate(img->w,img->h);
+        uint64_t bytes=iive_queue_frame_estimate_bpp_half(img->w,img->h,img_bpp_half(img));
         if(bytes>frame_bytes)frame_bytes=bytes;
     }
     p->memory_prefetch_limit=iive_queue_prefetch_limit(frame_bytes,p->opts->mode==1?3:2,CAPACITY/2);

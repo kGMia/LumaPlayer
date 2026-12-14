@@ -8,7 +8,7 @@ struct iive_normalizer { void *engine; bool attempted; };
 // Normalizes supported VT NV12 or P010 on the GPU into the caller's pooled NV12 destination.
 // Returns false for unsupported input/GPU failure; caller retains its swscale fallback.
 bool iive_surface_normalize(struct iive_normalizer *normalizer, CVPixelBufferRef destination, const struct mp_image *image);
-bool iive_surface_normalize_with_sig(struct iive_normalizer *normalizer, CVPixelBufferRef destination, const struct mp_image *image, uint8_t out_sig[384]);
+bool iive_surface_normalize_with_sig(struct iive_normalizer *normalizer, CVPixelBufferRef destination, const struct mp_image *image, uint8_t out_sig[512]);
 void iive_surface_normalizer_destroy(struct iive_normalizer *normalizer);
 // Wraps normalized model/input-pool NV12 (BT.709 matrix, limited range, centered chroma).
 // Not for arbitrary decoder buffers. Consumes the +1 reference, including on failure.
@@ -36,6 +36,6 @@ CVPixelBufferRef iive_surface_acquire_hdr_p010_ex(const struct mp_image *image, 
 bool iive_surface_supported_input(const struct mp_image *image);
 // Scales/converts a software or VideoToolbox hardware frame into dst via mp_sws_scale.
 int iive_surface_scale_input(struct mp_sws_context *sws, struct mp_image *dst, struct mp_image *src);
-// Extracts a 6x4 interior luma signature (384 bytes) via Metal GPU without locking IOSurface on CPU;
+// Extracts a 512-byte interior luma+chroma signature via Metal GPU without locking IOSurface on CPU;
 // falls back to CPU read only for non-IOSurface buffers.
-bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef buf, uint8_t sig[384]);
+bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef buf, uint8_t sig[512]);

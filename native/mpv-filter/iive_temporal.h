@@ -65,12 +65,17 @@ static inline const char *iive_cadence_name(enum iive_cadence_state c) {
     }
 }
 
-#define IIVE_TEMP_NOISE_WIN 20
-#define IIVE_TEMP_RUN_WIN   12
-#define IIVE_CORE_BLOCKS    18
+#define IIVE_TEMP_NOISE_WIN      20
+#define IIVE_TEMP_RUN_WIN        12
+#define IIVE_CORE_BLOCKS         18
+#define IIVE_SIG_LUMA_BYTES      384
+#define IIVE_SIG_CHROMA_CB_OFF   384
+#define IIVE_SIG_CHROMA_CR_OFF   408
+#define IIVE_SIG_CHROMA_FLAG_OFF 432
+#define IIVE_SIG_BYTES           512
 
 struct iive_temporal_state {
-    uint8_t prev_sig[384];
+    uint8_t prev_sig[IIVE_SIG_BYTES];
     bool has_prev;
 
     /* Sliding window of recent core_trimmed_mad values for online noise floor. */
@@ -128,6 +133,7 @@ struct iive_temporal_result {
     double zncc;
     double mean_delta;
     double core_trimmed_mad;
+    double chroma_mad;
     double noise_floor;
     double grad_orient_diff;
     double pan_gain;
@@ -452,15 +458,26 @@ static inline bool iive_estimate_global_motion(const uint8_t cur[384],
             (inlier_gain >= 0.35));
 }
 
+static inline void iive_temporal_store_sig(uint8_t dst[IIVE_SIG_BYTES], const uint8_t *src, int len) {
+    if (len >= IIVE_SIG_BYTES) {
+        memcpy(dst, src, IIVE_SIG_BYTES);
+    } else {
+        memcpy(dst, src, IIVE_SIG_LUMA_BYTES);
+        memset(dst + IIVE_SIG_LUMA_BYTES, 0, IIVE_SIG_BYTES - IIVE_SIG_LUMA_BYTES);
+    }
+}
+
 /*
  * Main per-frame entry point. Must be called BEFORE RIFE inference.
+ *   curr_len:     384 (luma-only) or 512 (2x2-pooled luma + 24-block Cb/Cr chroma)
  *   pre_decimate: 0=off, 1=conservative, 2=moderate, 3=anime-core
  *   pair_dt:      PTS delta from previous retained frame in seconds
  *   max_drop:     maximum consecutive duplicate frames allowed to drop
  */
-static inline struct iive_temporal_result iive_temporal_analyze(
+static inline struct iive_temporal_result iive_temporal_analyze_ex(
     struct iive_temporal_state *st,
-    const uint8_t curr[384],
+    const uint8_t *curr,
+    int curr_len,
     int pre_decimate,
     double pair_dt,
     int max_drop
@@ -473,9 +490,9 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     out.cadence_confidence = st ? st->cadence_confidence : 0.0f;
     out.drba_scale = 1.0f;
 
-    if (!st || !curr) return out;
+    if (!st || !curr || curr_len < IIVE_SIG_LUMA_BYTES) return out;
     if (!st->has_prev) {
-        memcpy(st->prev_sig, curr, 384);
+        iive_temporal_store_sig(st->prev_sig, curr, curr_len);
         st->has_prev = true;
         st->dropped_streak = 0;
         return out;
@@ -517,9 +534,22 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     double denom = sqrt(var_a * var_b);
     double zncc = denom > 1e-3 ? (cov / denom) : (abs_mean_delta < 4.0 ? 1.0 : 0.0);
 
+    bool has_chroma = (curr_len >= IIVE_SIG_BYTES &&
+                       curr[IIVE_SIG_CHROMA_FLAG_OFF] == 1 &&
+                       st->prev_sig[IIVE_SIG_CHROMA_FLAG_OFF] == 1);
+    double chroma_mad = 0.0;
+    if (has_chroma) {
+        double c_abs = 0.0;
+        for (int i = 0; i < 48; i++) {
+            c_abs += (double)abs((int)curr[IIVE_SIG_CHROMA_CB_OFF + i] - (int)st->prev_sig[IIVE_SIG_CHROMA_CB_OFF + i]);
+        }
+        chroma_mad = c_abs / 48.0;
+    }
+
     out.hist_dist = hist_dist;
     out.zncc = zncc;
     out.mean_delta = mean_delta;
+    out.chroma_mad = chroma_mad;
 
     /* 2. Classify Scene Event: Flash vs Fade vs Hard Cut. */
     bool near_solid_a = (var_a / 384.0) < 12.0;
@@ -543,7 +573,8 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     if (!is_flash && !is_fade) {
         bool structural_break = (zncc < 0.36 && hist_dist >= 0.28 && global_mad >= 14.0);
         bool extreme_hist_break = (hist_dist >= 0.44 && global_mad >= 20.0 && zncc < 0.62);
-        if (structural_break || extreme_hist_break) {
+        bool chroma_hard_cut = has_chroma && (chroma_mad >= 22.0);
+        if (structural_break || extreme_hist_break || chroma_hard_cut) {
             is_hard_cut = true;
         }
     }
@@ -569,13 +600,13 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         memset(st->block_motion_conf, 0, sizeof(st->block_motion_conf));
         st->cadence = IIVE_CADENCE_UNKNOWN;
         st->cadence_confidence = 0.0f;
-        memcpy(st->prev_sig, curr, 384);
+        iive_temporal_store_sig(st->prev_sig, curr, curr_len);
 
         out.scene_event = IIVE_SCENE_HARD_CUT;
         out.cadence = IIVE_CADENCE_UNKNOWN;
         out.is_duplicate = false;
         out.skip_interpolation = true;
-        out.scene_confidence = (float)fmin(1.0, hist_dist * 1.8);
+        out.scene_confidence = (float)fmin(1.0, fmax(hist_dist * 1.8, chroma_mad / 28.0));
         out.drba_scale = 0.0f;
         return out;
     }
@@ -584,7 +615,7 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         st->flash_events++;
         st->flash_cooldown = 2;
         st->dropped_streak = 0;
-        memcpy(st->prev_sig, curr, 384);
+        iive_temporal_store_sig(st->prev_sig, curr, curr_len);
 
         out.scene_event = IIVE_SCENE_FLASH;
         out.is_duplicate = false;
@@ -871,6 +902,7 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     out.prev_dropped_streak = prev_dropped_streak;
     bool allow_dup = (pre_decimate > 0) && !is_fade && (st->flash_cooldown == 0) &&
                      !global_pan && !regional_mixed && (st->mixed_hold == 0) &&
+                     (!has_chroma || chroma_mad < 4.0) &&
                      (pair_dt > 0.0 && pair_dt < 0.25) &&
                      (st->dropped_streak < max_drop);
     bool is_dup = false;
@@ -936,7 +968,7 @@ static inline struct iive_temporal_result iive_temporal_analyze(
     } else {
         int completed_run = st->dropped_streak + 1;
         iive_temporal_record_run(st, completed_run);
-        memcpy(st->prev_sig, curr, 384);
+        iive_temporal_store_sig(st->prev_sig, curr, curr_len);
         st->dropped_streak = 0;
         out.is_duplicate = false;
     }
@@ -983,6 +1015,16 @@ static inline struct iive_temporal_result iive_temporal_analyze(
         out.drba_scale *= 0.70f;
     }
     return out;
+}
+
+static inline struct iive_temporal_result iive_temporal_analyze(
+    struct iive_temporal_state *st,
+    const uint8_t curr[384],
+    int pre_decimate,
+    double pair_dt,
+    int max_drop
+) {
+    return iive_temporal_analyze_ex(st, curr, IIVE_SIG_LUMA_BYTES, pre_decimate, pair_dt, max_drop);
 }
 
 #endif /* IIVE_TEMPORAL_H */

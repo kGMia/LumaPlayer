@@ -86,6 +86,11 @@ int32_t iive_stream_push_preroll_sig(void *handle,const void *pixels,double pts,
 // Same as iive_stream_push_preroll_sig, fusing split-screen comparison (left=prev, right=interp)
 // directly inside the final Metal kernel without CPU CVPixelBufferLockBaseAddress or split_pool.
 int32_t iive_stream_push_preroll_sig_split(void *handle,const void *pixels,double pts,int32_t preroll,const uint8_t *sig,int32_t sig_len,float split);
+// Same as iive_stream_push_preroll_sig_split with an explicit upstream temporal decision:
+//   decision == 0: auto (FrameProcessor runs its own interior signature analysis)
+//   decision == 1: interpolate (upstream iive_temporal_analyze cleared scene-cut/dup; skip Swift analysis)
+//   decision == 2: hold (upstream iive_temporal_analyze flagged hard-cut/flash/ghost-hold; reset & emit holds without preroll rebase)
+int32_t iive_stream_push_temporal(void *handle,const void *pixels,double pts,int32_t preroll,const uint8_t *sig,int32_t sig_len,float split,int32_t decision);
 int32_t iive_stream_finish(void *handle,double end_pts);
 // NULL when empty. Returned CVPixelBuffer is +1, released via release_frame.
 void *iive_stream_pop(void *handle,double *pts,int32_t *synthesized);

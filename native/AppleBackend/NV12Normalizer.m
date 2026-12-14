@@ -136,7 +136,7 @@ void *iive_nv12_create(void) { @autoreleasepool {
     engine.queue=sharedNormalizerQueue();
     engine.pipeline=cachedNormalizePipeline(engine.device);
     engine.lumaSigPipeline=cachedComputePipeline(engine.device, @"extractLumaSignature");
-    engine.lumaSigBuffer=[engine.device newBufferWithLength:384 options:MTLResourceStorageModeShared];
+    engine.lumaSigBuffer=[engine.device newBufferWithLength:512 options:MTLResourceStorageModeShared];
     CVMetalTextureCacheRef textures=NULL;
     if(!engine.queue || !engine.pipeline || CVMetalTextureCacheCreate(NULL,NULL,engine.device,NULL,&textures)!=kCVReturnSuccess)return NULL;
     engine.textures=textures;
@@ -151,7 +151,7 @@ bool iive_nv12_normalize_matrix(void *handle,CVPixelBufferRef source,CVPixelBuff
     return iive_nv12_normalize_matrix_and_sig(handle,source,destination,fullRange,leftChroma,bt601Matrix,NULL);
 }
 
-bool iive_nv12_normalize_matrix_and_sig(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma,bool bt601Matrix,uint8_t out_sig[384]) { @autoreleasepool {
+bool iive_nv12_normalize_matrix_and_sig(void *handle,CVPixelBufferRef source,CVPixelBufferRef destination,bool fullRange,bool leftChroma,bool bt601Matrix,uint8_t out_sig[512]) { @autoreleasepool {
     if(!handle || !source || !destination || source==destination)return false;
     IIVENormalizer *engine=(__bridge IIVENormalizer *)handle;
     size_t w=CVPixelBufferGetWidth(source),h=CVPixelBufferGetHeight(source);
@@ -204,15 +204,16 @@ bool iive_nv12_normalize_matrix_and_sig(void *handle,CVPixelBufferRef source,CVP
                 uint32_t isBGRA=0;
                 [encoder setComputePipelineState:engine.lumaSigPipeline];
                 [encoder setTexture:textures[0] atIndex:0];
+                [encoder setTexture:textures[1] atIndex:1];
                 [encoder setBuffer:engine.lumaSigBuffer offset:0 atIndex:0];
                 [encoder setBytes:&isBGRA length:sizeof(isBGRA) atIndex:1];
                 NSUInteger tg=MIN((NSUInteger)64,engine.lumaSigPipeline.maxTotalThreadsPerThreadgroup);
-                [encoder dispatchThreads:MTLSizeMake(384,1,1) threadsPerThreadgroup:MTLSizeMake(tg,1,1)];
+                [encoder dispatchThreads:MTLSizeMake(512,1,1) threadsPerThreadgroup:MTLSizeMake(tg,1,1)];
             }
             [encoder endEncoding];[command commit];[command waitUntilCompleted];
             ok=command.status==MTLCommandBufferStatusCompleted;
             if(ok && out_sig && engine.lumaSigPipeline && engine.lumaSigBuffer) {
-                memcpy(out_sig,engine.lumaSigBuffer.contents,384);
+                memcpy(out_sig,engine.lumaSigBuffer.contents,512);
             }
         }
     }
@@ -227,22 +228,28 @@ bool iive_nv12_normalize_matrix_and_sig(void *handle,CVPixelBufferRef source,CVP
     }
     return ok;
 }}
-bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[384]) { @autoreleasepool {
+bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[512]) { @autoreleasepool {
     if (!handle || !source || !out_sig || !CVPixelBufferGetIOSurface(source)) return false;
     IIVENormalizer *engine = (__bridge IIVENormalizer *)handle;
     if (!engine.lumaSigPipeline || !engine.lumaSigBuffer || !engine.textures) return false;
     OSType fmt = CVPixelBufferGetPixelFormatType(source);
-    MTLPixelFormat mtlFmt;
+    MTLPixelFormat mtlFmt, uvFmt = MTLPixelFormatInvalid;
     uint32_t isBGRA = 0;
-    size_t w = 0, h = 0;
+    size_t w = 0, h = 0, uw = 0, uh = 0;
     if (fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
         mtlFmt = MTLPixelFormatR16Unorm;
+        uvFmt = MTLPixelFormatRG16Unorm;
         w = CVPixelBufferGetWidthOfPlane(source, 0);
         h = CVPixelBufferGetHeightOfPlane(source, 0);
+        uw = CVPixelBufferGetWidthOfPlane(source, 1);
+        uh = CVPixelBufferGetHeightOfPlane(source, 1);
     } else if (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
         mtlFmt = MTLPixelFormatR8Unorm;
+        uvFmt = MTLPixelFormatRG8Unorm;
         w = CVPixelBufferGetWidthOfPlane(source, 0);
         h = CVPixelBufferGetHeightOfPlane(source, 0);
+        uw = CVPixelBufferGetWidthOfPlane(source, 1);
+        uh = CVPixelBufferGetHeightOfPlane(source, 1);
     } else if (fmt == kCVPixelFormatType_32BGRA) {
         mtlFmt = MTLPixelFormatBGRA8Unorm;
         isBGRA = 1;
@@ -251,37 +258,49 @@ bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[3
     } else {
         return false;
     }
-    if (w == 0 || h == 0) return false;
+    if (w == 0 || h == 0 || (!isBGRA && (uw == 0 || uh == 0))) return false;
     engine.frameCount++;
     if ((engine.frameCount & 63) == 0) {
         CVMetalTextureCacheFlush(engine.textures, 0);
     }
-    CVMetalTextureRef texRef = NULL;
+    CVMetalTextureRef texRef = NULL, uvTexRef = NULL;
     NSDictionary *attrs = @{(__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderRead)};
     CVReturn rc = CVMetalTextureCacheCreateTextureFromImage(NULL, engine.textures, source,
         (__bridge CFDictionaryRef)attrs, mtlFmt, w, h, 0, &texRef);
     if (rc != kCVReturnSuccess || !texRef) return false;
     id<MTLTexture> tex = CVMetalTextureGetTexture(texRef);
+    id<MTLTexture> uvTex = tex;
+    if (!isBGRA) {
+        rc = CVMetalTextureCacheCreateTextureFromImage(NULL, engine.textures, source,
+            (__bridge CFDictionaryRef)attrs, uvFmt, uw, uh, 1, &uvTexRef);
+        if (rc != kCVReturnSuccess || !uvTexRef) {
+            CFRelease(texRef);
+            return false;
+        }
+        uvTex = CVMetalTextureGetTexture(uvTexRef);
+    }
     bool ok = false;
-    if (tex) {
+    if (tex && uvTex) {
         id<MTLCommandBuffer> cmd = [engine.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (cmd && enc) {
             [enc setComputePipelineState:engine.lumaSigPipeline];
             [enc setTexture:tex atIndex:0];
+            [enc setTexture:uvTex atIndex:1];
             [enc setBuffer:engine.lumaSigBuffer offset:0 atIndex:0];
             [enc setBytes:&isBGRA length:sizeof(isBGRA) atIndex:1];
             NSUInteger tg = MIN((NSUInteger)64, engine.lumaSigPipeline.maxTotalThreadsPerThreadgroup);
-            [enc dispatchThreads:MTLSizeMake(384, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(512, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             if (cmd.status == MTLCommandBufferStatusCompleted) {
-                memcpy(out_sig, engine.lumaSigBuffer.contents, 384);
+                memcpy(out_sig, engine.lumaSigBuffer.contents, 512);
                 ok = true;
             }
         }
     }
+    if (uvTexRef) CFRelease(uvTexRef);
     CFRelease(texRef);
     return ok;
 }}

@@ -112,6 +112,13 @@ static void record_error(struct engine *e, const char *stage, int32_t code, doub
 }
 static bool output_error(int32_t *error,int32_t code) {*error=code;return false;}
 static double seconds(void) {struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec/1e9;}
+static int img_bpp_half(const struct mp_image *img) {
+    int fmt = (img->imgfmt == IMGFMT_VIDEOTOOLBOX && img->params.hw_subfmt)
+        ? img->params.hw_subfmt : img->imgfmt;
+    if (fmt == IMGFMT_NV12) return 3;
+    if (fmt == IMGFMT_P010) return 6;
+    return 8;
+}
 static void discard(struct batch *b) {for(int i=0;i<b->count;i++)mp_frame_unref(&b->frames[i]);memset(b,0,sizeof(*b));}
 static bool append(struct batch *b, struct mp_frame frame, bool synthesized) {
     if(b->count==CAPACITY){mp_frame_unref(&frame);return false;}
@@ -404,7 +411,7 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         mp_frame_unref(&frame);return;
     }
     bool backstep_preroll=img->iive_backstep_preroll;
-    uint8_t curr_sig[384];
+    uint8_t curr_sig[IIVE_SIG_BYTES];
     bool has_sig = false;
     bool skip_scene_ai = false;
     float effective_drba = drba;
@@ -413,8 +420,8 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         if (has_sig) {
             double pair_dt = e->previous ? (img->pts - e->previous->pts) : 0.0;
             int max_drop = o->max_drop > 0 ? o->max_drop : (o->pre_decimate == 3 ? 3 : 4);
-            struct iive_temporal_result tr = iive_temporal_analyze(
-                &e->temporal, curr_sig, o->pre_decimate, pair_dt, max_drop);
+            struct iive_temporal_result tr = iive_temporal_analyze_ex(
+                &e->temporal, curr_sig, IIVE_SIG_BYTES, o->pre_decimate, pair_dt, max_drop);
             e->last_cadence = tr.cadence;
             e->last_scene_event = tr.scene_event;
             e->last_noise_floor = (float)tr.noise_floor;
@@ -436,7 +443,8 @@ static void run_job(struct engine *e, const struct opts *o, struct mp_frame fram
         iive_stream_set_drba(e->stream, effective_drba);
         e->active_drba = effective_drba;
     }
-    int n=pixels?iive_stream_push_preroll_sig_split(e->stream,pixels,img->pts,(backstep_preroll || skip_scene_ai)?1:0,has_sig?curr_sig:NULL,has_sig?384:0,split):-1;
+    int32_t temporal_decision = (!has_sig || backstep_preroll) ? 0 : (skip_scene_ai ? 2 : 1);
+    int n=pixels?iive_stream_push_temporal(e->stream,pixels,img->pts,backstep_preroll?1:0,(temporal_decision==0 && has_sig)?curr_sig:NULL,(temporal_decision==0 && has_sig)?IIVE_SIG_BYTES:0,split,temporal_decision):-1;
     if(backstep_preroll)e->preroll_bypassed++;
     if(pixels && n<0){error=iive_stream_last_error(e->stream);error_stage="push";}
     if(n>=0)e->timing_valid=iive_stream_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms)==1;
@@ -573,7 +581,7 @@ static void *worker(void *arg)
             uint64_t output_bytes=0;
             for(int i=0;i<b.count;i++)if(b.frames[i].type==MP_FRAME_VIDEO) {
                 struct mp_image *img=b.frames[i].data;
-                uint64_t bytes=iive_queue_frame_estimate(img->w,img->h);
+                uint64_t bytes=iive_queue_frame_estimate_bpp_half(img->w,img->h,img_bpp_half(img));
                 if(bytes>output_bytes)output_bytes=bytes;
             }
             if(output_bytes)p->output_frame_bytes=output_bytes;
@@ -685,7 +693,7 @@ static void process(struct mp_filter *f)
     // A resolution change may leave larger old frames in the ready queue.
     for(int i=0;i<p->ready.count;i++)if(p->ready.frames[i].type==MP_FRAME_VIDEO) {
         struct mp_image *img=p->ready.frames[i].data;
-        uint64_t bytes=iive_queue_frame_estimate(img->w,img->h);
+        uint64_t bytes=iive_queue_frame_estimate_bpp_half(img->w,img->h,img_bpp_half(img));
         if(bytes>frame_bytes)frame_bytes=bytes;
     }
     p->memory_prefetch_limit=iive_queue_prefetch_limit(frame_bytes,CAPACITY+1,CAPACITY/2);

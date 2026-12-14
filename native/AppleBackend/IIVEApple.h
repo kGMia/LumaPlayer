@@ -46,9 +46,9 @@ void iive_apple_prewarm_fi_hdr(int width, int height, int multiplier, int qualit
 void *iive_nv12_create(void);
 bool iive_nv12_normalize(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma);
 bool iive_nv12_normalize_matrix(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix);
-// Fused single-MTLCommandBuffer normalize + 384-byte luma signature extraction.
-bool iive_nv12_normalize_matrix_and_sig(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix, uint8_t out_sig[384]);
-bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[384]);
+// Fused single-MTLCommandBuffer normalize + 512-byte luma+chroma signature extraction.
+bool iive_nv12_normalize_matrix_and_sig(void *handle, CVPixelBufferRef source, CVPixelBufferRef destination, bool full_range, bool left_chroma, bool bt601_matrix, uint8_t out_sig[512]);
+bool iive_nv12_luma_sig(void *handle, CVPixelBufferRef source, uint8_t out_sig[512]);
 void iive_nv12_destroy(void *handle);
 // Quality-first Vintage Anime 2x Neural Super-Resolution & Restoration (Core ML / ANE, SPAN FP16).
 void *iive_animesr_create(int width, int height, int is_10bit, const char *model_path);

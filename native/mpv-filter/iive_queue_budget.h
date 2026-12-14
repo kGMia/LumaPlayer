@@ -10,12 +10,28 @@
 // A mandatory batch may exceed the target; empty queues must always make progress.
 #define IIVE_QUEUE_SURFACE_TARGET (UINT64_C(128) * 1024 * 1024)
 
-// Supported enhancement outputs are NV12/BGRA8. Budget conservatively at four
-// bytes/pixel with 256-byte row alignment; this is not measured resident memory.
-static inline uint64_t iive_queue_frame_estimate(int width, int height) {
+// Format-aware surface byte estimate with 256-byte row alignment:
+//   bpp_half == 3: NV12  (1.5 B/px = Y 1 B/px + UV 0.5 B/px)
+//   bpp_half == 6: P010  (3.0 B/px = Y 2 B/px + UV 1.0 B/px)
+//   bpp_half == 8: BGRA8 (4.0 B/px, default conservative estimate)
+static inline uint64_t iive_queue_frame_estimate_bpp_half(int width, int height, int bpp_half) {
     if (width <= 0 || height <= 0) return 0;
-    uint64_t row = ((uint64_t)width * 4 + 255) & ~UINT64_C(255);
-    return row * (uint64_t)height;
+    uint64_t w = (uint64_t)width, h = (uint64_t)height;
+    if (bpp_half == 3) {
+        uint64_t row = (w + 255) & ~UINT64_C(255);
+        return row * h + row * ((h + 1) / 2);
+    }
+    if (bpp_half == 6) {
+        uint64_t row = (w * 2 + 255) & ~UINT64_C(255);
+        return row * h + row * ((h + 1) / 2);
+    }
+    uint64_t row = (w * 4 + 255) & ~UINT64_C(255);
+    return row * h;
+}
+
+// Backward-compatible conservative 4 B/px estimate.
+static inline uint64_t iive_queue_frame_estimate(int width, int height) {
+    return iive_queue_frame_estimate_bpp_half(width, height, 8);
 }
 
 // Reserve the largest worker batch plus one frame handed downstream. Keep this

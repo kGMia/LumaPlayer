@@ -80,38 +80,94 @@ kernel void normalizeNV12(texture2d<float, access::read> y [[texture(0)]],
     }
 }
 
-// Extracts a 6x4 interior block-grid luma signature (24 blocks x 16 samples = 384 bytes)
-// directly from an IOSurface-backed Metal texture (NV12 R8Unorm, P010 R16Unorm, or BGRA8Unorm)
-// without CPU CVPixelBufferLockBaseAddress.
+// Extracts a 512-byte interior block-grid signature directly from IOSurface-backed Metal textures
+// (NV12 R8Unorm+RG8Unorm, P010 R16Unorm+RG16Unorm, or BGRA8Unorm) without CPU lock:
+//   [0..383]   : 6x4 blocks x 4x4 sub-cells of 2x2 locally pooled luma (anti-aliased against grain)
+//   [384..407] : 24-block mean Cb (0..255, neutral 128)
+//   [408..431] : 24-block mean Cr (0..255, neutral 128)
+//   [432]      : 1 (chroma-valid marker)
+//   [433..511] : 0 (reserved)
 kernel void extractLumaSignature(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::read> srcUV [[texture(1)]],
                                  device uchar *outSig [[buffer(0)]],
                                  constant uint &isBGRA [[buffer(1)]],
                                  uint tid [[thread_position_in_grid]]) {
-    if (tid >= 384u) return;
+    if (tid >= 512u) return;
+    if (tid == 432u) { outSig[432] = 1; return; }
+    if (tid > 432u) { outSig[tid] = 0; return; }
     uint w = src.get_width();
     uint h = src.get_height();
-    if (w == 0u || h == 0u) { outSig[tid] = 0; return; }
+    if (w == 0u || h == 0u) { outSig[tid] = (tid >= 384u) ? 128 : 0; return; }
     uint x0 = w / 8u, x1 = w - x0;
     uint y0 = h / 7u, y1 = h - y0;
     if (x1 < x0 + 24u || y1 < y0 + 16u) { x0 = 0u; x1 = w; y0 = 0u; y1 = h; }
     uint cellW = max(4u, (x1 - x0) / 6u);
     uint cellH = max(4u, (y1 - y0) / 4u);
-    uint blk = tid >> 4u;
-    uint sub = tid & 15u;
+
+    if (tid < 384u) {
+        uint blk = tid >> 4u;
+        uint sub = tid & 15u;
+        uint gy = blk / 6u;
+        uint gx = blk % 6u;
+        uint sy = sub >> 2u;
+        uint sx = sub & 3u;
+        uint subX0 = x0 + gx * cellW + (sx * cellW) / 4u;
+        uint subY0 = y0 + gy * cellH + (sy * cellH) / 4u;
+        uint stepX = max(1u, cellW / 8u);
+        uint stepY = max(1u, cellH / 8u);
+        float sum = 0.0f;
+        for (uint iy = 0u; iy < 2u; iy++) {
+            uint y = min(h - 1u, subY0 + iy * stepY);
+            for (uint ix = 0u; ix < 2u; ix++) {
+                uint x = min(w - 1u, subX0 + ix * stepX);
+                float4 px = src.read(uint2(x, y));
+                if (isBGRA != 0u) {
+                    float r = clamp(px.r, 0.0f, 1.0f) * 255.0f;
+                    float g = clamp(px.g, 0.0f, 1.0f) * 255.0f;
+                    float b = clamp(px.b, 0.0f, 1.0f) * 255.0f;
+                    sum += (77.0f * r + 150.0f * g + 29.0f * b) * (1.0f / 256.0f);
+                } else {
+                    sum += clamp(px.r, 0.0f, 1.0f) * 255.0f;
+                }
+            }
+        }
+        outSig[tid] = uchar(clamp(sum * 0.25f + 0.5f, 0.0f, 255.0f));
+        return;
+    }
+
+    // tid in [384..431]: 24-block Cb ([384..407]) and Cr ([408..431]) mean over 4x4 block samples.
+    bool isCr = (tid >= 408u);
+    uint blk = isCr ? (tid - 408u) : (tid - 384u);
     uint gy = blk / 6u;
     uint gx = blk % 6u;
-    uint sy = sub >> 2u;
-    uint sx = sub & 3u;
-    uint x = min(w - 1u, x0 + gx * cellW + (sx * cellW) / 4u);
-    uint y = min(h - 1u, y0 + gy * cellH + (sy * cellH) / 4u);
-    float4 px = src.read(uint2(x, y));
-    if (isBGRA != 0u) {
-        uint r = uint(clamp(px.r, 0.0f, 1.0f) * 255.0f + 0.5f);
-        uint g = uint(clamp(px.g, 0.0f, 1.0f) * 255.0f + 0.5f);
-        uint b = uint(clamp(px.b, 0.0f, 1.0f) * 255.0f + 0.5f);
-        outSig[tid] = uchar((77u * r + 150u * g + 29u * b) >> 8u);
-    } else {
-        outSig[tid] = uchar(clamp(px.r * 255.0f + 0.5f, 0.0f, 255.0f));
+    uint bx0 = x0 + gx * cellW;
+    uint by0 = y0 + gy * cellH;
+    uint uw = srcUV.get_width();
+    uint uh = srcUV.get_height();
+    float csum = 0.0f;
+    for (uint sy = 0u; sy < 4u; sy++) {
+        uint y = min(h - 1u, by0 + (sy * cellH) / 4u);
+        for (uint sx = 0u; sx < 4u; sx++) {
+            uint x = min(w - 1u, bx0 + (sx * cellW) / 4u);
+            if (isBGRA != 0u) {
+                float4 px = src.read(uint2(x, y));
+                float r = clamp(px.r, 0.0f, 1.0f);
+                float g = clamp(px.g, 0.0f, 1.0f);
+                float b = clamp(px.b, 0.0f, 1.0f);
+                float c = isCr
+                    ? (128.0f + ( 0.500000f * r - 0.454153f * g - 0.045847f * b) * 224.0f)
+                    : (128.0f + (-0.114572f * r - 0.385428f * g + 0.500000f * b) * 224.0f);
+                csum += clamp(c, 0.0f, 255.0f);
+            } else if (uw > 0u && uh > 0u) {
+                uint ux = min(uw - 1u, x >> 1u);
+                uint uy = min(uh - 1u, y >> 1u);
+                float2 uv = srcUV.read(uint2(ux, uy)).rg;
+                csum += clamp((isCr ? uv.y : uv.x) * 255.0f, 0.0f, 255.0f);
+            } else {
+                csum += 128.0f;
+            }
+        }
     }
+    outSig[tid] = uchar(clamp(csum * (1.0f / 16.0f) + 0.5f, 0.0f, 255.0f));
 }
 

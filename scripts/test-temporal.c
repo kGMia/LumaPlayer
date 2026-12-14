@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "iive_temporal.h"
+#include "iive_queue_budget.h"
 
 static void set_px(uint8_t sig[384], int x, int y, uint8_t val) {
     int gx = x >> 2, gy = y >> 2, sx = x & 3, sy = y & 3;
@@ -422,6 +423,69 @@ static void test_heavy_480p_dvd_grain_convergence(void) {
            st.noise_floor, dups);
 }
 
+/* 13. Equal-luma pure-chroma hard-cut detection & subtle chroma duplicate guard (512B sig). */
+static void test_chroma_cut_and_dup_guard(void) {
+    struct iive_temporal_state st;
+    iive_temporal_reset_all(&st);
+
+    uint8_t a[IIVE_SIG_BYTES], b[IIVE_SIG_BYTES], c[IIVE_SIG_BYTES];
+    memset(a, 0, sizeof(a));
+    fill_bg_pattern(a, 0, 0);
+    memset(a + IIVE_SIG_CHROMA_CB_OFF, 100, 24);
+    memset(a + IIVE_SIG_CHROMA_CR_OFF, 180, 24);
+    a[IIVE_SIG_CHROMA_FLAG_OFF] = 1;
+
+    /* Identical luma + identical chroma -> duplicate. */
+    iive_temporal_analyze_ex(&st, a, IIVE_SIG_BYTES, 3, 1.0 / 24.0, 3);
+    struct iive_temporal_result r_dup = iive_temporal_analyze_ex(&st, a, IIVE_SIG_BYTES, 3, 1.0 / 24.0, 3);
+    assert(r_dup.is_duplicate);
+    assert(r_dup.chroma_mad < 0.01);
+
+    /* Identical luma + subtle chroma shift (chroma_mad = 6.0) -> NOT duplicate, NOT hard cut. */
+    memcpy(b, a, sizeof(b));
+    memset(b + IIVE_SIG_CHROMA_CB_OFF, 106, 24);
+    memset(b + IIVE_SIG_CHROMA_CR_OFF, 174, 24);
+    struct iive_temporal_result r_shift = iive_temporal_analyze_ex(&st, b, IIVE_SIG_BYTES, 3, 1.0 / 24.0, 3);
+    assert(!r_shift.is_duplicate);
+    assert(r_shift.scene_event == IIVE_SCENE_NORMAL);
+    assert(fabs(r_shift.chroma_mad - 6.0) < 0.01);
+
+    /* Identical luma + pure chroma hard cut (red -> blue, chroma_mad = 60.0 >= 22.0). */
+    memcpy(c, b, sizeof(c));
+    memset(c + IIVE_SIG_CHROMA_CB_OFF, 166, 24);
+    memset(c + IIVE_SIG_CHROMA_CR_OFF, 114, 24);
+    struct iive_temporal_result r_cut = iive_temporal_analyze_ex(&st, c, IIVE_SIG_BYTES, 3, 1.0 / 24.0, 3);
+    assert(r_cut.scene_event == IIVE_SCENE_HARD_CUT);
+    assert(r_cut.skip_interpolation);
+    assert(!r_cut.is_duplicate);
+    assert(r_cut.drba_scale == 0.0f);
+    assert(r_cut.chroma_mad >= 59.0);
+    printf("  [PASS] 13. Equal-luma pure-chroma cut & chroma dup guard (shift=%.1f, cut=%.1f)\n",
+           r_shift.chroma_mad, r_cut.chroma_mad);
+}
+
+/* 14. Pixel-format-aware queue byte estimation (NV12 1.5 B/px, P010 3.0 B/px, BGRA 4.0 B/px). */
+static void test_queue_budget_format_aware(void) {
+    uint64_t nv12_1080 = iive_queue_frame_estimate_bpp_half(1920, 1080, 3);
+    uint64_t p010_1080 = iive_queue_frame_estimate_bpp_half(1920, 1080, 6);
+    uint64_t bgra_1080 = iive_queue_frame_estimate_bpp_half(1920, 1080, 8);
+    assert(bgra_1080 == iive_queue_frame_estimate(1920, 1080));
+    assert(nv12_1080 > 3000000 && nv12_1080 < p010_1080);
+    assert(p010_1080 < bgra_1080);
+
+    uint64_t nv12_4k = iive_queue_frame_estimate_bpp_half(3840, 2160, 3);
+    uint64_t p010_4k = iive_queue_frame_estimate_bpp_half(3840, 2160, 6);
+    uint64_t bgra_4k = iive_queue_frame_estimate_bpp_half(3840, 2160, 8);
+    int lim_nv12_4k = iive_queue_prefetch_limit(nv12_4k, 4, 8);
+    int lim_bgra_4k = iive_queue_prefetch_limit(bgra_4k, 4, 8);
+    assert(nv12_4k < p010_4k && p010_4k < bgra_4k);
+    assert(lim_nv12_4k >= lim_bgra_4k);
+    printf("  [PASS] 14. Format-aware queue byte budget (4K NV12=%.1fMB P010=%.1fMB BGRA=%.1fMB)\n",
+           (double)nv12_4k / (1024.0 * 1024.0),
+           (double)p010_4k / (1024.0 * 1024.0),
+           (double)bgra_4k / (1024.0 * 1024.0));
+}
+
 int main(void) {
     printf("=== Luma Player Temporal Cadence & Scene Regression Suite ===\n");
     test_duplicate_vs_cel_line_art();
@@ -436,6 +500,8 @@ int main(void) {
     test_cadence_aware_decimation();
     test_gap_aware_anime_ghost_hold();
     test_heavy_480p_dvd_grain_convergence();
-    printf("=== All 12 temporal regression tests PASSED ===\n");
+    test_chroma_cut_and_dup_guard();
+    test_queue_budget_format_aware();
+    printf("=== All 14 temporal regression tests PASSED ===\n");
     return 0;
 }

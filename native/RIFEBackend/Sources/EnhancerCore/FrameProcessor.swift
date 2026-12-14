@@ -88,13 +88,14 @@ public final class FrameProcessor {
   }
   return false
  }
- public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false,precomputedSignature:[UInt8]?=nil,splitRatio:Float=0.0) throws -> [VideoFrame] {
+ public func push(_ pixels:CVPixelBuffer,pts:CMTime,preroll:Bool=false,precomputedSignature:[UInt8]?=nil,splitRatio:Float=0.0,externalDecision:Int32=0) throws -> [VideoFrame] {
   lastTiming=nil
   guard pts.isNumeric,CVPixelBufferGetWidth(pixels)==width,CVPixelBufferGetHeight(pixels)==height,[kCVPixelFormatType_32BGRA,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange].contains(CVPixelBufferGetPixelFormatType(pixels)) else {throw BackendError.invalid("Expected fixed-size BGRA8, NV12, or P010 and numeric PTS")}
-  let validPreSig=(precomputedSignature?.count == 384) ? precomputedSignature : nil
+  let useExternal=(externalDecision==1 || externalDecision==2)
+  let validPreSig=(!useExternal && precomputedSignature?.count == 384) ? precomputedSignature : nil
   guard let (prev,prevPTS)=previous else {
    if preroll { needsPrerollRebase=true }
-   else { _=try stream.push(pixels,timesteps:[]);previousSignature=validPreSig ?? Self.signature(pixels) }
+   else { _=try stream.push(pixels,timesteps:[]);previousSignature=useExternal ? nil : (validPreSig ?? Self.signature(pixels)) }
    previous=(pixels,pts);return []
   }
   guard CVPixelBufferGetPixelFormatType(prev)==CVPixelBufferGetPixelFormatType(pixels) else {throw BackendError.invalid("Reset stream before changing input format")}
@@ -124,33 +125,41 @@ public final class FrameProcessor {
   }
   if needsPrerollRebase {
    stream.reset();_=try stream.push(prev,timesteps:[])
-   previousSignature=Self.signature(prev);needsPrerollRebase=false
+   previousSignature=useExternal ? nil : Self.signature(prev);needsPrerollRebase=false
   }
   if preparation != nil {
-   previous=(pixels,pts);previousSignature=validPreSig ?? Self.signature(pixels)
+   previous=(pixels,pts);previousSignature=useExternal ? nil : (validPreSig ?? Self.signature(pixels))
    return schedule.map {VideoFrame(pixels:prev,pts:$0.pts,synthesized:false)}
   }
   if fallback {
    previous=(pixels,pts);previousSignature=nil
    return [VideoFrame(pixels:prev,pts:prevPTS,synthesized:false)]
   }
-  let signature=validPreSig ?? Self.signature(pixels)
-  let analysis=Self.analyzeInterior(previousSignature,signature)
-  // Match Apple FI's 6x4 interior block-grid analysis: ignore outer watermark/ticker margins,
-  // scale cut threshold in dark/night scenes (avgLuma < 55) so low-key cuts aren't missed,
-  // and allow VFR/mpdecimate 4x intervals up to 0.35s without false scene-cut holds.
-  let lumaScale=min(1.0, max(0.38, analysis.avgLuma / 55.0))
-  let cut=(analysis.mean>42.0*lumaScale && analysis.normMean>28.0*lumaScale) || span>0.35 || (fixedFactor==0 && schedule.count>16)
-  // When upstream vf_iive_rife already ran full iive_temporal_analyze (signaled via validPreSig),
-  // only hold near-bit-identical frames so protected subtle anime micro-motion (lip-flap/blinks)
-  // is interpolated rather than overridden by the coarser grainyStatic heuristic.
+  let signature:[UInt8]?
+  let cut:Bool
   let duplicate:Bool
-  if validPreSig != nil {
-   duplicate=(analysis.trimmedMean<0.15) && (analysis.maxBlockMad<0.60) && (analysis.movingBlocks==0)
+  if useExternal {
+   // Single source of truth: upstream C iive_temporal_analyze already classified scene cuts,
+   // flashes, duplicates, and anime ghost-holds on the GPU signature; skip redundant Swift analysis.
+   signature=nil
+   let spanGuard=span>0.35 || (fixedFactor==0 && schedule.count>16)
+   cut=(externalDecision==2) || spanGuard
+   duplicate=false
   } else {
-   let strictDup=(analysis.trimmedMean<0.45) && (analysis.maxBlockMad<2.2) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<5)
-   let grainyStatic=(analysis.trimmedMean<0.95) && (analysis.maxBlockShift<0.75) && (analysis.movingBlocks<=1) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<4)
-   duplicate=strictDup || grainyStatic
+   signature=validPreSig ?? Self.signature(pixels)
+   let analysis=Self.analyzeInterior(previousSignature,signature)
+   // Match Apple FI's 6x4 interior block-grid analysis: ignore outer watermark/ticker margins,
+   // scale cut threshold in dark/night scenes (avgLuma < 55) so low-key cuts aren't missed,
+   // and allow VFR/mpdecimate 4x intervals up to 0.35s without false scene-cut holds.
+   let lumaScale=min(1.0, max(0.38, analysis.avgLuma / 55.0))
+   cut=(analysis.mean>42.0*lumaScale && analysis.normMean>28.0*lumaScale) || span>0.35 || (fixedFactor==0 && schedule.count>16)
+   if validPreSig != nil {
+    duplicate=(analysis.trimmedMean<0.15) && (analysis.maxBlockMad<0.60) && (analysis.movingBlocks==0)
+   } else {
+    let strictDup=(analysis.trimmedMean<0.45) && (analysis.maxBlockMad<2.2) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<5)
+    let grainyStatic=(analysis.trimmedMean<0.95) && (analysis.maxBlockShift<0.75) && (analysis.movingBlocks<=1) && (analysis.strongBlocks==0) && (analysis.subtlePanBlocks<4)
+    duplicate=strictDup || grainyStatic
+   }
   }
   if cut {sceneCuts+=1};if duplicate {duplicates+=1}
   let times=schedule.filter{$0.fraction>0.000001}.map(\.fraction)

@@ -309,7 +309,7 @@ static bool iive_is_sdr_color(const struct mp_image *img) {
 static bool iive_is_sdr_bt709_matrix(const struct mp_image *img) {
     return iive_is_sdr_color(img) && img->params.repr.sys == PL_COLOR_SYSTEM_BT_709;
 }
-bool iive_surface_normalize_with_sig(struct iive_normalizer *normalizer, CVPixelBufferRef dst, const struct mp_image *img, uint8_t out_sig[384]) {
+bool iive_surface_normalize_with_sig(struct iive_normalizer *normalizer, CVPixelBufferRef dst, const struct mp_image *img, uint8_t out_sig[512]) {
     if (!img || (img->fields & MP_IMGFIELD_INTERLACED) || img->imgfmt!=IMGFMT_VIDEOTOOLBOX || !img->planes[3] ||
         !iive_is_sdr_color(img) ||
         (img->params.repr.sys!=PL_COLOR_SYSTEM_BT_709 && img->params.repr.sys!=PL_COLOR_SYSTEM_BT_601) ||
@@ -336,7 +336,7 @@ void iive_surface_normalizer_destroy(struct iive_normalizer *normalizer) {
     iive_nv12_destroy(normalizer->engine);
     *normalizer=(struct iive_normalizer){0};
 }
-bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef buf, uint8_t sig[384]) {
+bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef buf, uint8_t sig[512]) {
     if (!buf || !sig) return false;
     if (normalizer && CVPixelBufferGetIOSurface(buf)) {
         if (!normalizer->attempted) {
@@ -353,33 +353,80 @@ bool iive_surface_luma_sig(struct iive_normalizer *normalizer, CVPixelBufferRef 
                     fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
     bool is_bgra = (fmt == kCVPixelFormatType_32BGRA);
     const uint8_t *p = is_bgra ? CVPixelBufferGetBaseAddress(buf) : CVPixelBufferGetBaseAddressOfPlane(buf, 0);
+    const uint8_t *p_uv = is_bgra ? NULL : CVPixelBufferGetBaseAddressOfPlane(buf, 1);
     int w = (int)CVPixelBufferGetWidth(buf), h = (int)CVPixelBufferGetHeight(buf);
+    int uw = is_bgra ? 0 : (int)CVPixelBufferGetWidthOfPlane(buf, 1);
+    int uh = is_bgra ? 0 : (int)CVPixelBufferGetHeightOfPlane(buf, 1);
     size_t stride = is_bgra ? CVPixelBufferGetBytesPerRow(buf) : CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
+    size_t uv_stride = is_bgra ? 0 : CVPixelBufferGetBytesPerRowOfPlane(buf, 1);
     if (!p || w <= 0 || h <= 0) { CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly); return false; }
     int x0 = w / 8, x1 = w - x0, y0 = h / 7, y1 = h - y0;
     if (x1 - x0 < 24 || y1 - y0 < 16) { x0 = 0; x1 = w; y0 = 0; y1 = h; }
     int cell_w = (x1 - x0) / 6; if (cell_w < 4) cell_w = 4;
     int cell_h = (y1 - y0) / 4; if (cell_h < 4) cell_h = 4;
+    int step_x = cell_w / 8; if (step_x < 1) step_x = 1;
+    int step_y = cell_h / 8; if (step_y < 1) step_y = 1;
     int idx = 0;
     for (int gy = 0; gy < 4; gy++) {
         int by0 = y0 + gy * cell_h;
         for (int gx = 0; gx < 6; gx++) {
             int bx0 = x0 + gx * cell_w;
+            int blk = gy * 6 + gx;
+            int cb_sum = 0, cr_sum = 0;
             for (int sy = 0; sy < 4; sy++) {
-                int y = by0 + (sy * cell_h) / 4; if (y >= h) y = h - 1;
-                if (is_p010) {
-                    const uint16_t *r16 = (const uint16_t *)(p + (size_t)y * stride);
-                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; sig[idx++] = (uint8_t)(r16[x] >> 8); }
-                } else if (is_bgra) {
-                    const uint8_t *r32 = p + (size_t)y * stride;
-                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; const uint8_t *px = r32 + (size_t)x * 4; sig[idx++] = (uint8_t)((77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8); }
-                } else {
-                    const uint8_t *r8 = p + (size_t)y * stride;
-                    for (int sx = 0; sx < 4; sx++) { int x = bx0 + (sx * cell_w) / 4; if (x >= w) x = w - 1; sig[idx++] = r8[x]; }
+                int sub_y0 = by0 + (sy * cell_h) / 4;
+                for (int sx = 0; sx < 4; sx++) {
+                    int sub_x0 = bx0 + (sx * cell_w) / 4;
+                    int ysum = 0;
+                    for (int iy = 0; iy < 2; iy++) {
+                        int y = sub_y0 + iy * step_y; if (y >= h) y = h - 1;
+                        for (int ix = 0; ix < 2; ix++) {
+                            int x = sub_x0 + ix * step_x; if (x >= w) x = w - 1;
+                            if (is_p010) {
+                                const uint16_t *r16 = (const uint16_t *)(p + (size_t)y * stride);
+                                ysum += (int)(r16[x] >> 8);
+                            } else if (is_bgra) {
+                                const uint8_t *px = p + (size_t)y * stride + (size_t)x * 4;
+                                ysum += (77 * px[2] + 150 * px[1] + 29 * px[0]) >> 8;
+                            } else {
+                                ysum += p[(size_t)y * stride + (size_t)x];
+                            }
+                        }
+                    }
+                    sig[idx++] = (uint8_t)((ysum + 2) >> 2);
+                    int cy = sub_y0; if (cy >= h) cy = h - 1;
+                    int cx = sub_x0; if (cx >= w) cx = w - 1;
+                    if (is_bgra) {
+                        const uint8_t *px = p + (size_t)cy * stride + (size_t)cx * 4;
+                        double r = px[2] / 255.0, g = px[1] / 255.0, b = px[0] / 255.0;
+                        int cb = (int)lround(128.0 + (-0.114572 * r - 0.385428 * g + 0.500000 * b) * 224.0);
+                        int cr = (int)lround(128.0 + ( 0.500000 * r - 0.454153 * g - 0.045847 * b) * 224.0);
+                        cb_sum += cb < 0 ? 0 : (cb > 255 ? 255 : cb);
+                        cr_sum += cr < 0 ? 0 : (cr > 255 ? 255 : cr);
+                    } else if (p_uv && uw > 0 && uh > 0) {
+                        int ux = cx >> 1; if (ux >= uw) ux = uw - 1;
+                        int uy = cy >> 1; if (uy >= uh) uy = uh - 1;
+                        if (is_p010) {
+                            const uint16_t *uv16 = (const uint16_t *)(p_uv + (size_t)uy * uv_stride);
+                            cb_sum += (int)(uv16[ux * 2] >> 8);
+                            cr_sum += (int)(uv16[ux * 2 + 1] >> 8);
+                        } else {
+                            const uint8_t *uv8 = p_uv + (size_t)uy * uv_stride;
+                            cb_sum += uv8[ux * 2];
+                            cr_sum += uv8[ux * 2 + 1];
+                        }
+                    } else {
+                        cb_sum += 128;
+                        cr_sum += 128;
+                    }
                 }
             }
+            sig[384 + blk] = (uint8_t)((cb_sum + 8) >> 4);
+            sig[408 + blk] = (uint8_t)((cr_sum + 8) >> 4);
         }
     }
+    sig[432] = 1;
+    memset(sig + 433, 0, 512 - 433);
     CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
     return true;
 }
