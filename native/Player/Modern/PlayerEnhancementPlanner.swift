@@ -101,6 +101,11 @@ enum PlayerEnhancementPlanner {
         var videoBitrate: Double = 0
         var sourceBitDepth: Int = 8
         var sdrEDRHighlightBoost: Bool = false
+        var sdrEDRBoostEngine: String = "neural"
+        var sdrEDRBoostStrength: Double = 1.0
+        var sdrEDRBaseNits: Double = 115.0
+        var sdrEDRPeakNits: Double = 600.0
+        var bilateralModelAvailable: Bool = true
         let autoDownsampleLowEffectiveSource: Bool
         let effectiveSourceProfile: EffectiveSourceProfile?
         let deinterlaceMode: String
@@ -180,6 +185,17 @@ enum PlayerEnhancementPlanner {
         }
         let devFallback = "/Users/august/Project/video enhancer/plugin/shaders/\(resourceName).glsl"
         return FileManager.default.fileExists(atPath: devFallback) ? devFallback : nil
+    }
+
+    static func isBilateralModelAvailable() -> Bool {
+        if Bundle.main.url(forResource: "bilateral-color-ane", withExtension: "mlmodelc", subdirectory: "Models") != nil {
+            return true
+        }
+        if Bundle.main.url(forResource: "bilateral-color-ane", withExtension: "mlpackage", subdirectory: "Models") != nil {
+            return true
+        }
+        let devFallback = "/Users/august/Project/video enhancer/build/models/bilateral-color-ane.mlpackage"
+        return FileManager.default.fileExists(atPath: devFallback)
     }
 
     // MARK: - Weighted Multi-Signal Anime Detection
@@ -968,7 +984,8 @@ enum PlayerEnhancementPlanner {
                     || (input.sourceBitDepth < 10 && sourceHeight > 0 && sourceHeight <= 720)
                 let deblock = needsAnimeDeblock ? resolveShaderPath(named: "IIVE_Anime_Deblock") : nil
                 let luma = resolveShaderPath(named: "IIVE_Anime_LineArt_x2")
-                let color = !input.isHDRSource ? resolveShaderPath(named: "IIVE_Anime_Color_Restore") : nil
+                let useBilateralForAnime = input.sdr && !input.isHDRSource && input.sdrEDRBoostEngine == "neural" && input.bilateralModelAvailable
+                let color = (!input.isHDRSource && !useBilateralForAnime) ? resolveShaderPath(named: "IIVE_Anime_Color_Restore") : nil
                 if let cfl { shaders.append(cfl) }
                 if let deblock { shaders.append(deblock) }
                 if let luma { shaders.append(luma) }
@@ -977,7 +994,7 @@ enum PlayerEnhancementPlanner {
                 let hdrTag = input.isHDRSource ? " · 16-bit HDR" : ""
                 let cflTag = cfl != nil ? " + CfL" : ""
                 let deblockTag = deblock != nil ? " + Deblock" : ""
-                let colorTag = color != nil ? " + Color" : ""
+                let colorTag = useBilateralForAnime ? " + Color ANE" : (color != nil ? " + Color" : "")
                 let splitTag = input.srCompare ? " · Split Compare" : ""
                 nextSrStatus = luma == nil ? "Error · Anime Restoration shader missing" : "Active · Anime Restoration 2×\(cflTag)\(deblockTag)\(colorTag)\(hdrTag)\(splitTag)"
             } else if srMode.hasPrefix("fsrcnnx") {
@@ -994,7 +1011,11 @@ enum PlayerEnhancementPlanner {
                 }
             }
 
-            if input.sdr && !input.isHDRSource && input.sdrEDRHighlightBoost,
+            let useBilateralEngine = input.sdr && !input.isHDRSource && input.sdrEDRBoostEngine == "neural" && input.bilateralModelAvailable
+            let wantBilateralHDR = useBilateralEngine && input.sdrEDRHighlightBoost
+            let wantBilateralAnime = useBilateralEngine && (srMode == "anime_restoration" || srMode == "anime_neural")
+
+            if input.sdr && !input.isHDRSource && input.sdrEDRHighlightBoost && !wantBilateralHDR,
                let edrBoost = resolveShaderPath(named: "IIVE_EDR_Highlight_Boost") {
                 shaders.append(edrBoost)
             }
@@ -1069,6 +1090,14 @@ enum PlayerEnhancementPlanner {
                     }
                     if let srFilterToInsert { filters.append(srFilterToInsert) }
                 }
+            }
+            if wantBilateralHDR || wantBilateralAnime {
+                let colorMode = (wantBilateralHDR && wantBilateralAnime) ? "both" : (wantBilateralHDR ? "hdr" : "anime")
+                let colorSplit = input.srCompare ? String(format: "%.3f", input.srSplitRatio) : "0.0"
+                let strArg = String(format: "%.2f", max(0.0, min(1.5, input.sdrEDRBoostStrength)))
+                let baseArg = String(format: "%.1f", max(60.0, min(300.0, input.sdrEDRBaseNits)))
+                let peakArg = String(format: "%.1f", max(input.sdrEDRBaseNits + 20.0, min(2000.0, input.sdrEDRPeakNits)))
+                filters.append("@iive-color:iive-apple=mode=bilateral:color_mode=\(colorMode):strength=\(strArg):base_nits=\(baseArg):peak_nits=\(peakArg):split=\(colorSplit):fallback=\(fallbackOption)")
             }
         }
 
@@ -1169,7 +1198,7 @@ enum PlayerEnhancementPlanner {
             default:
                 break
             }
-            if input.sdr && input.activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") }) {
+            if input.sdr && input.activeAppliedShaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") }) && !result.contains(where: { $0.contains("mode=bilateral") }) {
                 result.append("@iive-color:lavfi=[eq=saturation=1.06:contrast=1.02]")
             }
         }

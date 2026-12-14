@@ -59,3 +59,21 @@ CVPixelBufferRef iive_animesr_process_split(void *handle, CVPixelBufferRef curre
 int iive_animesr_timing(void *handle, double *gpu_ms, double *wait_ms);
 void iive_animesr_trim(void *handle);
 void iive_animesr_destroy(void *handle);
+// 256x144 Bilateral Grid ANE Engine:
+// color_mode: 1 = vintage anime SDR color restoration (keeps NV12/P010 SDR)
+//             2 = semantic SDR->HDR10 PQ inverse tone mapping (outputs BT.2020 PQ P010)
+//             3 = combined (vintage anime restoration + semantic SDR->HDR10 PQ P010)
+void *iive_bilateral_create(int width, int height, int is_10bit, int color_mode,
+                            float strength, float base_nits, float peak_nits,
+                            const char *model_path);
+void *iive_bilateral_try_acquire(int width, int height, int is_10bit, int color_mode,
+                                 float strength, float base_nits, float peak_nits,
+                                 const char *model_path, int *out_state);
+bool iive_bilateral_accepts_left_chroma(void *handle);
+void iive_bilateral_set_params(void *handle, float strength, float base_nits, float peak_nits);
+void iive_bilateral_reset_temporal(void *handle);
+CVPixelBufferRef iive_bilateral_input(void *handle);
+CVPixelBufferRef iive_bilateral_process_split(void *handle, CVPixelBufferRef current, float split);
+int iive_bilateral_timing(void *handle, double *gpu_ms, double *wait_ms);
+void iive_bilateral_trim(void *handle);
+void iive_bilateral_destroy(void *handle);

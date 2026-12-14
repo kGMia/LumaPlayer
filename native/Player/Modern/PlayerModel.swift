@@ -310,6 +310,18 @@ struct MediaTrack: Identifiable, Equatable {
             broadcastSharedSettings()
         }
     }
+    @Published var sdrEDRBoostEngine: String = {
+        let saved = UserDefaults.standard.string(forKey: "sdrEDRBoostEngine") ?? "neural"
+        return ["neural", "shader"].contains(saved) ? saved : "neural"
+    }() {
+        didSet {
+            defaults.set(sdrEDRBoostEngine, forKey: "sdrEDRBoostEngine")
+            if !supportsSplitComparison && srCompare { srCompare = false }
+            applyColorProfile()
+            scheduleApply()
+            broadcastSharedSettings()
+        }
+    }
     @Published var sdrEDRBoostStrength = preference("sdrEDRBoostStrength", default: 1.0, range: 0.4...1.4) {
         didSet {
             defaults.set(sdrEDRBoostStrength, forKey: "sdrEDRBoostStrength")
@@ -721,6 +733,7 @@ struct MediaTrack: Identifiable, Equatable {
     private var lastAppliedDebandAnimeState: Bool? = nil
     var lastAppliedDebandNoiseTier: Int = 1
     var lastAppliedShaderAdaptiveKey: String = ""
+    var lastAppliedBilateralKey: String = ""
     var currentDebandNoiseTierLabel: String {
         switch lastAppliedDebandNoiseTier {
         case 0: return "Clean"
@@ -763,6 +776,11 @@ struct MediaTrack: Identifiable, Equatable {
                 (!isDolbyVision || isDolbyVisionProfile8) && srEffectActive && (number("shader-split-ratio") ?? 0) > 0
         }
         if !supportsSRComparison && isSDREDRBoostActive {
+            if activeAppliedFilters.contains(where: { $0.contains("iive-color") }) {
+                let colorMeta = meta("iive-color")
+                return srCompare && !miniPlayer && ["active", "finished"].contains(colorMeta["state"] ?? "") &&
+                    (Double(colorMeta["split_ratio"] ?? "") ?? 0) > 0
+            }
             return srCompare && !miniPlayer && (number("shader-split-ratio") ?? 0) > 0
         }
         let fiMeta = meta("iive-fi")
@@ -954,7 +972,8 @@ struct MediaTrack: Identifiable, Equatable {
             }
         }
         if isSDREDRBoostActive {
-            stages.append("EDR Boost")
+            let usesANE = activeAppliedFilters.contains { $0.contains("iive-color") }
+            stages.append(usesANE ? "EDR Boost ANE" : "EDR Boost")
         }
         stages.append(String(localized: "Display"))
         return stages.joined(separator: " → ")
@@ -1409,6 +1428,8 @@ struct MediaTrack: Identifiable, Equatable {
         if abs(mpvEDRHeadroomScale - nextEDRScale) > 0.001 { mpvEDRHeadroomScale = nextEDRScale }
         let nextSDREDRBoost = defaults.bool(forKey: "sdrEDRHighlightBoost")
         if sdrEDRHighlightBoost != nextSDREDRBoost { sdrEDRHighlightBoost = nextSDREDRBoost }
+        let nextSDREDREngine = defaults.string(forKey: "sdrEDRBoostEngine") ?? "neural"
+        if ["neural", "shader"].contains(nextSDREDREngine), sdrEDRBoostEngine != nextSDREDREngine { sdrEDRBoostEngine = nextSDREDREngine }
         let nextSDREDRStrength = preference("sdrEDRBoostStrength", default: 1.0, range: 0.4...1.4)
         if abs(sdrEDRBoostStrength - nextSDREDRStrength) > 0.001 { sdrEDRBoostStrength = nextSDREDRStrength }
         let nextTone = defaults.string(forKey: "mpvToneMapping") ?? "spline"
@@ -2368,7 +2389,7 @@ struct MediaTrack: Identifiable, Equatable {
         guard path.hasPrefix("/"), loaded, !enhancementWarming, !windowTransition, !liveResizing,
               scrubPath == nil, timeline.pendingSeek == nil,
               telemetry.raw["seeking"] as? Bool != true else { return false }
-        for label in ["iive-rife", "iive-fi", "iive-sr"] {
+        for label in ["iive-rife", "iive-fi", "iive-sr", "iive-color"] {
             let info = meta(label)
             if ["warming", "switching-source"].contains(info["state"] ?? "") || info["tier_switch_pending"] == "yes" { return false }
         }
@@ -2379,7 +2400,7 @@ struct MediaTrack: Identifiable, Equatable {
         return true
     }
     var latency: String {
-        let values = ["iive-rife", "iive-fi", "iive-sr"].compactMap { Double(meta($0)["processing_ms"] ?? "") }
+        let values = ["iive-rife", "iive-fi", "iive-sr", "iive-color"].compactMap { Double(meta($0)["processing_ms"] ?? "") }
         return values.isEmpty ? "N/A" : String(format: "%.1f ms", values.reduce(0, +))
     }
     // Opacity-hidden sidebar tabs stay mounted to preserve their native scroll views.
@@ -2640,6 +2661,7 @@ struct MediaTrack: Identifiable, Equatable {
             lastAppliedDebandAnimeState = nil
             lastAppliedDebandNoiseTier = 1
             lastAppliedShaderAdaptiveKey = ""
+            lastAppliedBilateralKey = ""
             contentTypeAnalysisTask?.cancel(); contentTypeAnalysisTask = nil
             contentTypeAnalysisPath = ""
             contentTypeNFO = Self.makeNFOSignals(from: MediaNFOCache.shared.lookup(path).value)
@@ -2791,7 +2813,8 @@ struct MediaTrack: Identifiable, Equatable {
         }
         applyAutoEnhancementProfileIfNeeded()
         apply()
-        if (PlayerEnhancementPlanner.isAnimeSRMode(sr) && srEffectActive) || (!supportsSRComparison && isSDREDRBoostActive) {
+        let colorUsesNativeFilter = activeAppliedFilters.contains { $0.contains("iive-color") }
+        if (PlayerEnhancementPlanner.isAnimeSRMode(sr) && srEffectActive) || (!supportsSRComparison && isSDREDRBoostActive && !colorUsesNativeFilter) {
             let expectedSplit = srCompare ? srSplitRatio : 0.0
             let reported = number("shader-split-ratio") ?? 0.0
             if (srCompare || reported > 0.0005), abs(reported - expectedSplit) > 0.005 {
@@ -2801,6 +2824,7 @@ struct MediaTrack: Identifiable, Equatable {
             let splitMeta: [String: String] = {
                 if meta("iive-fi")["fused_sr"] == "yes" { return meta("iive-fi") }
                 if supportsSRComparison { return meta("iive-sr") }
+                if colorUsesNativeFilter { return meta("iive-color") }
                 return fi == "rife" ? meta("iive-rife") : meta("iive-fi")
             }()
             if supportsSplitComparison && (srCompare || splitMeta["split_ratio"] != nil) {
@@ -3189,6 +3213,11 @@ struct MediaTrack: Identifiable, Equatable {
             videoBitrate: number("video-bitrate") ?? 0,
             sourceBitDepth: sourceBitDepth,
             sdrEDRHighlightBoost: isSDREDRBoostActive,
+            sdrEDRBoostEngine: sdrEDRBoostEngine,
+            sdrEDRBoostStrength: sdrEDRBoostStrength,
+            sdrEDRBaseNits: sdrEDRBaseNits(),
+            sdrEDRPeakNits: Double(mpvEDRPeakNits),
+            bilateralModelAvailable: PlayerEnhancementPlanner.isBilateralModelAvailable(),
             autoDownsampleLowEffectiveSource: autoDownsampleLowEffectiveSource,
             effectiveSourceProfile: effectiveSourceProfile,
             deinterlaceMode: deinterlaceMode,
@@ -3239,6 +3268,7 @@ struct MediaTrack: Identifiable, Equatable {
             session?.applyFilters(output.filters, shaders: output.shaders, expectedEpoch: currentEpoch); lastPlan = plan; settledSamples = 0
             lastAppliedRifeDRBA = -1.0
             lastAppliedShaderAdaptiveKey = ""
+            lastAppliedBilateralKey = ""
             if srCompare && supportsSplitComparison {
                 session?.updateSplit(srSplitRatio, expectedPath: path)
             }

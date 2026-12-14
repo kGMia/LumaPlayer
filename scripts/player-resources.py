@@ -21,22 +21,24 @@ for shader_name in ('IIVE_Anime_LineArt_x2.glsl', 'IIVE_Anime_Fidelity_x2.glsl',
     if shader_src.exists():
         shutil.copy2(shader_src, shaders_dir / shader_src.name)
 
-# 2. Core ML models (Vintage Anime Neural 2x ANE)
+# 2. Core ML models (Vintage Anime Neural 2x ANE + Bilateral Grid Color/HDR ANE)
 models_dir = app_resources / 'Models'
 models_dir.mkdir(parents=True, exist_ok=True)
 for name in ('fsrcnnx8_fp16.bin', 'fsrcnnx16_fp16.bin', 'weights_manifest.json'):
     (models_dir / name).unlink(missing_ok=True)
 
-animesr_src = root / 'build/models/animesr-span-x2.mlpackage'
-if animesr_src.is_dir():
-    dst_mlmodelc = models_dir / 'animesr-span-x2.mlmodelc'
-    dst_mlpackage = models_dir / 'animesr-span-x2.mlpackage'
+for model_stem in ('animesr-span-x2', 'bilateral-color-ane'):
+    model_src = root / f'build/models/{model_stem}.mlpackage'
+    if not model_src.is_dir():
+        continue
+    dst_mlmodelc = models_dir / f'{model_stem}.mlmodelc'
+    dst_mlpackage = models_dir / f'{model_stem}.mlpackage'
     compiled_ok = False
     try:
         if dst_mlmodelc.exists():
             shutil.rmtree(dst_mlmodelc)
         res = subprocess.run(
-            ['xcrun', 'coremlcompiler', 'compile', str(animesr_src), str(models_dir)],
+            ['xcrun', 'coremlcompiler', 'compile', str(model_src), str(models_dir)],
             capture_output=True, text=True, check=False
         )
         compiled_ok = (res.returncode == 0 and dst_mlmodelc.is_dir())
@@ -48,7 +50,7 @@ if animesr_src.is_dir():
     else:
         if dst_mlpackage.exists():
             shutil.rmtree(dst_mlpackage)
-        shutil.copytree(animesr_src, dst_mlpackage)
+        shutil.copytree(model_src, dst_mlpackage)
 
 # 3. Licenses
 for name in ('LICENSE', 'THIRD-PARTY.md', 'LittleCMS-LICENSE', 'MSAL-LICENSE'):

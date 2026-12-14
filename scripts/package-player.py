@@ -79,10 +79,11 @@ with tempfile.TemporaryDirectory(prefix='player-package-', dir=root / 'build') a
                  'Shaders/IIVE_EDR_Highlight_Boost.glsl'):
         if not (staged / 'Contents/Resources' / name).is_file():
             raise SystemExit(f'Missing resource: {name}')
-    animesr_compiled = staged / 'Contents/Resources/Models/animesr-span-x2.mlmodelc'
-    animesr_package = staged / 'Contents/Resources/Models/animesr-span-x2.mlpackage'
-    if not (animesr_compiled.is_dir() or animesr_package.is_dir()):
-        raise SystemExit('Missing resource: Models/animesr-span-x2.mlmodelc (or .mlpackage)')
+    for model_stem in ('animesr-span-x2', 'bilateral-color-ane'):
+        compiled = staged / f'Contents/Resources/Models/{model_stem}.mlmodelc'
+        package = staged / f'Contents/Resources/Models/{model_stem}.mlpackage'
+        if not (compiled.is_dir() or package.is_dir()):
+            raise SystemExit(f'Missing resource: Models/{model_stem}.mlmodelc (or .mlpackage)')
     linkage = Path(temporary) / 'linkage.json'
     subprocess.run([sys.executable, str(root / 'scripts/check-app-linkage.py'), str(staged), '--standalone', '--manifest', str(linkage)], check=True)
     subprocess.run(['codesign', '--verify', '--deep', '--strict', str(staged)], check=True)

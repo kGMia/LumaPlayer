@@ -113,6 +113,40 @@ static enum pl_color_system iive_color_system_from_cv(CVPixelBufferRef pixels, e
     return sys;
 }
 
+static enum pl_color_primaries iive_color_primaries_from_cv(CVPixelBufferRef pixels, enum pl_color_primaries fallback) {
+    CFTypeRef prim = CVBufferCopyAttachment(pixels, kCVImageBufferColorPrimariesKey, NULL);
+    enum pl_color_primaries out = fallback;
+    if (prim) {
+        if (CFEqual(prim, kCVImageBufferColorPrimaries_ITU_R_2020)) {
+            out = PL_COLOR_PRIM_BT_2020;
+        } else if (CFEqual(prim, kCVImageBufferColorPrimaries_ITU_R_709_2)) {
+            out = PL_COLOR_PRIM_BT_709;
+        } else if (CFEqual(prim, kCVImageBufferColorPrimaries_P3_D65)) {
+            out = PL_COLOR_PRIM_DISPLAY_P3;
+        }
+        CFRelease(prim);
+    }
+    return out;
+}
+
+static enum pl_color_transfer iive_color_transfer_from_cv(CVPixelBufferRef pixels, enum pl_color_transfer fallback) {
+    CFTypeRef trc = CVBufferCopyAttachment(pixels, kCVImageBufferTransferFunctionKey, NULL);
+    enum pl_color_transfer out = fallback;
+    if (trc) {
+        if (CFEqual(trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
+            out = PL_COLOR_TRC_PQ;
+        } else if (CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_2100_HLG)) {
+            out = PL_COLOR_TRC_HLG;
+        } else if (CFEqual(trc, kCVImageBufferTransferFunction_ITU_R_709_2)) {
+            out = PL_COLOR_TRC_BT_1886;
+        } else if (CFEqual(trc, kCVImageBufferTransferFunction_sRGB)) {
+            out = PL_COLOR_TRC_SRGB;
+        }
+        CFRelease(trc);
+    }
+    return out;
+}
+
 struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *attributes) {
     if (!pixels) return NULL;
     OSType fmt = CVPixelBufferGetPixelFormatType(pixels);
@@ -177,6 +211,8 @@ struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *att
                 ? out->params.repr.sys : PL_COLOR_SYSTEM_BT_709;
             out->params.repr.sys = iive_color_system_from_cv(pixels, fallback);
         }
+        out->params.color.primaries = iive_color_primaries_from_cv(pixels, out->params.color.primaries);
+        out->params.color.transfer = iive_color_transfer_from_cv(pixels, out->params.color.transfer);
         out->params.repr.levels = PL_COLOR_LEVELS_LIMITED;
         CFTypeRef loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, NULL);
         if (loc && CFEqual(loc, kCVImageBufferChromaLocation_Center)) {
@@ -225,6 +261,8 @@ struct mp_image *iive_surface_wrap(CVPixelBufferRef pixels, struct mp_image *att
             ? out->params.repr.sys : PL_COLOR_SYSTEM_BT_709;
         out->params.repr.sys = iive_color_system_from_cv(pixels, fallback);
     }
+    out->params.color.primaries = iive_color_primaries_from_cv(pixels, out->params.color.primaries);
+    out->params.color.transfer = iive_color_transfer_from_cv(pixels, out->params.color.transfer);
     out->params.repr.levels=PL_COLOR_LEVELS_LIMITED;
     CFTypeRef sw_loc = CVBufferCopyAttachment(pixels, kCVImageBufferChromaLocationTopFieldKey, NULL);
     if (sw_loc && CFEqual(sw_loc, kCVImageBufferChromaLocation_Center)) {

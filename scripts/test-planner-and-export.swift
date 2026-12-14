@@ -235,28 +235,30 @@ struct PlannerAndExportTests {
                "Dynamic MetalFX quantizes to 1.75 and holds hysteresis",
                "s1=\(mfxScale1.scale) s2=\(mfxScale2.scale)")
 
-        // 5. Filter Graph Assembly: Anime Neural runs BEFORE Apple FI
+        // 5. Filter Graph Assembly: Anime Neural runs BEFORE Apple FI + Bilateral ANE anime color
         let neuralPlan = PlayerEnhancementPlanner.buildPlan(makeBaseFilterInput(
             sr: "anime_neural", fi: "apple", isAnimeSource: true, rawWidth: 640, rawHeight: 480
         ))
-        expect(neuralPlan.filters.count == 2 &&
+        expect(neuralPlan.filters.count == 3 &&
                neuralPlan.filters[0].contains("mode=animesr") &&
                neuralPlan.filters[1].contains("mode=fi") &&
-               neuralPlan.filters[1].contains("pre_decimate=3"),
-               "anime_neural scheduled BEFORE Apple FI with pre_decimate=3",
+               neuralPlan.filters[1].contains("pre_decimate=3") &&
+               neuralPlan.filters[2].contains("mode=bilateral:color_mode=anime"),
+               "anime_neural scheduled BEFORE Apple FI + bilateral ANE anime color",
                "filters=\(neuralPlan.filters)")
 
-        // 6. Filter Graph Assembly: RIFE + Anime Restoration (10-bit 720p high-bitrate skips deblock; 480p enables deblock)
+        // 6. Filter Graph Assembly: RIFE + Anime Restoration (10-bit 720p high-bitrate skips deblock; bilateral ANE replaces GLSL color)
         let rife10Plan = PlayerEnhancementPlanner.buildPlan(makeBaseFilterInput(
             sr: "anime_restoration", fi: "rife", isAnimeSource: true, videoBitrate: 8_000_000, sourceBitDepth: 10, rawWidth: 1280, rawHeight: 720
         ))
         let hasDeblock10 = rife10Plan.shaders.contains { $0.contains("IIVE_Anime_Deblock") }
         let hasLineArt10 = rife10Plan.shaders.contains { $0.contains("IIVE_Anime_LineArt_x2") }
-        let hasColor10 = rife10Plan.shaders.contains { $0.contains("IIVE_Anime_Color_Restore") }
+        let hasColorGLSL10 = rife10Plan.shaders.contains { $0.contains("IIVE_Anime_Color_Restore") }
+        let hasColorANE10 = rife10Plan.filters.contains { $0.contains("mode=bilateral:color_mode=anime") }
         expect(rife10Plan.filters.first?.contains("iive-rife=fps=48:factor=cadence:tier=balanced:pre_decimate=3:max_drop=3") == true &&
                abs(rife10Plan.rifeDRBAStrength - 0.85) < 0.001 &&
-               !hasDeblock10 && hasLineArt10 && hasColor10,
-               "RIFE + 10-bit 720p high-bitrate anime_restoration: cadence+DRBA, skips Deblock")
+               !hasDeblock10 && hasLineArt10 && !hasColorGLSL10 && hasColorANE10,
+               "RIFE + 10-bit 720p high-bitrate anime_restoration: cadence+DRBA, skips Deblock, uses Bilateral ANE")
 
         let sdRestorePlan = PlayerEnhancementPlanner.buildPlan(makeBaseFilterInput(
             sr: "anime_restoration", fi: "off", isAnimeSource: true, videoBitrate: 2_000_000, sourceBitDepth: 8, rawWidth: 640, rawHeight: 480
@@ -350,29 +352,61 @@ struct PlannerAndExportTests {
                "Export does not duplicate native SR filter when already present",
                "filters=\(expNoDupSR)")
 
-        // 9. SDR EDR Highlight Boost shader injection, HDR exclusion, and chaining
-        var edrStandaloneInput = makeBaseFilterInput(sr: "off", fi: "off", sdr: true, isHDRSource: false)
-        edrStandaloneInput.sdrEDRHighlightBoost = true
-        let edrStandalonePlan = PlayerEnhancementPlanner.buildPlan(edrStandaloneInput)
-        expect(edrStandalonePlan.shaders.count == 1 &&
-               edrStandalonePlan.shaders[0].contains("IIVE_EDR_Highlight_Boost.glsl"),
-               "SDR EDR Highlight Boost attaches standalone when SR/FI are off",
-               "shaders=\(edrStandalonePlan.shaders)")
+        // 9. SDR EDR Highlight Boost: Neural Bilateral Grid (ANE) + GLSL fallback + HDR exclusion
+        var edrNeuralInput = makeBaseFilterInput(sr: "off", fi: "off", sdr: true, isHDRSource: false)
+        edrNeuralInput.sdrEDRHighlightBoost = true
+        edrNeuralInput.sdrEDRBoostEngine = "neural"
+        let edrNeuralPlan = PlayerEnhancementPlanner.buildPlan(edrNeuralInput)
+        expect(edrNeuralPlan.filters.contains(where: { $0.contains("@iive-color:iive-apple=mode=bilateral:color_mode=hdr:") }) &&
+               !edrNeuralPlan.shaders.contains(where: { $0.contains("IIVE_EDR_Highlight_Boost") }),
+               "SDR EDR Highlight Boost (neural) routes to Bilateral ANE hdr without double GLSL boost",
+               "filters=\(edrNeuralPlan.filters) shaders=\(edrNeuralPlan.shaders)")
 
-        var edrWithAnimeInput = makeBaseFilterInput(sr: "anime_restoration", fi: "off", isAnimeSource: true, sdr: true, isHDRSource: false)
-        edrWithAnimeInput.sdrEDRHighlightBoost = true
-        let edrWithAnimePlan = PlayerEnhancementPlanner.buildPlan(edrWithAnimeInput)
-        expect(edrWithAnimePlan.shaders.last?.contains("IIVE_EDR_Highlight_Boost.glsl") == true &&
-               edrWithAnimePlan.shaders.contains(where: { $0.contains("IIVE_Anime_LineArt_x2.glsl") }),
-               "SDR EDR Highlight Boost appends cleanly after Anime Restoration shaders",
-               "shaders=\(edrWithAnimePlan.shaders)")
+        var edrBothInput = makeBaseFilterInput(sr: "anime_restoration", fi: "off", isAnimeSource: true, sdr: true, isHDRSource: false)
+        edrBothInput.sdrEDRHighlightBoost = true
+        edrBothInput.sdrEDRBoostEngine = "neural"
+        let edrBothPlan = PlayerEnhancementPlanner.buildPlan(edrBothInput)
+        expect(edrBothPlan.filters.contains(where: { $0.contains("@iive-color:iive-apple=mode=bilateral:color_mode=both:") }) &&
+               !edrBothPlan.shaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore") }) &&
+               !edrBothPlan.shaders.contains(where: { $0.contains("IIVE_EDR_Highlight_Boost") }),
+               "Anime Restoration + SDR EDR Boost (neural) fuses into Bilateral ANE color_mode=both",
+               "filters=\(edrBothPlan.filters) shaders=\(edrBothPlan.shaders)")
+
+        var edrShaderInput = makeBaseFilterInput(sr: "anime_restoration", fi: "off", isAnimeSource: true, sdr: true, isHDRSource: false)
+        edrShaderInput.sdrEDRHighlightBoost = true
+        edrShaderInput.sdrEDRBoostEngine = "shader"
+        let edrShaderPlan = PlayerEnhancementPlanner.buildPlan(edrShaderInput)
+        expect(edrShaderPlan.shaders.last?.contains("IIVE_EDR_Highlight_Boost.glsl") == true &&
+               edrShaderPlan.shaders.contains(where: { $0.contains("IIVE_Anime_Color_Restore.glsl") }) &&
+               !edrShaderPlan.filters.contains(where: { $0.contains("mode=bilateral") }),
+               "SDR EDR Highlight Boost (shader fallback) uses GLSL chain cleanly without iive-color",
+               "shaders=\(edrShaderPlan.shaders)")
 
         var edrHDRInput = makeBaseFilterInput(sr: "off", fi: "off", sdr: false, isHDRSource: true)
         edrHDRInput.sdrEDRHighlightBoost = true
         let edrHDRPlan = PlayerEnhancementPlanner.buildPlan(edrHDRInput)
-        expect(!edrHDRPlan.shaders.contains(where: { $0.contains("IIVE_EDR_Highlight_Boost") }),
+        expect(!edrHDRPlan.shaders.contains(where: { $0.contains("IIVE_EDR_Highlight_Boost") }) &&
+               !edrHDRPlan.filters.contains(where: { $0.contains("mode=bilateral") }),
                "SDR EDR Highlight Boost is excluded on HDR sources",
-               "shaders=\(edrHDRPlan.shaders)")
+               "filters=\(edrHDRPlan.filters) shaders=\(edrHDRPlan.shaders)")
+
+        let expBilateral = PlayerEnhancementPlanner.buildExportableFilters(.init(
+            master: true,
+            sr: "anime_restoration",
+            activeAppliedFilters: ["@iive-color:iive-apple=mode=bilateral:color_mode=both:strength=1.00:base_nits=115.0:peak_nits=600.0:split=0.500:fallback=yes"],
+            activeAppliedShaders: ["/Shaders/IIVE_Anime_LineArt_x2.glsl"],
+            lastAppliedRifeDRBA: 0.0,
+            rawWidth: 1280,
+            rawHeight: 720,
+            sdr: true,
+            appleFIHDRSupported: true,
+            hdrSRColorSupported: true,
+            isDolbyVisionProfile8: false
+        ))
+        expect(expBilateral.contains(where: { $0.contains("mode=bilateral:color_mode=both") && $0.contains("split=0.0") && $0.contains("fallback=no") }) &&
+               !expBilateral.contains(where: { $0.contains("lavfi=[eq=") }),
+               "Export preserves Bilateral ANE filter with split=0.0/fallback=no and skips legacy eq",
+               "filters=\(expBilateral)")
 
         // 10. Live-action video with adaptiveDecimate effective profile must NOT show "Anime" label
         let liveProfile = EffectiveSourceProfile(

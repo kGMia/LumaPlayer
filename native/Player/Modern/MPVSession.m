@@ -105,8 +105,8 @@ typedef NS_ENUM(NSInteger, IIVEWarmState) {
     NSString *_scrubPath, *_splitPath;
     NSDictionary<NSString *, NSNumber *> *_shaderAdaptiveParams;
     NSString *_lastShaderOpts;
-    BOOL _scrubResume, _scrubDirty, _splitDirty, _interactionWaiting;
-    double _scrubTarget, _splitTarget, _lastShaderSplit, _rifeDRBATarget, _interactionIssuedAt, _interactionLastDispatch;
+    BOOL _scrubResume, _scrubDirty, _splitDirty, _interactionWaiting, _hasBilateralParams;
+    double _scrubTarget, _splitTarget, _lastShaderSplit, _rifeDRBATarget, _bilateralStrength, _bilateralBaseNits, _bilateralPeakNits, _interactionIssuedAt, _interactionLastDispatch;
     double _splitUpdatedAt, _splitPendingSince;
     uint64_t _splitRefreshSeeks;
     _Atomic(uint64_t) _splitGeneration;
@@ -463,6 +463,8 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
     id filters=[self property:@"vf"];
     BOOL srSplitChanged = NO;
     BOOL handledNativeSR = NO;
+    BOOL colorSplitChanged = NO;
+    BOOL handledNativeColor = NO;
     // Pass 1: SR split (standalone iive-sr or fused iive-fi with fused_sr == yes)
     if ([filters isKindOfClass:NSArray.class]) {
         for (NSDictionary *filter in filters) {
@@ -481,6 +483,19 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
                 break;
             }
         }
+        // Pass 1c: Native ANE Bilateral Color / HDR split (iive-color) stays in lockstep with SR/shaders.
+        for (NSDictionary *filter in filters) {
+            NSString *label = filter[@"label"];
+            if ([label isEqual:@"iive-color"] && [filter[@"name"] isEqual:@"iive-apple"]) {
+                id metadata=[self property:@"vf-metadata/iive-color"];
+                handledNativeColor = YES;
+                id current=[metadata isKindOfClass:NSDictionary.class]?metadata[@"split_ratio"]:nil;
+                if (!([current respondsToSelector:@selector(doubleValue)] && fabs([current doubleValue]-_splitTarget)<0.0005)) {
+                    colorSplitChanged = [self send:@[@"vf-command",label,@"split",@(_splitTarget).stringValue]]>=0;
+                }
+                break;
+            }
+        }
     }
     // Pass 1b: GLSL shader chain split (Anime Fidelity/Restoration + CfL, EDR Highlight Boost)
     if (iiveShadersSupportSplit(_shaders)) {
@@ -491,12 +506,12 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
                 _lastShaderOpts = opt;
             }
         }
-        if (!handledNativeSR) {
+        if (!handledNativeSR && !handledNativeColor) {
             // Both vo=gpu-next and vo=gpu redraw immediately on glsl-shader-opts changes without a paused exact seek.
             return NO;
         }
     }
-    if (handledNativeSR) return srSplitChanged;
+    if (handledNativeSR || handledNativeColor) return srSplitChanged || colorSplitChanged;
     // Pass 2: Standalone FI split (Apple Optical Flow or RIFE)
     if ([filters isKindOfClass:NSArray.class]) {
         for (NSDictionary *filter in filters) {
@@ -590,6 +605,27 @@ static void iiveApplyCommonMPVOptions(mpv_handle *mpv, NSArray *args) {
         for (NSString *filter in self->_filters) {
             if ([filter containsString:@"iive-rife"]) {
                 [self send:@[@"vf-command", @"iive-rife", @"drba", [NSString stringWithFormat:@"%.2f", clamped]]];
+                break;
+            }
+        }
+    });
+}
+- (void)setBilateralColorParamsWithStrength:(double)strength baseNits:(double)baseNits peakNits:(double)peakNits {
+    if (_closed) return;
+    double s = fmax(0.0, fmin(1.5, strength));
+    double bn = fmax(60.0, fmin(300.0, baseNits));
+    double pn = fmax(bn + 20.0, fmin(2000.0, peakNits));
+    dispatch_async(_queue, ^{
+        self->_bilateralStrength = s;
+        self->_bilateralBaseNits = bn;
+        self->_bilateralPeakNits = pn;
+        self->_hasBilateralParams = YES;
+        if (!self->_mpv || !self->_fileLoaded) return;
+        for (NSString *filter in self->_filters) {
+            if ([filter containsString:@"iive-color"]) {
+                [self send:@[@"vf-command", @"iive-color", @"strength", [NSString stringWithFormat:@"%.2f", s]]];
+                [self send:@[@"vf-command", @"iive-color", @"base_nits", [NSString stringWithFormat:@"%.1f", bn]]];
+                [self send:@[@"vf-command", @"iive-color", @"peak_nits", [NSString stringWithFormat:@"%.1f", pn]]];
                 break;
             }
         }
@@ -1246,6 +1282,16 @@ static NSString *iiveBuildShaderOpts(double splitRatio, NSDictionary<NSString *,
                     }
                 }
             }
+            if (self->_hasBilateralParams) {
+                for (NSString *filter in filters) {
+                    if ([filter containsString:@"iive-color"]) {
+                        [self send:@[@"vf-command", @"iive-color", @"strength", [NSString stringWithFormat:@"%.2f", self->_bilateralStrength]]];
+                        [self send:@[@"vf-command", @"iive-color", @"base_nits", [NSString stringWithFormat:@"%.1f", self->_bilateralBaseNits]]];
+                        [self send:@[@"vf-command", @"iive-color", @"peak_nits", [NSString stringWithFormat:@"%.1f", self->_bilateralPeakNits]]];
+                        break;
+                    }
+                }
+            }
             // Seamless attach while playing: only issue an exact refresh seek when paused
             // so live playback never suffers a pause + GOP re-decode stall on first frame.
             if(isPaused) {
@@ -1312,7 +1358,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
     if (s[@"native-playback"]) rec[@"native-playback"] = s[@"native-playback"];
     rec[@"performance-sample"] = s[@"performance-sample"] ?: @NO;
     rec[@"media-id"] = anonymizedMediaID(s[@"path"]);
-    for (NSString *k in @[@"active-renderer",@"seekable",@"paused-for-cache",@"network-reconnecting",@"network-retry-attempt",@"cache-buffering-state",@"demuxer-cache-duration",@"monotonic_s",@"playback-phase",@"media-loaded",@"media-switch-timing",@"media-switch-history-overwritten",@"pause",@"engine-paused",@"enhancement-warming",@"seeking",@"eof-reached",@"speed",@"time-pos",@"duration",@"hwdec",@"hwdec-current",@"video-codec",@"container-fps",@"estimated-vf-fps",@"frame-drop-count",@"decoder-frame-drop-count",@"avsync",@"video-bitrate",@"audio-bitrate",@"osd-dimensions",@"viewport-width",@"viewport-height",@"vo-passes",@"iive-rife",@"iive-fi",@"iive-sr",@"render-timing",@"render-callback-fps",@"display-fps",@"iive-scrub-seeks",@"iive-split-refresh-seeks",@"iive-seek-coalesced",@"iive-seek-queue-ms",@"iive-seek-command-ms",@"process-cpu-percent",@"process-memory-bytes",@"process-peak-sampled-footprint-bytes",@"process-resident-bytes",@"process-gpu-percent",@"apple-fi-supported",@"apple-sr-scales"])
+    for (NSString *k in @[@"active-renderer",@"seekable",@"paused-for-cache",@"network-reconnecting",@"network-retry-attempt",@"cache-buffering-state",@"demuxer-cache-duration",@"monotonic_s",@"playback-phase",@"media-loaded",@"media-switch-timing",@"media-switch-history-overwritten",@"pause",@"engine-paused",@"enhancement-warming",@"seeking",@"eof-reached",@"speed",@"time-pos",@"duration",@"hwdec",@"hwdec-current",@"video-codec",@"container-fps",@"estimated-vf-fps",@"frame-drop-count",@"decoder-frame-drop-count",@"avsync",@"video-bitrate",@"audio-bitrate",@"osd-dimensions",@"viewport-width",@"viewport-height",@"vo-passes",@"iive-rife",@"iive-fi",@"iive-sr",@"iive-color",@"render-timing",@"render-callback-fps",@"display-fps",@"iive-scrub-seeks",@"iive-split-refresh-seeks",@"iive-seek-coalesced",@"iive-seek-queue-ms",@"iive-seek-command-ms",@"process-cpu-percent",@"process-memory-bytes",@"process-peak-sampled-footprint-bytes",@"process-resident-bytes",@"process-gpu-percent",@"apple-fi-supported",@"apple-sr-scales"])
         rec[k] = s[k] ?: NSNull.null;
     rec[@"video-params"] = filteredParamsDictionary(s[@"video-params"], @[@"w",@"h",@"dw",@"dh",@"pixelformat",@"hw-subformat",@"primaries",@"gamma",@"colormatrix",@"colorlevels",@"rotate"]);
     rec[@"video-out-params"] = filteredParamsDictionary(s[@"video-out-params"], @[@"w",@"h",@"dw",@"dh",@"pixelformat",@"hw-subformat",@"primaries",@"gamma",@"colormatrix",@"colorlevels"]);
@@ -1864,7 +1910,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
     }
     s[@"iive-scrub-seeks"] = @(_interactiveSeeks);
     s[@"iive-split-refresh-seeks"] = @(_splitRefreshSeeks);
-    for(NSString *label in @[@"iive-rife",@"iive-fi",@"iive-sr"])
+    for(NSString *label in @[@"iive-rife",@"iive-fi",@"iive-sr",@"iive-color"])
         s[label]=_filters.count?[self property:[@"vf-metadata/" stringByAppendingString:label]]:NSNull.null;
     BOOL dovi=NO;
     for(NSDictionary *track in ([s[@"track-list"] isKindOfClass:NSArray.class]?s[@"track-list"]:@[]))
@@ -1903,7 +1949,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
         id filters=s[@"vf"];
         if([filters isKindOfClass:NSArray.class])for(NSDictionary *f in filters){
             NSString *label=f[@"label"];
-            if([label isKindOfClass:NSString.class] && [@[@"iive-rife",@"iive-fi",@"iive-sr"] containsObject:label])
+            if([label isKindOfClass:NSString.class] && [@[@"iive-rife",@"iive-fi",@"iive-sr",@"iive-color"] containsObject:label])
                 [self send:@[@"vf-command",label,@"speed",@(speed).stringValue]];
         }
         _lastSpeed=speed;
@@ -1945,7 +1991,7 @@ static NSArray *sanitizedFilterList(id rawVF) {
         for(NSString *f in _filters) {
             NSString *label=[[f componentsSeparatedByString:@":"] firstObject];
             if([label hasPrefix:@"@"])label=[label substringFromIndex:1];
-            if(![@[@"iive-rife",@"iive-fi",@"iive-sr"] containsObject:label])continue;
+            if(![@[@"iive-rife",@"iive-fi",@"iive-sr",@"iive-color"] containsObject:label])continue;
             id meta=s[label];
             if(![meta isKindOfClass:NSDictionary.class] || !meta[@"state"] ||
                [@[@"warming",@"seek-preroll"] containsObject:meta[@"state"]])ready=NO;

@@ -29,7 +29,7 @@
 #include "iive_queue_budget.h"
 #include "iive_preroll.h"
 #define CAPACITY 16
-struct opts { int mode, factor, quality, max_fps, pre_decimate, max_drop, prefetch, pre_w, pre_h, sr_mode; float scale; float split; bool fallback, dv8; };
+struct opts { int mode, factor, quality, max_fps, pre_decimate, max_drop, prefetch, pre_w, pre_h, sr_mode, color_mode; float scale, split, strength, base_nits, peak_nits; bool fallback, dv8; };
 struct batch {struct mp_frame frames[CAPACITY]; bool synthesized[CAPACITY]; double enqueued[CAPACITY]; int count;};
 struct engine {
     struct mp_sws_context *sws;
@@ -79,7 +79,7 @@ struct priv {
     double queue_ahead_ms, queue_budget_ms;
     bool time_prefetch_blocked;
     uint64_t time_prefetch_deferrals;
-    float split, job_split;
+    float split, job_split, strength, job_strength, base_nits, job_base_nits, peak_nits, job_peak_nits;
     uint64_t jobs, shared_inputs, copied_inputs, normalized_inputs, reused_outputs, preroll_bypassed, duplicate_holds, decimated_frames;
     uint64_t scene_cuts, flash_events, fade_frames, mixed_frames, ghost_holds;
     enum iive_cadence_state cadence;
@@ -115,14 +115,14 @@ static void clear_engine(struct engine *e, bool destroy) {
             e->sr_stream=NULL;
         }
         e->sr_mode=0;
-        if(e->mode==2||e->mode==3)iive_fsr_destroy(e->stream);else if(e->mode==5)iive_animesr_destroy(e->stream);else iive_apple_destroy(e->stream);
+        if(e->mode==2||e->mode==3)iive_fsr_destroy(e->stream);else if(e->mode==5)iive_animesr_destroy(e->stream);else if(e->mode==6)iive_bilateral_destroy(e->stream);else iive_apple_destroy(e->stream);
         e->stream=NULL;iive_surface_normalizer_destroy(&e->normalizer);
     } else {
         if(e->sr_stream){
             if(e->sr_mode==2||e->sr_mode==3)iive_fsr_trim(e->sr_stream);else iive_apple_trim(e->sr_stream);
         }
         if(e->stream){
-            if(e->mode==2||e->mode==3)iive_fsr_trim(e->stream);else if(e->mode==5)iive_animesr_trim(e->stream);else iive_apple_trim(e->stream);
+            if(e->mode==2||e->mode==3)iive_fsr_trim(e->stream);else if(e->mode==5)iive_animesr_trim(e->stream);else if(e->mode==6){iive_bilateral_reset_temporal(e->stream);iive_bilateral_trim(e->stream);}else iive_apple_trim(e->stream);
         }
     }
     iive_temporal_reset(&e->temporal);
@@ -153,6 +153,15 @@ static bool supported(struct mp_image *img, bool fi, int mode, bool allow_dv8) {
         }
         return true;
     }
+    if(mode==6) {
+        enum pl_color_primaries prim=img->params.color.primaries;
+        enum pl_color_transfer trc=img->params.color.transfer;
+        return (prim==PL_COLOR_PRIM_BT_709 || prim==PL_COLOR_PRIM_DISPLAY_P3 ||
+                prim==PL_COLOR_PRIM_BT_601_525 || prim==PL_COLOR_PRIM_BT_601_625 ||
+                prim==PL_COLOR_PRIM_EBU_3213) &&
+               (trc==PL_COLOR_TRC_BT_1886 || trc==PL_COLOR_TRC_SRGB ||
+                trc==PL_COLOR_TRC_GAMMA22 || trc==PL_COLOR_TRC_GAMMA28);
+    }
     if(fi || mode==4 || mode==5) {
         enum pl_color_primaries prim=img->params.color.primaries;
         enum pl_color_transfer trc=img->params.color.transfer;
@@ -173,12 +182,13 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
     if (e->is_10bit) {
         bool is_fsr = (e->mode == 2 || e->mode == 3);
         bool is_animesr = (e->mode == 5);
+        bool is_bilateral = (e->mode == 6);
         if (is_fsr) e->input_left = (img->params.chroma_location == PL_CHROMA_LEFT);
         CVPixelBufferRef hdr_shared = iive_surface_acquire_hdr_p010_ex(img, e->allow_dv8);
         if (hdr_shared) { e->shared_inputs++; e->input_surface="shared-hdr-p010"; return hdr_shared; }
         CVPixelBufferRef sdr_p010 = iive_surface_acquire_fsr_p010(img, &e->input_left);
         if (sdr_p010) { e->shared_inputs++; e->input_surface=e->input_left?"fused-metal-p010-chroma":"shared-p010-iosurface"; return sdr_p010; }
-        CVPixelBufferRef pixels = is_fsr ? iive_fsr_input_10bit(e->stream) : (is_animesr ? iive_animesr_input(e->stream) : iive_apple_input(e->stream));
+        CVPixelBufferRef pixels = is_fsr ? iive_fsr_input_10bit(e->stream) : (is_animesr ? iive_animesr_input(e->stream) : (is_bilateral ? iive_bilateral_input(e->stream) : iive_apple_input(e->stream)));
         if (!pixels) return NULL;
         e->copied_inputs++; e->input_surface="swscale-hdr-p010";
         if (CVPixelBufferLockBaseAddress(pixels, 0)) { CVPixelBufferRelease(pixels); return NULL; }
@@ -209,9 +219,10 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
     if(shared){e->shared_inputs++;e->input_surface="shared-iosurface";return shared;}
     bool is_fsr = (e->mode == 2 || e->mode == 3);
     bool is_animesr = (e->mode == 5);
-    // Apple FRC (RGBA16F), MetalFX, AnimeSR, and FSRCNNX (per-frame chroma siting in processBatch)
+    bool is_bilateral = (e->mode == 6);
+    // Apple FRC (RGBA16F), MetalFX, AnimeSR, Bilateral, and FSRCNNX (per-frame chroma siting in processBatch)
     // resample left-sited chroma in-shader, enabling 100% zero-copy VT NV12 input.
-    bool accepts_left_nv12 = is_fsr || (e->stream && (is_animesr ? iive_animesr_accepts_left_chroma(e->stream) : iive_apple_accepts_left_chroma(e->stream)));
+    bool accepts_left_nv12 = is_fsr || (e->stream && (is_animesr ? iive_animesr_accepts_left_chroma(e->stream) : (is_bilateral ? iive_bilateral_accepts_left_chroma(e->stream) : iive_apple_accepts_left_chroma(e->stream))));
     if(accepts_left_nv12 && (shared=iive_surface_acquire_fsr_nv12(img,&e->input_left))) {
         e->shared_inputs++;
         e->input_surface=e->input_left?"fused-metal-chroma":"shared-iosurface";
@@ -222,7 +233,7 @@ static CVPixelBufferRef convert_input(struct engine *e, struct mp_image *img, ui
         e->input_surface=e->input_left?"fused-metal-p010-chroma":"shared-p010-iosurface";
         return shared;
     }
-    CVPixelBufferRef pixels=is_fsr?iive_fsr_input(e->stream):(is_animesr?iive_animesr_input(e->stream):iive_apple_input(e->stream));
+    CVPixelBufferRef pixels=is_fsr?iive_fsr_input(e->stream):(is_animesr?iive_animesr_input(e->stream):(is_bilateral?iive_bilateral_input(e->stream):iive_apple_input(e->stream)));
     if(!pixels)return NULL;
     if(iive_surface_normalize_with_sig(&e->normalizer,pixels,img,out_sig)) {
         if (out_sig && has_sig) *has_sig = true;
@@ -341,10 +352,11 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
     bool is_fsr = (e->mode == 2 || e->mode == 3);
     bool is_mfx = (e->mode == 4);
     bool is_animesr = (e->mode == 5);
+    bool is_bilateral = (e->mode == 6);
     int mult = (fi && o->factor == 4) ? 4 : 2;
     struct mp_image *img=frame.data;bool usable=supported(img,fi,e->mode,o->dv8);
     bool is_hdr_trc = (img->params.color.transfer == PL_COLOR_TRC_PQ || img->params.color.transfer == PL_COLOR_TRC_HLG);
-    bool is_sdr_10bit = !is_hdr_trc && ((fi && o->quality > 0) || is_mfx || is_fsr || is_animesr) && iive_surface_is_sdr_10bit(img);
+    bool is_sdr_10bit = !is_hdr_trc && ((fi && o->quality > 0) || is_mfx || is_fsr || is_animesr || is_bilateral) && iive_surface_is_sdr_10bit(img);
     bool use_hdr_p010 = ((fi || is_mfx || is_fsr || is_animesr) && is_hdr_trc) || is_sdr_10bit;
     bool use_pre = (is_fsr && o->pre_w>=160 && o->pre_h>=160 && !(o->pre_w%2) && !(o->pre_h%2) && o->pre_w<img->w && o->pre_h<img->h);
     int sr_w = use_pre ? o->pre_w : img->w;
@@ -398,6 +410,17 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
             e->stream = iive_animesr_try_acquire(img->w, img->h, use_hdr_p010 ? 1 : 0, NULL, &sr_state);
             if (!e->stream) {
                 if (sr_state < 0) {
+                    e->fallback = true; e->state = "unsupported-or-model-unavailable"; append(b, frame, false); return;
+                }
+                e->state = "warming";
+                append(b, frame, false);
+                return;
+            }
+        } else if (is_bilateral) {
+            int bi_state = 0;
+            e->stream = iive_bilateral_try_acquire(img->w, img->h, use_hdr_p010 ? 1 : 0, o->color_mode, o->strength, o->base_nits, o->peak_nits, NULL, &bi_state);
+            if (!e->stream) {
+                if (bi_state < 0) {
                     e->fallback = true; e->state = "unsupported-or-model-unavailable"; append(b, frame, false); return;
                 }
                 e->state = "warming";
@@ -594,7 +617,18 @@ static void run_job(struct engine *e,const struct opts *o,struct mp_frame frame,
                     pixels = iive_fsr_process_split_orig(e->stream, input, orig_pb, e->input_left, orig_left, split);
                     if (orig_pb) CVPixelBufferRelease(orig_pb);
                 } else {
-                    pixels=is_fsr?iive_fsr_process_split(e->stream,input,e->input_left,split):(is_animesr?iive_animesr_process_split(e->stream,input,split):(is_mfx?iive_apple_process_split(e->stream,input,split):iive_apple_process(e->stream,input,e->previous_pixels,img->pts,e->previous?e->previous->pts:0)));
+                    if(is_bilateral) {
+                        pthread_mutex_lock(&p->mutex);
+                        float cur_str=p->strength, cur_base=p->base_nits, cur_peak=p->peak_nits;
+                        pthread_mutex_unlock(&p->mutex);
+                        iive_bilateral_set_params(e->stream, cur_str, cur_base, cur_peak);
+                        pixels = iive_bilateral_process_split(e->stream, input, split);
+                    } else {
+                        pixels=is_fsr?iive_fsr_process_split(e->stream,input,e->input_left,split):(is_animesr?iive_animesr_process_split(e->stream,input,split):(is_mfx?iive_apple_process_split(e->stream,input,split):iive_apple_process(e->stream,input,e->previous_pixels,img->pts,e->previous?e->previous->pts:0)));
+                    }
+                }
+                if(is_bilateral && pixels) {
+                    e->timing_valid = iive_bilateral_timing(e->stream, &e->gpu_span_ms, &e->cpu_wait_ms) == 1;
                 }
                 if(is_mfx || is_animesr) {
                     if(pixels) e->timing_valid=(is_animesr?iive_animesr_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms):iive_apple_timing(e->stream,&e->gpu_span_ms,&e->cpu_wait_ms))==1;
@@ -945,6 +979,21 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
         if(!cmd->arg || end==cmd->arg || *end || !isfinite(split) || split<0 || split>1)return false;
         pthread_mutex_lock(&p->mutex);p->split=(float)split;pthread_mutex_unlock(&p->mutex);return true;
     }
+    if(cmd->type==MP_FILTER_COMMAND_TEXT && !strcmp(cmd->cmd,"strength")){
+        char *end;double v=strtod(cmd->arg?cmd->arg:"",&end);
+        if(!cmd->arg || end==cmd->arg || *end || !isfinite(v) || v<0 || v>2.0)return false;
+        pthread_mutex_lock(&p->mutex);p->strength=(float)v;pthread_mutex_unlock(&p->mutex);return true;
+    }
+    if(cmd->type==MP_FILTER_COMMAND_TEXT && !strcmp(cmd->cmd,"base_nits")){
+        char *end;double v=strtod(cmd->arg?cmd->arg:"",&end);
+        if(!cmd->arg || end==cmd->arg || *end || !isfinite(v) || v<60 || v>400)return false;
+        pthread_mutex_lock(&p->mutex);p->base_nits=(float)v;pthread_mutex_unlock(&p->mutex);return true;
+    }
+    if(cmd->type==MP_FILTER_COMMAND_TEXT && !strcmp(cmd->cmd,"peak_nits")){
+        char *end;double v=strtod(cmd->arg?cmd->arg:"",&end);
+        if(!cmd->arg || end==cmd->arg || *end || !isfinite(v) || v<200 || v>4000)return false;
+        pthread_mutex_lock(&p->mutex);p->peak_nits=(float)v;pthread_mutex_unlock(&p->mutex);return true;
+    }
     if(cmd->type!=MP_FILTER_COMMAND_GET_META)return false;
     struct mp_tags *tags=talloc_zero(NULL,struct mp_tags);pthread_mutex_lock(&p->mutex);
     mp_tags_set_str(tags,"state",p->state);
@@ -976,7 +1025,7 @@ static bool command(struct mp_filter *f, struct mp_filter_command *cmd)
     }
     mp_tags_set_str(tags,"shared_inputs",mp_tprintf(32,"%llu",(unsigned long long)p->shared_inputs));
     mp_tags_set_str(tags,"copied_inputs",mp_tprintf(32,"%llu",(unsigned long long)p->copied_inputs));
-    const char *backend_name = p->opts->mode==2?"fsrcnnx8-mpsgraph":p->opts->mode==3?"fsrcnnx16-mpsgraph":p->opts->mode==4?(p->is_10bit?"apple-metalfx-hdr":"apple-metalfx"):p->opts->mode==5?(p->is_10bit?"apple-animesr-ane-hdr":"apple-animesr-ane"):(p->opts->mode==1&&p->is_10bit?(p->opts->quality==2?"apple-vt-frc-hdr-quality":"apple-vt-frc-hdr-normal"):(p->opts->mode==1&&p->opts->quality==2?"apple-vt-frc-quality":p->opts->mode==1&&p->opts->quality==1?"apple-vt-frc-normal":"apple-videotoolbox"));
+    const char *backend_name = p->opts->mode==2?"fsrcnnx8-mpsgraph":p->opts->mode==3?"fsrcnnx16-mpsgraph":p->opts->mode==4?(p->is_10bit?"apple-metalfx-hdr":"apple-metalfx"):p->opts->mode==5?(p->is_10bit?"apple-animesr-ane-hdr":"apple-animesr-ane"):p->opts->mode==6?(p->opts->color_mode==1?"apple-bilateral-ane-anime":(p->opts->color_mode==3?"apple-bilateral-ane-both":"apple-bilateral-ane-hdr")):(p->opts->mode==1&&p->is_10bit?(p->opts->quality==2?"apple-vt-frc-hdr-quality":"apple-vt-frc-hdr-normal"):(p->opts->mode==1&&p->opts->quality==2?"apple-vt-frc-quality":p->opts->mode==1&&p->opts->quality==1?"apple-vt-frc-normal":"apple-videotoolbox"));
     mp_tags_set_str(tags,"backend",backend_name);
     mp_tags_set_str(tags,"split_ratio",mp_tprintf(32,"%.3f",p->split));
     mp_tags_set_str(tags,"generated",mp_tprintf(32,"%llu",(unsigned long long)p->generated));
@@ -1035,7 +1084,7 @@ static struct mp_filter *create(struct mp_filter *parent, void *options)
 {
     struct mp_filter *f=mp_filter_create(parent,&info);
     if(!f){talloc_free(options);return NULL;}
-    struct priv *p=f->priv;p->opts=talloc_steal(p,options);p->speed=1;p->split=p->opts->split;p->state="warming";
+    struct priv *p=f->priv;p->opts=talloc_steal(p,options);p->speed=1;p->split=p->opts->split;p->strength=p->opts->strength;p->base_nits=p->opts->base_nits;p->peak_nits=p->opts->peak_nits;p->state="warming";
     p->opts->prefetch=iive_profile_prefetch(p->opts->prefetch);
     p->queue_ahead_ms=p->queue_budget_ms=-1;
     pthread_mutex_init(&p->mutex,NULL);pthread_cond_init(&p->cond,NULL);
@@ -1045,7 +1094,11 @@ static struct mp_filter *create(struct mp_filter *parent, void *options)
 }
 #define OPT_BASE_STRUCT struct opts
 static const struct m_option options[]={
-    {"mode",OPT_CHOICE(mode,{"sr",0},{"fi",1},{"metalfx",4},{"animesr",5})},
+    {"mode",OPT_CHOICE(mode,{"sr",0},{"fi",1},{"metalfx",4},{"animesr",5},{"bilateral",6})},
+    {"color_mode",OPT_CHOICE(color_mode,{"anime",1},{"hdr",2},{"both",3})},
+    {"strength",OPT_FLOAT(strength),M_RANGE(0.0,2.0)},
+    {"base_nits",OPT_FLOAT(base_nits),M_RANGE(60.0,400.0)},
+    {"peak_nits",OPT_FLOAT(peak_nits),M_RANGE(200.0,4000.0)},
     {"factor",OPT_CHOICE(factor,{"2x",2},{"4x",4})},
     {"quality",OPT_CHOICE(quality,{"low_latency",0},{"normal",1},{"quality",2})},
     {"scale",OPT_FLOAT(scale),M_RANGE(1.0,4.0)},
@@ -1058,7 +1111,7 @@ static const struct m_option options[]={
     {"dv8",OPT_BOOL(dv8)},
     {"fallback",OPT_BOOL(fallback)}, {0}
 };
-static const struct opts defaults={.mode=0,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true,.dv8=false};
+static const struct opts defaults={.mode=0,.color_mode=2,.strength=0.85f,.base_nits=115.0f,.peak_nits=1000.0f,.factor=2,.quality=0,.scale=2,.split=0,.max_fps=0,.pre_decimate=0,.max_drop=4,.sr_mode=0,.fallback=true,.dv8=false};
 const struct mp_user_filter_entry vf_iive_apple={
     .desc={.name="iive-apple",.description="Apple low-latency SDR super resolution / midpoint interpolation",
     .priv_size=sizeof(struct opts),.priv_defaults=&defaults,.options=options},.create=create,

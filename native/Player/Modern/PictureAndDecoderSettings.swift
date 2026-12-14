@@ -144,6 +144,15 @@ extension PlayerModel {
         }()
         let edrStrength = isSDREDRBoostActive ? sdrEDRBoostStrength : 0.0
 
+        if activeAppliedFilters.contains(where: { $0.contains("iive-color") }) {
+            let bilateralPeak = Double(mpvEDRPeakNits)
+            let bilateralKey = String(format: "%.2f|%.1f|%.0f", sdrEDRBoostStrength, edrBaseNits, bilateralPeak)
+            if bilateralKey != lastAppliedBilateralKey {
+                lastAppliedBilateralKey = bilateralKey
+                session.setBilateralColorParams(strength: sdrEDRBoostStrength, baseNits: edrBaseNits, peakNits: bilateralPeak)
+            }
+        }
+
         let key = String(format: "%.2f|%.2f|%.2f|%.0f|%.0f|%.3f|%.2f", lineStrength, colorStrength, deblockStrength, edrMode, edrBaseNits, edrHeadroom, edrStrength)
         guard key != lastAppliedShaderAdaptiveKey else { return }
         lastAppliedShaderAdaptiveKey = key
@@ -618,8 +627,12 @@ struct PictureSettings: View {
             } label: {
                 Label("EDR Highlight Headroom Cap", systemImage: "sun.max.trianglebadge.exclamationmark")
             }
-            Toggle("SDR Highlight Boost (EDR · 203-nit Anchor)", isOn: $model.sdrEDRHighlightBoost)
+            Toggle("SDR Highlight Boost (EDR · Reference-White Anchor)", isOn: $model.sdrEDRHighlightBoost)
             if model.sdrEDRHighlightBoost {
+                Picker("SDR Highlight Engine", selection: $model.sdrEDRBoostEngine) {
+                    Text("Neural Bilateral Grid (ANE · Recommended)").tag("neural")
+                    Text("Shader Fallback (GLSL)").tag("shader")
+                }
                 LabeledContent {
                     HStack {
                         Slider(value: $model.sdrEDRBoostStrength, in: 0.4...1.4, step: 0.05)
@@ -631,7 +644,7 @@ struct PictureSettings: View {
                     Label("SDR Highlight Boost Strength", systemImage: "sparkles")
                 }
             }
-            Text("Expands SDR specular highlights into display EDR headroom while keeping midtones, skin tones, and subtitles anchored at 203 nits. Supports Split Compare.")
+            Text("Uses a scene-aware ANE bilateral grid (or GLSL fallback) to expand true specular highlights into 10-bit PQ EDR headroom while keeping midtones, skin tones, flat whites, and subtitles anchored. Supports Split Compare.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         Picker("HDR Tone Mapping", selection: $model.mpvToneMapping) {

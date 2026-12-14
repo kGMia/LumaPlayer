@@ -1548,6 +1548,178 @@ static void test_untagged_sdr_p010(void) {
     CVPixelBufferRelease(untagged);
 }
 
+// Phase P2.2: verify 256x144 Bilateral Grid ANE Engine across:
+//   1. color_mode=1 (anime) on NV12 & 10-bit SDR BT.709 P010: format/tag/low6/chroma/split=0.5
+//   2. color_mode=2 (hdr) on NV12 night scene -> 10-bit BT.2020 PQ P010: midtone anchored, local specular boosted
+//   3. color_mode=3 (both) on 1080p NV12 steady latency (<15ms)
+static double measure_rect_luma_norm(CVPixelBufferRef pb, int x0, int x1, int y0, int y1) {
+    if (!pb) return 0.0;
+    BOOL is10Bit = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    size_t yS = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    const uint8_t *yB = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    double sum = 0.0;
+    int64_t cnt = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            double v = is10Bit
+                ? (((double)(((const uint16_t *)(yB + y * yS))[x] >> 6) - 64.0) / 876.0)
+                : (((double)yB[y * yS + x] - 16.0) / 219.0);
+            sum += fmin(1.0, fmax(0.0, v));
+            cnt++;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return cnt > 0 ? (sum / (double)cnt) : 0.0;
+}
+
+static BOOL has_bt2020_pq_tags(CVPixelBufferRef pb) {
+    if (!pb) return NO;
+    CFTypeRef mat = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+    CFTypeRef pri = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, NULL);
+    CFTypeRef trc = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, NULL);
+    BOOL ok = (mat && CFEqual(mat, kCVImageBufferYCbCrMatrix_ITU_R_2020) &&
+               pri && CFEqual(pri, kCVImageBufferColorPrimaries_ITU_R_2020) &&
+               trc && CFEqual(trc, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ));
+    if (mat) CFRelease(mat);
+    if (pri) CFRelease(pri);
+    if (trc) CFRelease(trc);
+    return ok;
+}
+
+static void test_bilateral_color_ane(void) {
+    char label[96], detail[180];
+
+    // 1. color_mode=1 (anime) on NV12 & 10-bit SDR BT.709 P010
+    for (int p010 = 0; p010 <= 1; p010++) {
+        const char *tag = p010 ? "P010" : "NV12";
+        int w = 320, h = 180;
+        CVPixelBufferRef src = p010
+            ? make_bt709_p010_buffer(w, h, 0, NO, NO)
+            : make_pattern_buffer(w, h, NO, 0);
+        void *eng = iive_bilateral_create(w, h, p010, 1 /* anime */, 0.70f, 120.0f, 500.0f, NULL);
+        snprintf(label, sizeof(label), "Bilateral-ANE anime %s create", tag);
+        check_cond(eng != NULL, label, eng ? "ok" : "null");
+        if (eng && src) {
+            iive_bilateral_reset_temporal(eng);
+            CVPixelBufferRef fullOut = iive_bilateral_process_split(eng, src, 0.0f);
+            iive_bilateral_reset_temporal(eng);
+            CVPixelBufferRef splitOut = iive_bilateral_process_split(eng, src, 0.5f);
+            if (fullOut && splitOut) {
+                OSType expFmt = p010
+                    ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                    : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                BOOL fmtOK = (CVPixelBufferGetPixelFormatType(fullOut) == expFmt);
+                DiffMetrics rightM = compare_region(fullOut, splitOut, w / 2, w, 4);
+                double shift = measure_chroma_edge_shift(fullOut);
+                BOOL mat709 = has_bt709_matrix_tag(fullOut);
+                BOOL low6 = p010 ? check_p010_low6_zero(fullOut) : YES;
+                snprintf(label, sizeof(label), "Bilateral-ANE anime %s split=0.5 & tags", tag);
+                snprintf(detail, sizeof(detail), "fmt=%d R(maxY=%.0f/maxUV=%.0f) uvShift=%.3fpx bt709=%d low6=%d",
+                         fmtOK ? 1 : 0, rightM.maxDiffY, rightM.maxDiffUV, shift, mat709 ? 1 : 0, low6 ? 1 : 0);
+                check_cond(fmtOK && rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 &&
+                           shift < 0.25 && mat709 && low6, label, detail);
+            } else {
+                snprintf(label, sizeof(label), "Bilateral-ANE anime %s outputs", tag);
+                check_cond(NO, label, "null output");
+            }
+            if (fullOut) CVPixelBufferRelease(fullOut);
+            if (splitOut) CVPixelBufferRelease(splitOut);
+        }
+        if (eng) iive_bilateral_destroy(eng);
+        if (src) CVPixelBufferRelease(src);
+    }
+
+    // 2. color_mode=2 (hdr) on NV12 night scene -> 10-bit BT.2020 PQ P010
+    {
+        int w = 320, h = 180;
+        CVPixelBufferRef night = make_pattern_buffer(w, h, NO, 0);
+        if (night) {
+            CVPixelBufferLockBaseAddress(night, 0);
+            size_t yS = CVPixelBufferGetBytesPerRowOfPlane(night, 0);
+            size_t uvS = CVPixelBufferGetBytesPerRowOfPlane(night, 1);
+            uint8_t *yB = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(night, 0);
+            uint8_t *uvB = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(night, 1);
+            for (int y = 0; y < h; y++) {
+                memset(yB + y * yS, 36, (size_t)w);
+            }
+            for (int by = 0; by < h / 2; by++) {
+                memset(uvB + by * uvS, 128, (size_t)w);
+            }
+            // Neutral midtone block (left side)
+            for (int y = 50; y < 130; y++) {
+                for (int x = 40; x < 120; x++) {
+                    yB[y * yS + x] = 126;
+                }
+            }
+            // Bright local specular lamp (right side)
+            for (int y = 60; y < 116; y++) {
+                for (int x = 200; x < 256; x++) {
+                    yB[y * yS + x] = 232;
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(night, 0);
+        }
+        void *eng = iive_bilateral_create(w, h, 0, 2 /* hdr */, 0.85f, 120.0f, 600.0f, NULL);
+        check_cond(eng != NULL, "Bilateral-ANE hdr NV12->PQ create", eng ? "ok" : "null");
+        if (eng && night) {
+            iive_bilateral_reset_temporal(eng);
+            CVPixelBufferRef fullOut = iive_bilateral_process_split(eng, night, 0.0f);
+            iive_bilateral_reset_temporal(eng);
+            CVPixelBufferRef splitOut = iive_bilateral_process_split(eng, night, 0.5f);
+            if (fullOut && splitOut) {
+                BOOL isP010 = (CVPixelBufferGetPixelFormatType(fullOut) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+                BOOL pqTags = has_bt2020_pq_tags(fullOut);
+                BOOL low6 = check_p010_low6_zero(fullOut);
+                DiffMetrics rightM = compare_region(fullOut, splitOut, w / 2, w, 4);
+                double midPQ = measure_rect_luma_norm(fullOut, 50, 110, 60, 120);
+                double spotPQ = measure_rect_luma_norm(fullOut, 210, 246, 70, 106);
+                snprintf(detail, sizeof(detail), "p010=%d pq=%d low6=%d R(maxY=%.0f) midPQ=%.3f spotPQ=%.3f",
+                         isP010 ? 1 : 0, pqTags ? 1 : 0, low6 ? 1 : 0, rightM.maxDiffY, midPQ, spotPQ);
+                check_cond(isP010 && pqTags && low6 && rightM.maxDiffY == 0.0 && rightM.maxDiffUV == 0.0 &&
+                           midPQ > 0.20 && midPQ < 0.48 && spotPQ > 0.54 && spotPQ > midPQ + 0.16,
+                           "Bilateral-ANE hdr PQ tags & specular boost", detail);
+            } else {
+                check_cond(NO, "Bilateral-ANE hdr outputs", "null output");
+            }
+            if (fullOut) CVPixelBufferRelease(fullOut);
+            if (splitOut) CVPixelBufferRelease(splitOut);
+        }
+        if (eng) iive_bilateral_destroy(eng);
+        if (night) CVPixelBufferRelease(night);
+    }
+
+    // 3. color_mode=3 (both) on 1080p NV12 steady latency
+    {
+        int w = 1920, h = 1080;
+        CVPixelBufferRef src = make_pattern_buffer(w, h, NO, 0);
+        void *eng = iive_bilateral_create(w, h, 0, 3 /* both */, 0.75f, 120.0f, 550.0f, NULL);
+        check_cond(eng != NULL, "Bilateral-ANE both 1080p create", eng ? "ok" : "null");
+        if (eng && src) {
+            double bestModel = 1e9, bestWall = 1e9;
+            BOOL ok = YES;
+            for (int iter = 0; iter < 4; iter++) {
+                CVPixelBufferRef out = iive_bilateral_process_split(eng, src, 0.0f);
+                if (!out) { ok = NO; break; }
+                double gMs = -1.0, wMs = -1.0;
+                iive_bilateral_timing(eng, &gMs, &wMs);
+                if (gMs >= 0.0 && gMs < bestModel) bestModel = gMs;
+                if (wMs >= 0.0 && wMs < bestWall) bestWall = wMs;
+                if (iter == 3) {
+                    ok = ok && (CVPixelBufferGetWidth(out) == (size_t)w) &&
+                         (CVPixelBufferGetHeight(out) == (size_t)h) &&
+                         has_bt2020_pq_tags(out);
+                }
+                CVPixelBufferRelease(out);
+            }
+            snprintf(detail, sizeof(detail), "1920x1080 PQ model=%.2fms wall=%.2fms", bestModel, bestWall);
+            check_cond(ok && bestWall < 15.0, "Bilateral-ANE both 1080p steady latency", detail);
+        }
+        if (eng) iive_bilateral_destroy(eng);
+        if (src) CVPixelBufferRelease(src);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -1572,6 +1744,7 @@ int main(void) {
         test_animesr_coreml(NO);
         test_animesr_coreml(YES);
         test_animesr_720p_benchmark();
+        test_bilateral_color_ane();
         double elapsed = CFAbsoluteTimeGetCurrent() - t0;
         printf("=== Done in %.2fs | failures=%d ===\n", elapsed, g_failures);
         return g_failures == 0 ? 0 : 1;

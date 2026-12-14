@@ -29,6 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)updateSplit:(double)ratio expectedPath:(NSString *)path NS_SWIFT_NAME(updateSplit(_:expectedPath:));
 - (void)setShaderAdaptiveParams:(NSDictionary<NSString *, NSNumber *> *)params NS_SWIFT_NAME(setShaderAdaptiveParams(_:));
 - (void)setRifeDRBA:(double)strength NS_SWIFT_NAME(setRifeDRBA(_:));
+- (void)setBilateralColorParamsWithStrength:(double)strength baseNits:(double)baseNits peakNits:(double)peakNits NS_SWIFT_NAME(setBilateralColorParams(strength:baseNits:peakNits:));
 - (void)saveFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveSourceFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
 - (void)saveHDRFrameTo:(NSString *)destination expectedPath:(NSString *)path completion:(void (^)(NSString * _Nullable error))completion;
